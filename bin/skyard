@@ -30,7 +30,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -2709,12 +2709,26 @@ def domain_in_manual(cfg, domain):
     return None
 
 
+# Browsers fetch a web app manifest without the login (credentials mode "omit"), so behind
+# basic auth it fails with 401 and Firefox shows a second login prompt. A manifest holds only
+# the app's name and icons, so it skips the login: only these paths, and only when the file
+# really exists in the static site at "/" (not the SPA fallback, not a backend route).
+AUTH_FREE_PATHS = ("/manifest.webmanifest", "/site.webmanifest", "/manifest.json")
+
+
 def render_router(name, inst, domain, release, rdir, services, ports, auth):
     lines = [ROUTER_HEADER.rstrip("\n"), f"# project {name}, {inst}, release {release}",
-             f"http://{domain}:8080 {{", "\timport exists", "\thandle {",
-             f'\t\theader X-Release "{release}"']
+             f"http://{domain}:8080 {{", "\timport exists"]
+    site = next((sp for sp in services.values() if sp["type"] == "static" and sp["path"] == "/"), None)
+    login = ""
+    if auth and site:
+        root = os.path.normpath(os.path.join(rdir, site["dir"], site["output"]))
+        lines += ["\t@login {", "\t\tnot {", "\t\t\tpath " + " ".join(AUTH_FREE_PATHS),
+                  "\t\t\tfile {", f"\t\t\t\troot {root}", "\t\t\t}", "\t\t}", "\t}"]
+        login = " @login"
+    lines += ["\thandle {", f'\t\theader X-Release "{release}"']
     if auth:
-        lines += ["\t\tbasic_auth {"] + [f"\t\t\t{u} {h}" for u, h in auth] + ["\t\t}"]
+        lines += [f"\t\tbasic_auth{login} {{"] + [f"\t\t\t{u} {h}" for u, h in auth] + ["\t\t}"]
     routed = [(s, sp) for s, sp in services.items() if sp["type"] in ("http", "static")]
     routed.sort(key=lambda x: (x[1]["path"] == "/", -len(x[1]["path"])))
     for i, (svc, sp) in enumerate(routed):
