@@ -286,6 +286,28 @@ Copy `laptop/skyard` into your `PATH`. It runs `skyard` on the host over SSH (ho
 `SKYARD_SSH`). It requests a terminal only when you're at one, so `cat task.md | skyard run myapp -p -`
 works too.
 
+The wrapper shares one SSH connection between calls (`ControlMaster`). The first call connects,
+and the following ones reuse that connection for 10 minutes, without a new handshake. This
+applies only to the wrapper, not to your other `ssh` sessions. `SKYARD_SSH_MUX=0` turns it off.
+
+### Shell completion
+
+`skyard <Tab>` completes commands and options, as well as project names, sessions, run IDs,
+deploy targets and pending approval requests. On the host, `install.sh` and `update.sh` install
+it for zsh and bash; open a new shell to pick it up. On your laptop, the server generates the
+script through the wrapper:
+
+```zsh
+mkdir -p ~/.zfunc && skyard completion zsh > ~/.zfunc/_skyard
+# in ~/.zshrc, before compinit:
+fpath=(~/.zfunc $fpath)
+```
+
+For bash: `skyard completion bash > ~/.local/share/bash-completion/completions/skyard`.
+
+Values from the server are kept for 30 seconds (`SKYARD_COMPLETION_TTL`), so repeated Tabs don't
+ask the server again. Regenerate the laptop's script after updates that add commands.
+
 ## Updating
 
 ```zsh
@@ -298,7 +320,7 @@ sudo ./update.sh
 
 | Changed in the repo | What update.sh does |
 |---|---|
-| `bin/skyard` | installs it, runs `skyard setup` and `skyard router-sync` |
+| `bin/skyard` | installs it, runs `skyard setup` and `skyard router-sync`, refreshes the shell completion |
 | `bin/skyard-gate`, `hermes/skyard` | installs them (they apply right away) |
 | `sbin/firewall` | installs it, restarts `skyard-firewall` |
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |
