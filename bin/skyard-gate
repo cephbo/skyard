@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -I
+"""skyard-gate - the only command Hermes can run over SSH.
+
+Installed as the forced command for the `hermes` user in authorized_keys.
+It accepts a subset of `skyard` subcommands and runs them via sudo,
+without a shell. A prompt can be passed as `-p -` and read from stdin.
+"""
+import os
+import re
+import shlex
+import sys
+
+SKYARD = "/opt/skyard/bin/skyard"
+
+# Commands Hermes may use. Not here: setup, init, rm, rename, drop, prune, notify-test,
+# staging-login, router-sync, autodeploy, redeploy, otp-setup, otp-unlock.
+# Prod deploys and rollbacks only create an approval request: they need a code
+# from the owner's authenticator (skyard approve), which Hermes cannot produce.
+ALLOWED = {
+    "projects", "run", "runs", "status", "stop", "wait", "sessions",
+    "branches", "diff", "merge", "rebase", "revert", "log", "logs",
+    "sync", "audit", "config", "doctor",
+    "deploy", "rollback", "undeploy", "apps", "app-logs", "env", "approve", "auth",
+}
+MAX_PROMPT = 100_000
+
+
+def refuse(msg):
+    print(f"skyard-gate: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def main():
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    try:
+        args = shlex.split(raw)
+    except ValueError as e:
+        refuse(f"cannot parse command: {e}")
+    if args and args[0] in ("skyard", "agents"):   # "agents": name before 0.7
+        args = args[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("usage: skyard <command> ...  allowed: " + ", ".join(sorted(ALLOWED)))
+        sys.exit(0)
+    if args[0] not in ALLOWED:
+        refuse(f"'{args[0]}' is not allowed over this connection. Allowed: {', '.join(sorted(ALLOWED))}")
+    if args[0] == "doctor" and "--fix" in args:
+        refuse("doctor --fix is only available on the host")
+    pos = [a for a in args[1:] if not a.startswith("-")]
+    if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{8}", pos[1])
+                                  or {"--purge", "--yes"} & set(args)):
+        refuse("over this connection, undeploy only removes previews")
+    if args[0] == "config" and len(pos) > 1:
+        refuse("over this connection, config is read-only; settings are changed on the host")
+    if args[0] == "auth" and not (len(pos) == 2 or pos[2:3] == ["list"]):
+        refuse("over this connection, auth only lists user names; logins are changed on the host")
+    if args[0] == "env" and not (len(pos) == 2 and pos[1] in ("check", "inherit")
+                                 or len(pos) in (2, 3) and pos[1] in ("staging", "prod") and pos[2:] in ([], ["list"])):
+        refuse("over this connection, env only lists names or checks completeness; values are set on the host")
+
+    # Prompts can be long and full of quotes: allow `-p -` to read them from stdin.
+    for flag in ("-p", "--prompt"):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args) and args[i + 1] == "-":
+                prompt = sys.stdin.read(MAX_PROMPT + 1)
+                if len(prompt) > MAX_PROMPT:
+                    refuse("prompt is too long")
+                args[i + 1] = prompt
+    if args[0] == "run" and not ({"-p", "--prompt"} & set(args)):
+        refuse("interactive sessions need a terminal on the host; use run -p")
+
+    os.execv("/usr/bin/sudo", ["sudo", "-n", SKYARD, *args])
+
+
+if __name__ == "__main__":
+    main()

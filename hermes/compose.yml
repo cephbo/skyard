@@ -1,0 +1,67 @@
+services:
+  gateway:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes
+    restart: unless-stopped
+    networks: [hermes]
+    ports:
+      # Webhook receiver, used by the skyard CLI on the host. Localhost only.
+      - "127.0.0.1:8644:8644"
+      # Dashboard (runs in this container's network, see below). VPN address only;
+      # use "127.0.0.1:9119:9119" plus `ssh -L 9119:localhost:9119` instead if you prefer.
+      - "100.64.0.1:9119:9119"
+    extra_hosts:
+      # The host, for the skyard CLI over SSH (/opt/skyard/bin/skyard)
+      - "skyard-host:host-gateway"
+    volumes:
+      - data:/opt/data
+      - /opt/skyard/hermes/bin:/opt/skyard/bin:ro
+      - /opt/skyard/hermes/skills/skyard:/opt/data/skills/skyard:ro
+    environment:
+      - HERMES_UID=${HERMES_UID:-10000}
+      - HERMES_GID=${HERMES_GID:-10000}
+      # To expose the OpenAI-compatible API server, also publish its port above
+      # and set API_SERVER_KEY (mandatory for auth):
+      # - API_SERVER_HOST=0.0.0.0
+      # - API_SERVER_KEY=${API_SERVER_KEY}
+      # Microsoft Teams — uncomment and fill in to enable Teams gateway.
+      # Register your bot at https://dev.botframework.com/ to get these values.
+      # - TEAMS_CLIENT_ID=${TEAMS_CLIENT_ID}
+      # - TEAMS_CLIENT_SECRET=${TEAMS_CLIENT_SECRET}
+      # - TEAMS_TENANT_ID=${TEAMS_TENANT_ID}
+      # - TEAMS_ALLOWED_USERS=${TEAMS_ALLOWED_USERS}
+      # - TEAMS_PORT=${TEAMS_PORT:-3978}
+      # Google Chat — uncomment and fill in to enable the Google Chat gateway.
+      # See website/docs/user-guide/messaging/google_chat.md for the full setup.
+      # The SA JSON path must point to a file mounted into the container —
+      # add a volume entry above (e.g. ``- ~/.hermes/google-chat-sa.json:/secrets/google-chat-sa.json:ro``)
+      # then set GOOGLE_CHAT_SERVICE_ACCOUNT_JSON to that mount path.
+      # - GOOGLE_CHAT_PROJECT_ID=${GOOGLE_CHAT_PROJECT_ID}
+      # - GOOGLE_CHAT_SUBSCRIPTION_NAME=${GOOGLE_CHAT_SUBSCRIPTION_NAME}
+      # - GOOGLE_CHAT_SERVICE_ACCOUNT_JSON=${GOOGLE_CHAT_SERVICE_ACCOUNT_JSON}
+      # - GOOGLE_CHAT_ALLOWED_USERS=${GOOGLE_CHAT_ALLOWED_USERS}
+    command: ["gateway", "run"]
+
+  dashboard:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes-dashboard
+    restart: unless-stopped
+    # Shares the gateway's network, so both still talk over localhost.
+    # Its port is published on the gateway service above.
+    network_mode: "service:gateway"
+    depends_on:
+      - gateway
+    volumes:
+      - data:/opt/data
+    command: ["dashboard", "--host", "0.0.0.0", "--no-open"]
+
+networks:
+  hermes:
+    driver_opts:
+      com.docker.network.bridge.name: br-hermes
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+
+volumes:
+  data:

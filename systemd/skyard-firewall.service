@@ -1,0 +1,14 @@
+[Unit]
+Description=skyard firewall rules for agent, Hermes and app containers (iptables)
+Documentation=file:///opt/skyard/sbin/firewall
+After=docker.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/skyard/sbin/firewall
+ExecReload=/opt/skyard/sbin/firewall
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,47 @@
+# /etc/nftables.d/host.nft - inbound policy for the skyard host.
+# Everything inbound is dropped, except what is listed here. Outbound stays open.
+# Lives in its own table, so Docker's and Tailscale's rules stay untouched.
+# Loaded by host-firewall.service. After editing:
+#   nft -c -f /etc/nftables.d/host.nft && systemctl reload host-firewall
+#
+# Adjust the four defines to your machine before enabling host-firewall.service.
+
+define LAN  = "enp1s0"       # the VM's network interface
+define VPN  = "tailscale0"   # WireGuard / Tailscale interface (your way in)
+define EDGE = 10.25.0.3      # the edge reverse proxy that forwards to the router on :8080
+define APPS = 10.234.0.0/16  # networks of deployed apps (deploy_subnet_pool in skyard.toml)
+
+table inet host
+delete table inet host
+
+table inet host {
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		iif lo accept
+		meta l4proto { icmp, ipv6-icmp } accept
+		ct state established,related accept
+		ct state invalid drop
+
+		iifname $VPN accept                                  # VPN: everything
+		iifname $LAN ip saddr $EDGE tcp dport 8080 accept    # edge -> router
+		iifname "br-hermes" tcp dport 22 accept              # Hermes -> skyard-gate
+		iifname { "br-hermes", "br-skyard" } drop            # nothing else from those two
+		ip saddr $APPS drop                                  # deployed apps -> host: nothing
+		iifname { "docker0", "br-*" } accept                 # own containers -> host
+		udp sport 67 udp dport 68 accept                     # DHCP replies
+		udp sport 547 udp dport 546 accept                   # DHCPv6 replies
+
+		limit rate 6/minute log prefix "host-in drop: "
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+
+		# no direct access from the VM network to published container ports
+		iifname $LAN oifname { "docker0", "br-*" } ct state new drop
+
+		# deployed apps: internet yes, private networks no (except their own pool)
+		ip saddr $APPS ip daddr != $APPS ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } drop
+	}
+}

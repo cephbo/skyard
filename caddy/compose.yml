@@ -1,0 +1,17 @@
+# Router Caddy on the skyard host, e.g. in /var/lib/docker/compose/caddy.
+# In /etc/skyard/skyard.toml: router_dir = "<this directory>", router_service = "caddy".
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host          # listens on :8080; reaches apps on 127.0.0.1:20000-29999
+    volumes:
+      - ./caddy:/etc/caddy:ro                              # Caddyfile, manual/, skyard/
+      - /srv/caddy:/srv/caddy:ro                           # your own static sites
+      - /srv/skyard/releases:/srv/skyard/releases:ro       # static parts of deployed apps
+      - data:/data
+      - config:/config
+
+volumes:
+  data:
+  config:
