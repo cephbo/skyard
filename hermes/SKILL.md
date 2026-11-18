@@ -88,9 +88,16 @@ writes and maintains. Each project has up to three kinds of instances:
   user asks: `skyard deploy <project> staging` or `skyard deploy <project> <session>`.
 - Previews and staging are protected by a login the user keeps. Never ask for it,
   repeat it or put it in a message.
-- A deploy that fails with "no deploy.toml" or "deploy.toml has problems": offer
-  to start a run that creates or fixes it; the agent knows the format. Pass the
-  error message into that run's task.
+- A project without a `deploy.toml` (a deploy fails with "no deploy.toml"):
+  offer `skyard deploy-setup <project>`. It starts a headless run in a new
+  session where the agent writes `deploy.toml` and `.env.example`; when it
+  commits, the preview deploys by itself, and you report it like any run. After
+  the user checked the preview, merge that session. For a project whose
+  `deploy.toml` is outdated (a new service, changed build), use
+  `skyard deploy-setup <project> --refresh`.
+- "deploy.toml has problems", or a run warning starting with "deploy.toml:":
+  offer a run in that session that fixes it, and pass the error message into
+  its task.
 - "missing in the staging environment: X": the user has to set it on the host
   with `skyard env <project> staging set X`. Never ask for the value in chat.
   `skyard env <project> check` shows what is missing. If the same value is
