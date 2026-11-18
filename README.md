@@ -40,6 +40,8 @@ hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.ym
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 laptop/skyard                    wrapper for your laptop
 install.sh                       set up a host from scratch (Arch Linux)
+update.sh                        apply repo changes to an installed host
+migrations/                      one-time steps that update.sh runs on existing hosts
 tests/                           scenario scripts with a fake docker (tests/run.sh)
 ```
 
@@ -146,11 +148,31 @@ works too.
 ## Updating
 
 ```zsh
-cd ~/skyard && git pull && sudo ./install.sh
+cd ~/skyard && git pull
+sudo ./update.sh --dry-run    # optional: see what would change
+sudo ./update.sh
 ```
 
-The files in `/opt/skyard` are replaced; configs, secrets and state stay. If the router rendering
-changed, run `skyard router-sync`.
+`update.sh` compares every file in the repo with its installed copy and only touches what changed:
+
+| Changed in the repo | What update.sh does |
+|---|---|
+| `bin/skyard` | installs it, runs `skyard setup` and `skyard router-sync` |
+| `bin/skyard-gate`, `hermes/skyard` | installs them (they apply right away) |
+| `sbin/firewall` | installs it, restarts `skyard-firewall` |
+| `hermes/SKILL.md` | installs it, restarts the Hermes container |
+| `systemd/*` | installs them, `daemon-reload`, restarts the affected unit |
+| `migrations/NNNN-*.sh` | runs each new one once (see `migrations/README.md`) |
+| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `laptop/skyard` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
+
+Configs, secrets and state stay as they are. What it applied goes to
+`/var/lib/skyard/update-state.json`, and it ends with the problems `skyard doctor` finds. If it
+stops on an error, fix the cause and run it again.
+
+**When you change the repo:** if a change needs more than the table covers on existing hosts,
+for example a renamed config key, a new unit to enable, or apps to redeploy, add a script to
+`migrations/`. A new file the hosts should get needs an entry in the `FILES` list at the top of
+`update.sh` (and in `install.sh`).
 
 ## Everyday commands
 
