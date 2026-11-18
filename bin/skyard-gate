@@ -14,11 +14,13 @@ SKYARD = "/opt/skyard/bin/skyard"
 
 # Commands Hermes may use, with the only flags it may pass to each: (flags taking a value,
 # flags without one). Anything else starting with "-" is refused, so new or abbreviated
-# flags never slip through. Left out on purpose: doctor --fix, undeploy --purge/--yes,
-# env --yes. Not here at all: setup, init, rm, rename, drop, prune, notify-test,
-# staging-login, router-sync, autodeploy, redeploy, otp-setup, otp-unlock.
-# Prod deploys and rollbacks only create an approval request: they need a code
-# from the owner's authenticator (skyard approve), which Hermes cannot produce.
+# flags never slip through. Left out on purpose: undeploy --purge/--yes, env --yes.
+# Not here at all: setup, init, rm, rename, drop, prune, notify-test, staging-login,
+# router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen.
+# Prod deploys, rollbacks and `request <command>` only queue an approval request: they
+# need a code from the owner's authenticator, which Hermes cannot produce. `request`
+# passes its command through unchanged: the CLI checks it against its own short list
+# (init from GitHub only, drop, undeploy, redeploy, config, env inherit/copy, rename).
 JSON = {"--json"}
 WAIT = {"-w", "--wait"}
 FLAGS = {
@@ -40,7 +42,7 @@ FLAGS = {
     "sync":      (set(), set()),
     "audit":     ({"-n"}, JSON),
     "config":    (set(), JSON),
-    "doctor":    (set(), set()),
+    "doctor":    (set(), {"--fix"}),
     "deploy":    (set(), WAIT | JSON),
     "deploy-setup": ({"-m", "--model"}, {"--refresh"} | JSON),
     "rollback":  (set(), WAIT | JSON),
@@ -49,6 +51,9 @@ FLAGS = {
     "app-logs":  ({"-s", "--service", "-n", "--tail"}, set()),
     "env":       (set(), set()),
     "approve":   (set(), WAIT | JSON),
+    "request":   None,              # checked by the CLI, see above
+    "requests":  (set(), JSON),
+    "reject":    (set(), set()),
     "auth":      (set(), set()),
 }
 ALLOWED = set(FLAGS)
@@ -73,6 +78,9 @@ def main():
         sys.exit(0)
     if args[0] not in ALLOWED:
         refuse(f"'{args[0]}' is not allowed over this connection. Allowed: {', '.join(sorted(ALLOWED))}")
+    if args[0] == "request":
+        os.execv("/usr/bin/sudo", ["sudo", "-n", SKYARD, *args])
+
     # Split the arguments into flags and positionals; only listed flags pass.
     with_value, plain = FLAGS[args[0]]
     pos, i = [], 1
@@ -88,7 +96,7 @@ def main():
             elif flag in plain and not eq:
                 pass
             else:
-                hint = " (only available on the host)" if args[0] in ("doctor", "undeploy", "env") else ""
+                hint = " (only available on the host)" if args[0] in ("undeploy", "env") else ""
                 refuse(f"option {a.split('=')[0]} is not allowed for {args[0]} over this connection{hint}")
         else:
             pos.append(a)
