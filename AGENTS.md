@@ -70,8 +70,8 @@ Read README.md first: it explains the components, data flows and network limits.
   - Node builds get pnpm and yarn through corepack.
 - **`update.sh`:**
   - It installs changed files from its `FILES` table and runs the follow-ups.
-  - It never touches templates (`host.nft`, `caddy/*`, `hermes/compose.yml`,
-    `workstation/skyard`).
+  - It never touches templates (`host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*`;
+    the workstation has its own `workstation/install.sh`).
   - Host changes beyond that go into `migrations/`.
 - **Dropped:** gVisor (the AUR packages lack the sidecar; `runtime` stays configurable).
   `ControlMaster` lives only in the workstation wrapper, not globally.
