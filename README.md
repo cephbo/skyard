@@ -4,7 +4,7 @@ Sandboxed coding agents in the cloud, and deploys of what they build.
 
 skyard runs on one Linux host with Docker. Each project has a bare git repo as its source of
 truth. Each session of a coding agent runs in its own locked-down container, on its own branch.
-You work with it over SSH from your laptop, or through Hermes (Telegram) when you are on the
+You work with it over SSH from your workstation, or through Hermes (Telegram) when you are on the
 road. Whatever the agents build can be deployed behind a Caddy router: a preview per session,
 staging for `main`, and prod after an approval code from your authenticator app.
 
@@ -23,7 +23,7 @@ staging for `main`, and prod after an approval code from your authenticator app.
   `sudo`), keeps all state, and is the only thing that talks to Docker, the git repos, GitHub,
   the router, ntfy and Hermes' webhook. Everything else is either a client of the CLI or a
   container the CLI starts.
-- **Two clients.** You, over SSH through the VPN; the laptop wrapper just runs `skyard` on the
+- **Two clients.** You, over SSH through the VPN; the workstation wrapper just runs `skyard` on the
   host. And Hermes, a Telegram agent in its own container: its SSH key can only run
   `skyard-gate`, which passes an allowlisted subset of commands to the CLI.
 - **Projects.** Each project has a bare repo in `/srv/skyard/git`, the source of truth. In
@@ -55,7 +55,7 @@ Solid arrows are commands and traffic; dotted ones are notifications.
 
 ```mermaid
 flowchart TB
-    laptop["You: laptop<br/>skyard wrapper"]
+    workstation["You: workstation<br/>skyard wrapper"]
     phone["You: phone<br/>Telegram, ntfy, authenticator"]
     users["App users<br/>browser"]
     edge["Edge proxy<br/>separate machine, TLS"]
@@ -78,7 +78,7 @@ flowchart TB
         end
     end
 
-    laptop -->|"SSH via VPN"| cli
+    workstation -->|"SSH via VPN"| cli
     phone <-->|"Telegram"| hermes
     hermes -->|"SSH, forced command"| gate
     gate -->|"sudo, allowed commands"| cli
@@ -169,7 +169,7 @@ systemd/                         skyard-firewall, skyard-autodeploy (timer), hos
 nftables/host.nft                host inbound policy (template, adjust before enabling)
 hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.yml as an example
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
-laptop/skyard                    wrapper for your laptop
+workstation/skyard               wrapper for your workstation (laptop, desktop)
 install.sh                       set up a host from scratch (Arch Linux)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
@@ -280,11 +280,11 @@ secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
 
 Then run `skyard notify-test`, which tests each configured route.
 
-### Laptop
+### Workstation
 
-Copy `laptop/skyard` into your `PATH`. It runs `skyard` on the host over SSH (host `myserver`, or
-`SKYARD_SSH`). It requests a terminal only when you're at one, so `cat task.md | skyard run myapp -p -`
-works too.
+Copy `workstation/skyard` into your `PATH` on the machine you work from (laptop, desktop). It
+runs `skyard` on the host over SSH (host `myserver`, or `SKYARD_SSH`). It requests a terminal only
+when you're at one, so `cat task.md | skyard run myapp -p -` works too.
 
 The wrapper shares one SSH connection between calls (`ControlMaster`). The first call connects,
 and the following ones reuse that connection for 10 minutes, without a new handshake. This
@@ -294,7 +294,7 @@ applies only to the wrapper, not to your other `ssh` sessions. `SKYARD_SSH_MUX=0
 
 `skyard <Tab>` completes commands and options, as well as project names, sessions, run IDs,
 deploy targets and pending approval requests. On the host, `install.sh` and `update.sh` install
-it for zsh and bash; open a new shell to pick it up. On your laptop, the server generates the
+it for zsh and bash; open a new shell to pick it up. On your workstation, the server generates the
 script through the wrapper:
 
 ```zsh
@@ -326,7 +326,7 @@ sudo ./update.sh
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |
 | `systemd/*` | installs them, `daemon-reload`, restarts the affected unit |
 | `migrations/NNNN-*.sh` | runs each new one once (see `migrations/README.md`) |
-| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `laptop/skyard` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
+| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/skyard` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
 
 Configs, secrets and state stay as they are. What it applied goes to
 `/var/lib/skyard/update-state.json`, and it ends with the problems `skyard doctor` finds. If it
