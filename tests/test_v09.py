@@ -121,3 +121,16 @@ print("approved via ntfy:", A.read_json(A.approval_path(active["id"]))["status"]
       "| approved_by:", A.read_json(A.approval_path(active["id"]))["approved_by"],
       "| timeout now:", A.load_config("app")["timeout_minutes"])
 print("cursor saved:", A.read_json(A.listen_cursor_path()))
+
+print("--- init --empty: a project from scratch")
+A.cmd_init(ns(name="fresh", source=None, branch=None, empty=True))
+gd = A.gitdir("fresh")
+print("main:", A.git(gd, "log", "--format=%s by %an", "main").stdout.strip(), "| tree empty:",
+      A.git(gd, "ls-tree", "main").stdout.strip() == "")
+s, meta = A.create_session("fresh", A.load_config("fresh"), "first steps")
+print("session workspace on its branch:", subprocess.run(["git", "-C", A.ws_dir("fresh", s), "branch", "--show-current"], capture_output=True, text=True).stdout.strip())
+print("validate request:", A.validate_command(["init", "fresh2", "--empty"]))
+try:
+    A.validate_command(["init", "fresh3", "--empty", "--from", "https://github.com/a/b"])
+except SystemExit as e:
+    print("--empty with --from -> refused, exit", e.code)

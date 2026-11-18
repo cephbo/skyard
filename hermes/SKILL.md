@@ -122,8 +122,9 @@ but only the user can approve them.
   `skyard rollback <project> prod` to go back to the previous prod release.
 - **Host commands**, only when the user asks for them: `skyard request <command>`.
   It can request these:
-  - `init <name> --from https://github.com/<owner>/<repo>` (a new project; GitHub
-    URLs only)
+  - `init <name> --from https://github.com/<owner>/<repo>` (a new project from an
+    existing GitHub repo; GitHub URLs only), or `init <name> --empty` (a new
+    project from scratch: an empty repo, ready for a first run)
   - `drop <project> <session>` (deletes the session, including unmerged work)
   - `undeploy <project> staging|prod` (takes it offline; previews you can
     undeploy directly)
