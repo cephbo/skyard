@@ -1,6 +1,6 @@
 ---
 name: skyard
-description: Run and manage the sandboxed coding agents on the server (skyard), one per project, and the apps they deploy. Use when the user asks to work on, change, fix or build something in one of their software projects, asks about the status of a coding task or a deploy, answers a question from a coding agent, wants agent work reviewed, merged or reverted, or asks about previews, staging, app logs or rollbacks.
+description: Use when the user wants code written, changed or fixed in one of their software projects or apps, wants a new project, or asks about coding tasks, agent runs, branches, pull requests, merges, deploys, previews, staging, prod, app logs or approvals. Runs sandboxed coding agents and deploys their apps via the skyard CLI on the server.
 ---
 
 # Coding agents on the server
@@ -12,6 +12,26 @@ sandboxes on the server. You control them, and the apps they deploy, with the
     /opt/skyard/bin/skyard <command> [args]
 
 Add `--json` where a command supports it when you need to read the result.
+
+## When to use this skill
+
+- The user wants something built, changed or fixed in one of their projects
+  ("add dark mode to myapp", "the search in myapp-search is broken").
+- The user wants a new project or app, from a GitHub repo or from scratch.
+- Questions about running or finished tasks, branches, pull requests, merges,
+  deploys, previews, staging, prod, app logs, or waiting approvals.
+- A notification from skyard arrives (a run, deploy or approval finished).
+
+You do the coding through skyard's agents, never yourself: they work in the
+project's repo on the server, you start, follow and report their runs.
+`skyard projects` lists the projects.
+
+## Overview questions
+
+- What is running or recently finished: `skyard runs` (or `skyard runs <project>`).
+- What is deployed, with URLs: `skyard apps`.
+- What waits for the user's approval: `skyard requests`.
+- Open work of a project: `skyard sessions <project>` and `skyard branches <project>`.
 
 ## Starting work
 
@@ -25,11 +45,33 @@ Add `--json` where a command supports it when you need to read the result.
   This returns right away with a run ID and a session ID. Tell the user the
   task is started and that they will get a message when it is done. Do not
   wait for it unless they ask.
+- Write the task so that the agent needs nothing else: what the user wants, the
+  constraints they mentioned, and what "done" looks like. Add nothing the user
+  didn't ask for; if something important is unclear, ask the user first.
+- Continuing earlier work: `--session <session>` with the session ID the user
+  means. `-c` resumes the project's most recent session; use it only when the
+  user clearly means "where we left off" and that session fits.
+- A run that should stop (wrong task, taking too long): `skyard stop <run>`, only
+  on the user's request.
 - If `skyard run` fails with "cannot start the run", nothing was started.
   Tell the user the listed reasons word for word. Do not retry with
   `--allow-stale` unless the user explicitly asks for it.
 - List projects with `skyard projects` if the user's wording is ambiguous, and
   ask which project they mean rather than guessing.
+
+## New projects
+
+When the user wants a new project:
+1. Ask, if it isn't clear, whether it starts from an existing GitHub repo or from
+   scratch, and which short name it should get (lowercase letters, digits,
+   dashes).
+2. `skyard request init <name> --from https://github.com/<owner>/<repo>`, or
+   `skyard request init <name> --empty`. Both need the user's approval (see
+   Approvals); tell them a push is on its way.
+3. Once the approval notification reports it done, start the first task with
+   `skyard run <name> -p -`. For an empty project, that's the user's description
+   of what to build.
+4. When the user wants it online, `skyard deploy-setup <name>` (see Deploying).
 
 ## When a run finishes
 
@@ -78,9 +120,11 @@ writes and maintains. Each project has up to three kinds of instances:
 
 | Instance | URL | Runs |
 |---|---|---|
-| preview | `https://<session>.<project>.app.example.com` | a session's branch, before the merge |
-| staging | `https://staging.<project>.app.example.com` | the main branch |
-| prod | `https://<project>.app.example.com` | the release that runs on staging, after the user's approval |
+| preview | `https://<session>.<project>.<app domain>` | a session's branch, before the merge |
+| staging | `https://staging.<project>.<app domain>` | the main branch |
+| prod | `https://<project>.<app domain>` | the release that runs on staging, after the user's approval |
+
+Deploy notifications and `skyard apps` show the actual URLs.
 
 - Previews and staging deploy automatically: a preview when a run ends with
   commits, staging after a merge. A separate notification reports each deploy
@@ -101,9 +145,9 @@ writes and maintains. Each project has up to three kinds of instances:
 - "missing in the staging environment: X": the user has to set it on the host
   with `skyard env <project> staging set X`. Never ask for the value in chat.
   `skyard env <project> check` shows what is missing. If the same value is
-  already in prod, the user can instead run `skyard env <project> inherit on`
-  (staging and previews then use prod.env, with staging.env overriding single
-  variables). `skyard env <project> inherit` shows the current setting, and
+  already in prod, staging and previews can use the prod values instead, with
+  staging.env overriding single variables: `skyard request env <project>
+  inherit on`, which needs the user's approval. `skyard env <project> inherit` shows the current setting, and
   `env <project> staging` marks each name "(from prod)" or "(staging)".
 - A failed health check: `skyard app-logs <project> <instance> --tail 50`
   shows why. The previous version keeps running.
@@ -142,6 +186,8 @@ The user approves in one of two ways:
 - They reply with the code in the ntfy app. Then you'll get a notification with
   the result; there is nothing for you to run.
 - They send you the code in this chat. Then run `skyard approve <request> <code>`.
+  If they send only the code, take the ID of the active request from
+  `skyard requests`.
 
 - Use only a code the user typed in this chat for this request. Never guess,
   reuse or invent codes, and never retry a wrong code on your own.
