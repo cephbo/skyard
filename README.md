@@ -191,7 +191,7 @@ systemd/                         skyard-firewall, skyard-autodeploy (timer), hos
 nftables/host.nft                host inbound policy (template, adjust before enabling)
 hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.yml as an example
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
-workstation/skyard               wrapper for your workstation (laptop, desktop)
+workstation/                     wrapper and its installer for your workstation (laptop, desktop)
 install.sh                       set up a host from scratch (Arch Linux)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
@@ -321,34 +321,39 @@ example:
 
 Then run `skyard notify-test`, which tests each configured route.
 
-### Workstation
+## Your workstation
 
-Copy `workstation/skyard` into your `PATH` on the machine you work from (laptop, desktop). It
-runs `skyard` on the host over SSH (host `skynet`, or `SKYARD_SSH`). It requests a terminal only
-when you're at one, so `cat task.md | skyard run myapp -p -` works too.
-
-The wrapper shares one SSH connection between calls (`ControlMaster`). The first call connects,
-and the following ones reuse that connection for 10 minutes, without a new handshake. This
-applies only to the wrapper, not to your other `ssh` sessions. `SKYARD_SSH_MUX=0` turns it off.
-
-### Shell completion
-
-`skyard <Tab>` completes commands and options, as well as project names, sessions, run IDs,
-deploy targets and pending approval requests. On the host, `install.sh` and `update.sh` install
-it for zsh and bash; open a new shell to pick it up. On your workstation, the server generates the
-script through the wrapper:
+On the machine you work from (laptop, desktop), one script sets up the `skyard` command and its
+tab completion. Clone this repo there too, then:
 
 ```zsh
-mkdir -p ~/.zfunc && skyard completion zsh > ~/.zfunc/_skyard
-# in ~/.zshrc, before compinit:
-fpath=(~/.zfunc $fpath)
+./workstation/install.sh
 ```
 
-For bash: `skyard completion bash > ~/.local/share/bash-completion/completions/skyard`.
+It does four things:
+1. It copies the wrapper to `~/.local/bin/skyard` (or `~/bin/skyard`).
+2. It checks that the wrapper reaches the server over SSH: host `skynet`, or set `SKYARD_SSH`.
+3. It writes the completion for zsh (`~/.zfunc/_skyard`), and for bash if bash-completion is
+   installed.
+4. If your `~/.zshrc` needs a line for the completion, it prints that line and where it goes. It
+   never edits your shell config.
 
-Values from the server are kept for 30 seconds (`SKYARD_COMPLETION_TTL`), so repeated Tabs don't
-ask the server again. When an update changes the completion, `update.sh` reminds you to regenerate
-it on your workstation.
+The line is `fpath=(~/.zfunc $fpath)`, and it has to come before `compinit` runs. With
+oh-my-zsh, that means above `source $ZSH/oh-my-zsh.sh`. After `git pull`, run the script again:
+it refreshes the wrapper and the completion. `update.sh` on the server reminds you when that's
+needed.
+
+How the wrapper behaves:
+- **Commands run on the server.** `skyard` there works as if it were local. It requests a terminal
+  only when you're at one, so `cat task.md | skyard run myapp -p -` works too.
+- **One shared SSH connection** (`ControlMaster`). The first call connects, and the following ones
+  reuse that connection for 10 minutes. This applies only to the wrapper, not to your other `ssh`
+  sessions. `SKYARD_SSH_MUX=0` turns it off.
+- **Tab completion covers more than commands and options:** project names, sessions, run IDs,
+  deploy targets and pending approval requests. Values from the server are kept for 30 seconds
+  (`SKYARD_COMPLETION_TTL`), so repeated Tabs don't ask it again.
+
+On the server itself, `install.sh` and `update.sh` install the completion for zsh and bash.
 
 ## Updating
 
@@ -368,7 +373,7 @@ sudo ./update.sh
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |
 | `systemd/*` | installs them, `daemon-reload`, restarts the affected unit |
 | `migrations/NNNN-*.sh` | runs each new one once (see `migrations/README.md`) |
-| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/skyard` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
+| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
 
 Configs, secrets and state stay as they are. What it applied goes to
 `/var/lib/skyard/update-state.json`, and it ends with the problems `skyard doctor` finds. If it
