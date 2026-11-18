@@ -12,7 +12,9 @@ staging for `main`, and prod after an approval code from your authenticator app.
   `no-new-privileges`. They can reach the internet, but not the host or your private networks.
   Branches leave a workspace only as git bundles, which are checked before they are imported.
 - **Hermes is limited to an allowlist.** Its SSH key is tied to `skyard-gate`, which allows a
-  fixed set of commands. It cannot change settings, set secrets or approve prod deploys.
+  fixed set of commands. It cannot set secrets or approve anything itself: prod deploys and a
+  few host commands (like setting up a new project) only run after a code from your
+  authenticator.
 - **Everything is logged.** Every action goes to `/var/log/skyard/audit.jsonl` (append-only).
 
 ## How it works
@@ -43,8 +45,12 @@ staging for `main`, and prod after an approval code from your authenticator app.
   deployed app into its config and reloads it. The edge proxy in front of it (another machine)
   terminates TLS and forwards your app domains to the router.
 - **Notifications.** The CLI sends signed webhooks to Hermes when a run or deploy ends, and
-  Hermes relays them to Telegram. Prod approval requests go out as a push through ntfy with a
-  token Hermes never sees.
+  Hermes relays them to Telegram. Approval requests go out as a push through ntfy, with a token
+  Hermes never sees.
+- **Approvals.** Prod deploys and a few host commands need a code from your authenticator. The
+  requests wait in a queue, and only the oldest one is active and gets a push. You approve it by
+  replying with the code in the ntfy topic, or through Hermes or the host
+  (`skyard approve`). `skyard-approvals.service` reads the replies.
 - **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed.
   `skyard-firewall.service` keeps the container firewall rules in place, and
   `host-firewall.service` keeps the host's own inbound policy.
@@ -84,7 +90,8 @@ flowchart TB
     gate -->|"sudo, allowed commands"| cli
     cli -.->|"webhooks: results"| hermes
     cli -.->|"approval request"| ntfy
-    phone <-.-|"push"| ntfy
+    phone <-.->|"push, your reply"| ntfy
+    ntfy -.->|"replies with codes"| cli
     cli --- store
 
     cli -->|"run sessions,<br/>collect bundles"| agent
@@ -125,11 +132,26 @@ GitHub mode, through a pull request) and removes the preview. The autodeploy tim
 new `main` and deploys `staging.myapp.<app_domain>` the same way.
 
 **4. Prod needs your approval.** `skyard deploy myapp prod` (from you or Hermes):
-1. The CLI creates an approval request and sends a push through ntfy to your phone.
-2. You send the code from your authenticator app to Hermes in Telegram, which runs
-   `skyard approve <request> <code>`. You can also run that yourself on the host.
+1. The CLI queues an approval request. When it is the active one, a push through ntfy shows you
+   what will change.
+2. You reply with the code from your authenticator app in the ntfy topic, where
+   `skyard-approvals.service` picks it up. Or you send it to Hermes, which runs
+   `skyard approve <request> <code>`, or run that on the host yourself.
 3. The CLI checks the code against the secret only it holds. It backs up the app's data volumes,
    then deploys the release that staging runs, without rebuilding it.
+
+The same goes for the host commands Hermes may ask for with `skyard request`:
+- `init` from a GitHub URL
+- `drop`
+- `undeploy` of staging or prod
+- `redeploy`
+- `config set` and `config unset`
+- `env inherit` and `env copy`
+- `rename`
+
+The push shows the exact command, and once you approve it, that command runs as it is. Codes
+always go to the active request: if several requests come in at once, they wait in line, and
+the next one gets its push once the active one is approved, rejected (reply `no`) or expired.
 
 **5. A request reaches an app.** A browser asks for `myapp.<app_domain>`. The edge terminates TLS
 (asking the router first whether that name exists, for on-demand certificates) and forwards to
@@ -229,9 +251,16 @@ Keep a console (libvirt or IPMI) at hand the first time. After later edits:
    on-demand TLS, its `ask` URL is `http://<host>:8080/_router/tls-allowed`.
 4. **Logins.** `skyard staging-login` sets the shared login for staging and previews. With
    `skyard auth <project> prod add <user>`, an app gets its own logins.
-5. **Prod approvals.** `skyard otp-setup` connects your authenticator app. Put an ntfy token
-   (`NTFY_TOKEN=…`) into `/etc/skyard/secrets/ntfy.env`, and subscribe your phone to the topic
-   `skyard-approvals`.
+5. **Approvals.** `skyard otp-setup` connects your authenticator app. In ntfy:
+   - create a user for skyard (e.g. `skyard`), and put its token (`NTFY_TOKEN=…`) into
+     `/etc/skyard/secrets/ntfy.env`
+   - give that user and your phone's user read and write on the topic `skyard-approvals`, and
+     nobody else anything (`auth-default-access: deny-all`)
+   - subscribe your phone to the topic
+
+   With the message cache on disk (`cache-file` in ntfy's `server.yml`), no reply is lost when
+   ntfy restarts. `skyard notify-test` sends a test push, and `skyard doctor` checks the access
+   rights.
 6. **Variables.** Apps get their variables from `skyard env <project> staging|prod set VAR`.
    With `skyard env <project> inherit on`, staging and previews use the prod values, plus their
    own overrides.
@@ -347,7 +376,9 @@ skyard sessions / branches / diff / log    look at the work
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
-skyard approve <request> <code>            approve prod with your authenticator
+skyard approve <request> <code>            approve the active request (or reply with the code in ntfy)
+skyard requests / reject <request>         the approval queue
+skyard request <command>                   queue a host command for approval (what Hermes uses)
 skyard apps / app-logs / rollback          deployed apps
 skyard redeploy <p> <target>               restart the running release (host only, picks up new variables)
 skyard env / auth / config                 variables, logins, settings
