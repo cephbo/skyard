@@ -65,6 +65,9 @@ install -m 755 -o root -g root "$REPO/sbin/firewall" /opt/skyard/sbin/firewall
 install -m 755 -o root -g root "$REPO/hermes/skyard" /opt/skyard/hermes/bin/skyard
 install -m 644 -o root -g root "$REPO/hermes/SKILL.md" /opt/skyard/hermes/skills/skyard/SKILL.md
 ln -sfn /opt/skyard/bin/skyard /usr/local/bin/skyard
+install -d -m 755 /usr/local/share/zsh/site-functions /etc/bash_completion.d
+/opt/skyard/bin/skyard completion zsh >/usr/local/share/zsh/site-functions/_skyard
+/opt/skyard/bin/skyard completion bash >/etc/bash_completion.d/skyard
 note "skyard $(/opt/skyard/bin/skyard --version 2>/dev/null | awk '{print $2}') -> /usr/local/bin/skyard"
 
 # --- 3. Layout, group, global config ---------------------------------------------
