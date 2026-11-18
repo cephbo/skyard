@@ -30,7 +30,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -3726,14 +3726,268 @@ def cmd_auth(a):
 
 # --- CLI ---------------------------------------------------------------------
 
+# --- Shell completion ------------------------------------------------------------
+
+def completion_items(kind, project):
+    """(value, description) pairs for `skyard _complete <kind> [project]`."""
+    if kind == "projects":
+        for n in sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []:
+            cfg = load_config(n)
+            yield n, gh_repo(cfg) or f"local, branch {cfg['branch']}"
+        return
+    if kind == "requests":
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        files = sorted(os.listdir(APPROVALS_DIR)) if os.path.isdir(APPROVALS_DIR) else []
+        for f in files:
+            r = read_json(f"{APPROVALS_DIR}/{f}") if f.endswith(".json") and f != "otp-state.json" else None
+            if r and r.get("status") == "pending" and r.get("expires", "") > now_iso:
+                yield r["id"], f"prod {r.get('kind', 'deploy')} of {r.get('project')}"
+        return
+    if kind == "runs":
+        recs = [read_json(f"{RUNS_DIR}/{f}") for f in os.listdir(RUNS_DIR) if f.endswith(".json")] \
+            if os.path.isdir(RUNS_DIR) else []
+        recs = sorted((r for r in recs if r and (not project or r.get("project") == project)),
+                      key=lambda r: r.get("started") or "", reverse=True)
+        for r in recs[:30]:
+            what = (r.get("task") or r.get("prompt") or r.get("mode") or "").splitlines()
+            yield r["run"], f"{r.get('project')} {r.get('status')}: {what[0][:40] if what else ''}"
+        return
+    if kind == "config-keys":
+        for k in sorted(CONFIG_KEYS):
+            yield k, CONFIG_KEYS[k].__name__
+        return
+    if not project or not NAME_RE.match(project) or not os.path.isdir(f"{PROJECTS_ETC}/{project}"):
+        return
+    sessions = []
+    root = f"{STATE}/{project}/sessions"
+    for s in os.listdir(root) if os.path.isdir(root) else []:
+        m = read_json(f"{root}/{s}/meta.json")
+        if m:
+            sessions.append(m)
+    sessions.sort(key=lambda m: m.get("last_used") or "", reverse=True)
+    if kind == "sessions":
+        for m in sessions:
+            yield m["session"], m.get("title") or ""
+    elif kind == "targets":
+        yield "staging", "the main branch"
+        yield "prod", "asks for an approval code"
+        for m in sessions:
+            yield m["session"], f"preview: {m.get('title') or ''}"
+    elif kind == "deployed":
+        for st in all_instances(project):
+            inst = st.get("instance", "")
+            if inst.startswith("preview-"):
+                yield inst[8:], f"preview, release {st.get('release', '')}"
+            else:
+                yield inst, f"release {st.get('release', '')}"
+
+
+def complete_values(args):
+    """Hidden `skyard _complete <kind> [project]`: one value:description per line. Quiet on errors."""
+    try:
+        for value, desc in completion_items(args[0] if args else "", args[1] if len(args) > 1 else ""):
+            desc = " ".join(str(desc).replace(":", " ").split())[:70]
+            print(f"{value}:{desc}")
+    except Exception:
+        pass
+
+
+def completion_model():
+    """Commands, flags and positionals from the parser, with what to complete for each."""
+    p, sub = build_parser()
+    helps = {a.dest: a.help or "" for a in sub._choices_actions}
+    cmds = []
+    for name, sp in sub.choices.items():
+        groups = [[o for a in g._group_actions for o in a.option_strings] for g in sp._mutually_exclusive_groups]
+        flags, pos = [], []
+        for act in sp._actions:
+            if isinstance(act, argparse._HelpAction):
+                continue
+            if act.option_strings:
+                excl = sorted({o for g in groups if set(act.option_strings) & set(g) for o in g}
+                              | set(act.option_strings))
+                flags.append({"opts": act.option_strings, "help": act.help or "", "value": act.nargs != 0,
+                              "kind": "sessions" if act.dest == "session" else None, "excl": excl})
+            else:
+                pos.append({"dest": act.dest, "optional": act.nargs in ("?", "*"), "many": act.nargs == "*",
+                            "kind": completion_kind(name, act)})
+        cmds.append({"name": name, "help": helps.get(name, ""), "flags": flags, "pos": pos})
+    return cmds
+
+
+def completion_kind(cmd, act):
+    """What a positional completes to: a kind for `_complete`, a list of words, or None."""
+    if cmd == "env" and act.dest == "args":
+        return ["staging", "prod", "check", "inherit", "copy"]
+    if cmd == "auth" and act.dest == "env":
+        return ["staging", "prod"]
+    if act.choices:
+        return list(act.choices)
+    if act.dest == "name":
+        return None if cmd == "init" else "projects"
+    if act.dest == "target":
+        return "targets" if cmd == "deploy" else "deployed"
+    if cmd == "config" and act.dest == "key":
+        return "config-keys"
+    return {"session": "sessions", "run": "runs", "request": "requests"}.get(act.dest)
+
+
+def zsh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def render_zsh(cmds):
+    def action(kind):
+        if kind is None:
+            return " "
+        if isinstance(kind, list):
+            return "(" + " ".join(kind) + ")"
+        # Functions without arguments: _arguments inserts compadd options into an action's arguments.
+        return "_skyard_" + kind.replace("-", "_")
+    out = [f"#compdef skyard",
+           f"# zsh completion for skyard {VERSION}, generated by `skyard completion zsh`.",
+           "# Projects, sessions, runs and deploy targets come from `skyard _complete`; answers are",
+           "# kept for SKYARD_COMPLETION_TTL seconds (default 30), which helps over SSH.",
+           "",
+           "zmodload -F zsh/datetime p:EPOCHSECONDS 2>/dev/null",
+           "typeset -gA _skyard_cache _skyard_cache_at",
+           "",
+           "_skyard_values() {   # _skyard_values <kind> [project]",
+           '  local key="$*" ttl=${SKYARD_COMPLETION_TTL:-30}',
+           "  if [[ -z ${_skyard_cache_at[$key]} ]] || (( EPOCHSECONDS - _skyard_cache_at[$key] >= ttl )); then",
+           '    _skyard_cache[$key]="$(command skyard _complete "$@" 2>/dev/null)"',
+           "    _skyard_cache_at[$key]=$EPOCHSECONDS",
+           "  fi",
+           "  local -a items; items=(${(f)_skyard_cache[$key]})",
+           '  _describe -t "$1" "$1" items',
+           "}",
+           "_skyard_project() {   # the first positional after the command: the project",
+           "  local w; for w in ${words[2,CURRENT-1]}; do [[ $w == -* ]] || { print -r -- $w; return; }; done",
+           "}",
+           '_skyard_projects()    { _skyard_values projects; }',
+           '_skyard_runs()        { _skyard_values runs; }',
+           '_skyard_requests()    { _skyard_values requests; }',
+           '_skyard_config_keys() { _skyard_values config-keys; }',
+           '_skyard_sessions()    { _skyard_values sessions "$(_skyard_project)"; }',
+           '_skyard_targets()     { _skyard_values targets "$(_skyard_project)"; }',
+           '_skyard_deployed()    { _skyard_values deployed "$(_skyard_project)"; }',
+           "",
+           "_skyard() {",
+           "  local -a cmds",
+           "  cmds=("]
+    for c in cmds:
+        out.append("    " + zsh_quote(f"{c['name']}:{c['help']}"))
+    out += ["  )",
+            "  if (( CURRENT == 2 )); then",
+            "    _describe -t commands 'skyard command' cmds",
+            "    return",
+            "  fi",
+            "  local cmd=$words[2]",
+            "  shift words; (( CURRENT-- ))",
+            "  case $cmd in"]
+    for c in cmds:
+        specs = []
+        for f in c["flags"]:
+            help_ = f["help"].replace("[", "\\[").replace("]", "\\]")
+            excl = "(" + " ".join(f["excl"]) + ")"
+            opts = f["opts"][0] if len(f["opts"]) == 1 else "{" + ",".join(f["opts"]) + "}"
+            val = f":{f['opts'][-1].lstrip('-')}:{action(f['kind'])}" if f["value"] else ""
+            specs.append(zsh_quote(excl) + opts + zsh_quote(f"[{help_}]{val}"))
+        for i, ps in enumerate(c["pos"], 1):
+            if ps["many"]:
+                specs.append(zsh_quote(f"*::{ps['dest']}:{action(ps['kind'])}"))
+            else:
+                specs.append(zsh_quote(f"{i}:{':' if ps['optional'] else ''}{ps['dest']}:{action(ps['kind'])}"))
+        body = " \\\n        ".join(specs) if specs else "&& return 0"
+        out.append(f"    ({c['name']}) _arguments -S \\\n        {body} ;;" if specs
+                   else f"    ({c['name']}) _message 'no arguments' ;;")
+    out += ["  esac", "}", "", '_skyard "$@"', ""]
+    return "\n".join(out)
+
+
+def render_bash(cmds):
+    def words(kind, proj='"$(_skyard_project)"'):
+        if kind is None:
+            return ""
+        if isinstance(kind, list):
+            return " ".join(kind)
+        return f"$(_skyard_values {kind} {proj})" if kind in ("sessions", "targets", "deployed") \
+            else f"$(_skyard_values {kind})"
+    out = [f"# bash completion for skyard {VERSION}, generated by `skyard completion bash`.",
+           "# Dynamic values come from `skyard _complete`, kept for SKYARD_COMPLETION_TTL seconds (default 30).",
+           "declare -gA _skyard_cache _skyard_cache_at",
+           "_skyard_values() {",
+           '  local key="$*" ttl=${SKYARD_COMPLETION_TTL:-30} now',
+           "  printf -v now '%(%s)T' -1",
+           "  if [[ -z ${_skyard_cache_at[$key]} ]] || (( now - _skyard_cache_at[$key] >= ttl )); then",
+           '    _skyard_cache[$key]="$(command skyard _complete "$@" 2>/dev/null | cut -d: -f1)"',
+           "    _skyard_cache_at[$key]=$now",
+           "  fi",
+           '  printf "%s\\n" "${_skyard_cache[$key]}"',
+           "}",
+           "_skyard_project() {",
+           "  local i w",
+           "  for ((i = 2; i < COMP_CWORD; i++)); do",
+           '    w=${COMP_WORDS[i]}',
+           '    if [[ $w == -* ]]; then [[ " $_skyard_vflags " == *" $w "* ]] && ((i++)); else echo "$w"; return; fi',
+           "  done",
+           "}",
+           "_skyard() {",
+           '  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} cmd=${COMP_WORDS[1]} list=""',
+           "  if (( COMP_CWORD == 1 )); then",
+           '    COMPREPLY=($(compgen -W "' + " ".join(c["name"] for c in cmds) + '" -- "$cur")); return',
+           "  fi",
+           "  local flags=\"\" _skyard_vflags=\"\"",
+           "  case $cmd in"]
+    for c in cmds:
+        allf = " ".join(o for f in c["flags"] for o in f["opts"])
+        vf = " ".join(o for f in c["flags"] if f["value"] for o in f["opts"])
+        out.append(f'    {c["name"]}) flags="{allf}"; _skyard_vflags="{vf}" ;;')
+    out += ["  esac",
+            '  if [[ " $_skyard_vflags " == *" $prev "* ]]; then',
+            '    case "$prev" in -s|--session) [[ $cmd == app-logs ]] || list="$(_skyard_values sessions "$(_skyard_project)")" ;; esac',
+            '    COMPREPLY=($(compgen -W "$list" -- "$cur")); return',
+            "  fi",
+            '  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W "$flags" -- "$cur")); return; fi',
+            "  local i n=0 w",
+            "  for ((i = 2; i < COMP_CWORD; i++)); do",
+            '    w=${COMP_WORDS[i]}',
+            '    if [[ $w == -* ]]; then [[ " $_skyard_vflags " == *" $w "* ]] && ((i++)); else ((n++)); fi',
+            "  done",
+            '  case "$cmd:$n" in']
+    for c in cmds:
+        for i, ps in enumerate(c["pos"]):
+            w = words(ps["kind"])
+            if w:
+                pat = f"{c['name']}:{i}" if not ps["many"] else f"{c['name']}:{i}"
+                out.append(f'    {pat}) list="{w}" ;;')
+    out += ["  esac",
+            '  COMPREPLY=($(compgen -W "$list" -- "$cur"))',
+            "}",
+            "complete -F _skyard skyard",
+            ""]
+    return "\n".join(out)
+
+
+def cmd_completion(a):
+    cmds = completion_model()
+    print(render_zsh(cmds) if a.shell == "zsh" else render_bash(cmds), end="")
+
+
 def main():
     # Called as a normal user: re-run through sudo, with the exact path the
     # sudoers rule names (e.g. "cb ALL=(root) NOPASSWD: /opt/skyard/bin/skyard").
-    if os.geteuid() != 0 and not (len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "--version")):
+    first = sys.argv[1] if len(sys.argv) > 1 else ""
+    if os.geteuid() != 0 and first not in ("-h", "--help", "--version", "completion"):
+        # Completion must never stop to ask for a password: -n fails quietly instead.
+        quiet = ["-n"] if first == "_complete" else []
         try:
-            os.execv("/usr/bin/sudo", ["sudo", os.path.realpath(__file__), *sys.argv[1:]])
+            os.execv("/usr/bin/sudo", ["sudo", *quiet, os.path.realpath(__file__), *sys.argv[1:]])
         except OSError as e:
             die(f"cannot run sudo: {e}")
+    if first == "_complete":
+        complete_values(sys.argv[2:])
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "_worker":
         require_root()
         run_worker(sys.argv[2])
@@ -3743,6 +3997,12 @@ def main():
         deploy_worker(sys.argv[2])
         return
 
+    p, sub = build_parser()
+    a = p.parse_args()
+    a.fn(a)
+
+
+def build_parser():
     p = argparse.ArgumentParser(prog="skyard", description="Sandboxed coding agents and app deploys, one bare repo per project.")
     p.add_argument("--version", action="version", version=f"skyard {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
@@ -3981,11 +4241,18 @@ def main():
     s = sub.add_parser("autodeploy", help="deploy staging when main moved; remove merged previews")
     s.set_defaults(fn=cmd_autodeploy)
 
+    s = sub.add_parser("completion", help="print a shell completion script: completion zsh|bash",
+                       description="Prints a completion script for zsh or bash. Install it, for zsh: "
+                                   "skyard completion zsh > /usr/local/share/zsh/site-functions/_skyard "
+                                   "(update.sh does this on the host). For bash: "
+                                   "skyard completion bash > /etc/bash_completion.d/skyard")
+    s.add_argument("shell", choices=["zsh", "bash"])
+    s.set_defaults(fn=cmd_completion)
+
     # No abbreviated options (--pur for --purge): the gate checks flags by their exact name.
     for parser in (p, *sub.choices.values()):
         parser.allow_abbrev = False
-    a = p.parse_args()
-    a.fn(a)
+    return p, sub
 
 
 if __name__ == "__main__":
