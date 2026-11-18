@@ -42,6 +42,7 @@ FLAGS = {
     "config":    (set(), JSON),
     "doctor":    (set(), set()),
     "deploy":    (set(), WAIT | JSON),
+    "deploy-setup": ({"-m", "--model"}, {"--refresh"} | JSON),
     "rollback":  (set(), WAIT | JSON),
     "undeploy":  (set(), set()),
     "apps":      (set(), JSON),
