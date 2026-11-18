@@ -1,0 +1,3802 @@
+#!/usr/bin/python3 -I
+"""skyard - sandboxed coding agents in the cloud, and deploys of what they build.
+
+One bare repo per project, one sandboxed agent container per session, previews,
+staging and approval-gated prod deploys behind a Caddy router.
+Run every command with sudo (it re-runs itself via sudo). See `skyard --help`.
+"""
+import argparse
+import base64
+import datetime as dt
+import fcntl
+import getpass
+import grp
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.request
+
+VERSION = "0.7.0"
+
+# --- Locations (standard Linux layout, everything named "skyard") -----------
+ETC = "/etc/skyard"
+GLOBAL_CONFIG = f"{ETC}/skyard.toml"
+PROJECTS_ETC = f"{ETC}/projects"
+GIT_ROOT = "/srv/skyard/git"
+WS_ROOT = "/srv/skyard/workspaces"
+STATE = "/var/lib/skyard"
+RUNS_DIR = f"{STATE}/runs"
+TMP_DIR = f"{STATE}/tmp"
+AUDIT_LOG = "/var/log/skyard/audit.jsonl"
+
+AGENT_UID = 1000          # user "sysadmin" inside the pi-agent image
+AGENT_GID = 1000
+GIT_GROUP = "skyard"      # members may fetch/push the bare repos
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+ID_RE = re.compile(r"^[0-9a-f]{8}$")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+
+DEFAULTS = {
+    "image": "ghcr.io/hambn/pi-agent:ubuntu-browser",
+    "runtime": "runc",                 # set to "runsc" once gVisor works
+    "network": "skyard-net",
+    "dns": ["1.1.1.1", "9.9.9.9"],
+    "env_file": f"{ETC}/secrets/openrouter.env",
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1017",
+    "timeout_minutes": 60,
+    "memory": "4g",
+    "cpus": "2",
+    "pids_limit": 512,
+    "shm_size": "1g",
+    "git_name": "skyard",
+    "git_email": "skyard@localhost",
+    "branch": "main",
+    "github_env": f"{ETC}/secrets/github.env",
+    # deploys
+    "app_domain": "",
+    "router_dir": "/var/lib/docker/compose/router",
+    "router_service": "router",
+    "deploy_subnet_pool": "10.234.0.0/16",
+    "port_range": [20000, 29999],
+    "max_previews": 3,
+    "auto_preview": True,
+    "auto_staging": True,
+    "build_timeout_minutes": 20,
+    "health_timeout_seconds": 90,
+    "app_memory": "1g",
+    "app_cpus": "1",
+    "app_pids_limit": 256,
+    "public_build_prefixes": ["VITE_", "NEXT_PUBLIC_", "PUBLIC_", "REACT_APP_"],
+    "staging_auth_file": f"{ETC}/secrets/staging-auth",
+    # prod approvals
+    "totp_file": f"{ETC}/secrets/totp.json",
+    "approval_ntfy_url": "http://127.0.0.1:7884",
+    "approval_ntfy_topic": "skyard-approvals",
+    "approval_ntfy_env": f"{ETC}/secrets/ntfy.env",
+    "approval_minutes": 15,
+    "backup_keep": 5,
+    "env_inherit": False,             # staging/previews use prod.env, with staging.env overrides
+    "runtimes": {
+        "python3.12": {"build": "python:3.12-slim", "run": "python:3.12-slim"},
+        "python3.13": {"build": "python:3.13-slim", "run": "python:3.13-slim"},
+        "node22": {"build": "node:22-slim", "run": "node:22-slim"},
+        "node24": {"build": "node:24-slim", "run": "node:24-slim"},
+        "go1.25": {"build": "golang:1.25-bookworm", "run": "debian:bookworm-slim"},
+    },
+}
+
+GLOBAL_TEMPLATE = """\
+# Global settings for the skyard CLI. Projects can override any key
+# in /etc/skyard/projects/<name>/project.toml.
+
+image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
+runtime = "runc"            # "runsc" = gVisor, once installed
+network = "skyard-net"
+dns = ["1.1.1.1", "9.9.9.9"]
+env_file = "/etc/skyard/secrets/openrouter.env"
+
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+
+timeout_minutes = 60        # headless runs only
+memory = "4g"
+cpus = "2"
+pids_limit = 512
+shm_size = "1g"
+
+# Identity for merge and revert commits made by the CLI
+git_name = "skyard"
+git_email = "skyard@localhost"
+
+# GitHub token for projects with a [github] section (never mounted into containers)
+github_env = "/etc/skyard/secrets/github.env"
+
+# Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
+# app_domain = "app.example.com"
+# router_dir = "/var/lib/docker/compose/router"
+# max_previews = 3
+# auto_preview = true          # deploy a preview when a run ends with commits
+# auto_staging = true          # deploy staging when main changes
+# [runtimes."python3.12"]      # runtimes deploy.toml may choose (defaults built in)
+# build = "python:3.12-slim"
+# run = "python:3.12-slim"
+
+# Notify Hermes when a headless run ends (signed webhook, see `skyard notify-test`)
+# [notify]
+# url = "http://127.0.0.1:8644/webhooks/skyard-runs"
+# secret_file = "/etc/skyard/secrets/hermes-webhook.secret"
+# deploy_url = "http://127.0.0.1:8644/webhooks/skyard-deploys"      # optional, own template
+# deploy_secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+"""
+
+PROJECT_TEMPLATE = """\
+# Project "{name}". Any key from /etc/skyard/skyard.toml can be overridden here.
+
+branch = {branch}
+upstream = {upstream}       # where the repo was imported from (informational)
+
+# model = "deepseek/deepseek-v4.1-flash-1017"
+# timeout_minutes = 60
+# memory = "4g"
+# cpus = "2"
+# runtime = "runc"
+
+# GitHub mode: main lives on GitHub, agent branches become pull requests.
+{github}
+# merge_method = "merge"     # or "squash", "rebase"
+"""
+
+AGENTS_MD_TEMPLATE = """\
+# House rules
+
+- You work in /workspace on the git branch `{branch}`. Commit early and
+  often with clear messages. Do not switch branches, and do not push.
+- The latest `{base}` branch of the project is available as
+  `upstream/{base}`. It is refreshed at the start of every run.
+- You have internet access, but no access to docker, sudo, the host or
+  other services. Do not try to work around this.
+- If you need a decision or information from the user to continue, stop
+  and start your final message with `BLOCKED: ` followed by your question.
+- When you are done, end with a short summary: what you changed, and how
+  to test it.
+"""
+
+REBASE_PROMPT = (
+    "Rebase your branch onto upstream/{base}: run `git rebase upstream/{base}`, "
+    "resolve all conflicts so that both sides' intentions are kept, run the "
+    "tests if the project has any, and make sure everything is committed. "
+    "If a conflict needs a decision from the user, stop with BLOCKED."
+)
+
+
+# --- Small helpers -----------------------------------------------------------
+
+def die(msg, code=1):
+    print(f"skyard: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def actor():
+    return os.environ.get("SUDO_USER") or pwd.getpwuid(os.getuid()).pw_name
+
+
+def require_root():
+    if os.geteuid() != 0:
+        die("run this with sudo")
+
+
+def audit(action, **details):
+    entry = {"ts": now(), "actor": actor(), "action": action, **details}
+    new = not os.path.exists(AUDIT_LOG)
+    os.makedirs(os.path.dirname(AUDIT_LOG), mode=0o700, exist_ok=True)
+    with open(AUDIT_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    if new:
+        os.chmod(AUDIT_LOG, 0o600)
+        # Append-only where the filesystem supports it.
+        subprocess.run(["chattr", "+a", AUDIT_LOG],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, data, mode=0o600):
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def toml_str(value):
+    return json.dumps(value)  # a JSON string is a valid TOML basic string
+
+
+def git(gitdir, *args, check=True, env=None):
+    """Run git in a trusted bare repo, with hooks disabled."""
+    cmd = ["git", "-c", f"safe.directory={gitdir}", "-c", "core.hooksPath=/dev/null",
+           "--git-dir", gitdir, *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args[:2])} failed: {r.stderr.strip()}")
+    return r
+
+
+def git_identity_env(cfg):
+    env = dict(os.environ)
+    env.update({
+        "GIT_AUTHOR_NAME": cfg["git_name"], "GIT_AUTHOR_EMAIL": cfg["git_email"],
+        "GIT_COMMITTER_NAME": cfg["git_name"], "GIT_COMMITTER_EMAIL": cfg["git_email"],
+    })
+    return env
+
+
+def lchown_tree(path, uid, gid):
+    """Chown a tree without following symlinks. Only use on trees we just created."""
+    os.lchown(path, uid, gid)
+    for root, dirs, files in os.walk(path):
+        for name in dirs + files:
+            os.lchown(os.path.join(root, name), uid, gid)
+
+
+def remove_path(path):
+    """Remove a file, symlink or directory without following symlinks."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+# --- Paths and config --------------------------------------------------------
+
+def gitdir(name):
+    return f"{GIT_ROOT}/{name}.git"
+
+
+def proj_etc(name):
+    return f"{PROJECTS_ETC}/{name}"
+
+
+def ws_dir(name, session):
+    return f"{WS_ROOT}/{name}/{session}"
+
+
+def sess_dir(name, session):
+    return f"{STATE}/{name}/sessions/{session}"
+
+
+def load_config(name=None):
+    cfg = dict(DEFAULTS)
+    cfg["runtimes"] = dict(DEFAULTS["runtimes"])
+    for path in [GLOBAL_CONFIG] + ([f"{proj_etc(name)}/project.toml"] if name else []):
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+            runtimes = data.pop("runtimes", None)
+            cfg.update(data)
+            if runtimes:
+                cfg["runtimes"].update(runtimes)
+    if not BRANCH_RE.match(str(cfg["branch"])):
+        die(f"invalid branch name in config: {cfg['branch']!r}")
+    return cfg
+
+
+def check_name(name):
+    if not NAME_RE.match(name):
+        die("project names use lowercase letters, digits and dashes (max 40 chars)")
+
+
+def require_project(name):
+    check_name(name)
+    if not os.path.isdir(gitdir(name)) or not os.path.isdir(proj_etc(name)):
+        die(f"unknown project '{name}' (see: skyard projects)")
+
+
+def require_session(name, session):
+    if not ID_RE.match(session):
+        die("session IDs are 8 hex characters")
+    meta = read_json(f"{sess_dir(name, session)}/meta.json")
+    if meta is None:
+        die(f"unknown session '{session}' in project '{name}' (see: skyard sessions {name})")
+    return meta
+
+
+def lock_session(name, session):
+    """Exclusive, non-blocking lock. Returns the fd (kept open) or None if busy."""
+    fd = os.open(f"{sess_dir(name, session)}/lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# --- Docker ------------------------------------------------------------------
+
+def docker_base(cfg, network, name=None, labels=None):
+    args = ["docker", "run", "--rm"]
+    if name:
+        args += ["--name", name]
+    args += [
+        "--runtime", cfg["runtime"],
+        "--network", network,
+        "--cap-drop=ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", str(cfg["pids_limit"]),
+        "--memory", str(cfg["memory"]),
+        "--cpus", str(cfg["cpus"]),
+        "--shm-size", str(cfg["shm_size"]),
+    ]
+    for k, v in (labels or {}).items():
+        args += ["--label", f"skyard.{k}={v}"]
+    return args
+
+
+def sandbox_sh(cfg, workspace, script, mounts=(), timeout=300):
+    """Run a shell script inside a throwaway container without network.
+
+    Used for every git operation that touches an agent's workspace, so that
+    agent-controlled git config or hooks never run on the host.
+    """
+    args = docker_base(cfg, "none", labels={"helper": "1"})
+    args += ["-v", f"{workspace}:/workspace", "-w", "/workspace"]
+    for m in mounts:
+        args += ["-v", m]
+    args += ["--entrypoint", "sh", cfg["image"], "-c", script]
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", "helper timed out")
+
+
+# --- Sessions ----------------------------------------------------------------
+
+def create_session(name, cfg, title):
+    session = secrets.token_hex(4)
+    gd, ws, sd = gitdir(name), ws_dir(name, session), sess_dir(name, session)
+    base_branch = cfg["branch"]
+    base = git(gd, "rev-parse", f"refs/heads/{base_branch}").stdout.strip()
+
+    os.makedirs(sd, mode=0o700)
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", f"safe.directory={gd}",
+                    "clone", "-q", "--no-local", "--branch", base_branch, gd, ws], check=True)
+
+    def wsgit(*a):
+        subprocess.run(["git", "-C", ws, "-c", "core.hooksPath=/dev/null", *a], check=True)
+
+    wsgit("remote", "remove", "origin")
+    wsgit("checkout", "-q", "-b", f"agent/{session}")
+    wsgit("update-ref", f"refs/remotes/upstream/{base_branch}", base)
+    wsgit("config", "user.name", f"pi agent {session}")
+    wsgit("config", "user.email", f"agent-{session}@skyard.local")
+    lchown_tree(ws, AGENT_UID, AGENT_GID)   # fresh tree, nothing agent-made yet
+
+    pi = f"{sd}/pi"
+    os.makedirs(pi)
+    os.chown(pi, AGENT_UID, AGENT_GID)
+
+    meta = {"session": session, "project": name, "branch": f"agent/{session}",
+            "base": base, "base_branch": base_branch, "title": title,
+            "created": now(), "last_used": now(), "runs": 0, "last_run": None}
+    write_json(f"{sd}/meta.json", meta)
+    audit("session_create", project=name, session=session, base=base)
+    return session, meta
+
+
+def latest_session(name):
+    root = f"{STATE}/{name}/sessions"
+    metas = [read_json(f"{root}/{s}/meta.json") for s in os.listdir(root)] if os.path.isdir(root) else []
+    metas = [m for m in metas if m]
+    return max(metas, key=lambda m: m["last_used"]) if metas else None
+
+
+def prepare_pi_dir(name, session, meta):
+    """Reset pi's config dir to a clean state, keeping only its conversation history."""
+    pi = f"{sess_dir(name, session)}/pi"
+    for entry in os.scandir(pi):
+        if entry.name != "sessions":
+            remove_path(entry.path)
+    src = f"{proj_etc(name)}/AGENTS.md"
+    if os.path.exists(src):
+        with open(src, encoding="utf-8") as f:
+            text = f.read().replace("{branch}", meta["branch"]).replace("{base}", meta["base_branch"])
+        cfg = load_config(name)
+        text += DEPLOY_RULES.replace("{runtimes}", ", ".join(sorted(cfg["runtimes"]))).replace(
+            "{prefixes}", ", ".join(cfg["public_build_prefixes"]))
+        fd = os.open(f"{pi}/AGENTS.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+def refresh_upstream(name, session, meta, cfg):
+    """Give the workspace the latest base branch as upstream/<branch>, via a bundle."""
+    base_branch = meta["base_branch"]
+    os.makedirs(TMP_DIR, mode=0o700, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=TMP_DIR)
+    try:
+        bundle = f"{tmp}/base.bundle"
+        git(gitdir(name), "bundle", "create", "-q", bundle, f"refs/heads/{base_branch}")
+        os.chmod(tmp, 0o755)
+        os.chmod(bundle, 0o644)
+        script = (f"git fetch -q --no-tags /incoming/base.bundle "
+                  f"'+refs/heads/{base_branch}:refs/remotes/upstream/{base_branch}'")
+        r = sandbox_sh(cfg, ws_dir(name, session), script, mounts=[f"{tmp}:/incoming:ro"])
+        if r.returncode != 0:
+            print(f"skyard: warning: could not refresh upstream/{base_branch}: {r.stderr.strip()}",
+                  file=sys.stderr)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def export_branch(name, session, meta, cfg, warnings=None):
+    """Copy the session branch into the bare repo. Returns commits ahead of base, or None.
+    Problems that leave work behind in the workspace are added to `warnings` (and printed)."""
+    warnings = [] if warnings is None else warnings
+    branch, base = meta["branch"], meta["base"]
+    upstream = f"refs/remotes/upstream/{meta['base_branch']}"
+    os.makedirs(TMP_DIR, mode=0o700, exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=TMP_DIR)
+    os.chown(tmp, AGENT_UID, AGENT_GID)
+    try:
+        script = f"""
+set -e
+b='{branch}'
+cur=$(git symbolic-ref --quiet --short HEAD || true)
+[ -d .git/rebase-merge ] || [ -d .git/rebase-apply ] && echo "WARN a rebase is still in progress"
+if [ "$cur" = "$b" ]; then
+  if [ -n "$(git status --porcelain)" ]; then
+    git add -A && git commit -q -m 'skyard: auto-commit uncommitted changes'
+  fi
+else
+  echo "WARN the workspace is not on $b (it is on ${{cur:-a detached HEAD}}); work outside $b is not exported"
+  [ -n "$(git status --porcelain)" ] && echo "WARN the workspace has uncommitted changes outside $b"
+fi
+git rev-parse --verify -q "refs/heads/$b" >/dev/null || {{ echo NOBRANCH; exit 0; }}
+ex=''
+git rev-parse --verify -q '{upstream}' >/dev/null && ex='^{upstream}'
+n=$(git rev-list --count "$b" '^{base}' $ex)
+[ "$n" = 0 ] && {{ echo EMPTY; exit 0; }}
+git bundle create -q /out/branch.bundle "$b" '^{base}' $ex
+echo "OK $n"
+"""
+        r = sandbox_sh(cfg, ws_dir(name, session), script, mounts=[f"{tmp}:/out"])
+        for line in r.stdout.splitlines():
+            if line.startswith("WARN "):
+                warnings.append(line[5:])
+                print(f"skyard: warning: {line[5:]}", file=sys.stderr)
+        last = (r.stdout.strip().splitlines() or [""])[-1]
+        if r.returncode != 0:
+            print(f"skyard: warning: export failed: {r.stderr.strip()}", file=sys.stderr)
+            return None
+        if last in ("EMPTY", "NOBRANCH"):
+            return 0
+        bundle = f"{tmp}/branch.bundle"
+        if not last.startswith("OK ") or os.path.islink(bundle) or not os.path.isfile(bundle):
+            print("skyard: warning: export produced no usable bundle", file=sys.stderr)
+            return None
+        gd = gitdir(name)
+        if git(gd, "bundle", "verify", "-q", bundle, check=False).returncode != 0:
+            print("skyard: warning: bundle failed verification, not imported", file=sys.stderr)
+            return None
+        git(gd, "fetch", "-q", "--no-tags", bundle,
+            f"+refs/heads/{branch}:refs/heads/{branch}")
+        count = git(gd, "rev-list", "--count",
+                    f"refs/heads/{meta['base_branch']}..refs/heads/{branch}").stdout.strip()
+        audit("branch_export", project=name, session=session, ahead=int(count))
+        return int(count)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --- GitHub ------------------------------------------------------------------
+
+GITHUB_RE = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)"
+                       r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def git_error(stderr, limit=300):
+    """Compact one-line version of a git error message."""
+    lines = [l.strip() for l in (stderr or "").splitlines() if l.strip()]
+    return (" / ".join(lines) or "unknown error")[:limit]
+
+
+def gh_repo(cfg):
+    repo = (cfg.get("github") or {}).get("repo")
+    if repo and not REPO_RE.match(repo):
+        die(f"invalid github.repo {repo!r} (expected owner/name)")
+    return repo
+
+
+def gh_token(cfg):
+    try:
+        with open(cfg["github_env"], encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("GITHUB_TOKEN="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    die(f"GITHUB_TOKEN missing in {cfg['github_env']}")
+
+
+def gh_url(repo):
+    return f"https://github.com/{repo}.git"
+
+
+def gh_git_env(token):
+    """Auth via environment, so the token never shows up in a process list."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env = dict(os.environ)
+    env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"})
+    return env
+
+
+def gh_api(token, method, path, body=None):
+    """Returns (status, parsed JSON or text)."""
+    req = urllib.request.Request(
+        f"https://api.github.com{path}", method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "skyard-cli",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    except (urllib.error.URLError, OSError) as e:
+        return 0, str(e)
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, raw.decode(errors="replace")
+
+
+def preflight(name, cfg, allow_stale=False):
+    """Checks before a run starts, so problems fail the command right away."""
+    problems = []
+    if not os.path.isfile(cfg["env_file"]):
+        problems.append(f"secrets file {cfg['env_file']} is missing")
+    if subprocess.run(["docker", "image", "inspect", cfg["image"]],
+                      capture_output=True).returncode != 0:
+        problems.append(f"docker is not reachable or image {cfg['image']} is missing")
+    repo = gh_repo(cfg)
+    if repo:
+        if not os.path.isfile(cfg["github_env"]):
+            problems.append(f"GitHub token file {cfg['github_env']} is missing")
+        else:
+            br = cfg["branch"]
+            r = git(gitdir(name), "fetch", "-q", "--no-tags", gh_url(repo),
+                    f"+refs/heads/{br}:refs/heads/{br}", check=False, env=gh_git_env(gh_token(cfg)))
+            if r.returncode != 0:
+                msg = f"cannot fetch {br} from github.com/{repo}: {git_error(r.stderr)}"
+                if allow_stale:
+                    print(f"skyard: warning: {msg} (continuing with the last known {br})", file=sys.stderr)
+                else:
+                    problems.append(msg + " (check the token's repository access; "
+                                    "--allow-stale runs from the last known state)")
+    if problems:
+        die("cannot start the run:\n  - " + "\n  - ".join(problems))
+
+
+def sync_base(name, cfg, strict=False):
+    """GitHub mode: update the base branch in the bare repo from GitHub."""
+    repo = gh_repo(cfg)
+    if not repo:
+        return
+    br = cfg["branch"]
+    r = git(gitdir(name), "fetch", "-q", "--no-tags", gh_url(repo),
+            f"+refs/heads/{br}:refs/heads/{br}", check=False, env=gh_git_env(gh_token(cfg)))
+    if r.returncode != 0:
+        msg = f"could not fetch {br} from GitHub ({repo}): {r.stderr.strip()}"
+        if strict:
+            die(msg)
+        print(f"skyard: warning: {msg}", file=sys.stderr)
+
+
+def gh_open_pr(token, repo, branch):
+    owner = repo.split("/")[0]
+    st, data = gh_api(token, "GET", f"/repos/{repo}/pulls?state=open&head={owner}:{branch}")
+    if st == 200 and data:
+        return data[0]
+    return None
+
+
+def gh_publish(name, session, meta, rec, cfg):
+    """Push the session branch to GitHub and open or update its pull request."""
+    repo = gh_repo(cfg)
+    if not repo:
+        return None
+    token = gh_token(cfg)
+    branch = meta["branch"]
+    r = git(gitdir(name), "push", "-q", "--force", gh_url(repo),
+            f"refs/heads/{branch}:refs/heads/{branch}", check=False, env=gh_git_env(token))
+    if r.returncode != 0:
+        return None, f"push to GitHub failed: {git_error(r.stderr)}"
+    summary = (rec.get("message") or "").strip() or "-"
+    task = (rec.get("prompt") or "").strip() or "(interactive session)"
+    pr = gh_open_pr(token, repo, branch)
+    if pr is None:
+        body = (f"**Task**\n\n{task}\n\n**Agent summary** (run `{rec['run']}`, status {rec['status']})\n\n"
+                f"{summary}\n\n---\nSession `{session}` of project `{name}`, opened by the skyard CLI. "
+                f"Merge here or with `skyard merge {name} {session}`.")
+        st, data = gh_api(token, "POST", f"/repos/{repo}/pulls", {
+            "title": f"{branch}: {meta['title']}"[:120], "head": branch,
+            "base": cfg["branch"], "body": body[:60000]})
+        if st != 201:
+            msg = data.get("message") if isinstance(data, dict) else data
+            return None, f"could not open a pull request: HTTP {st} {msg}"
+        pr = data
+    else:
+        gh_api(token, "POST", f"/repos/{repo}/issues/{pr['number']}/comments", {
+            "body": (f"**Run `{rec['run']}`** (status {rec['status']})\n\n"
+                     f"Task: {task}\n\n{summary}")[:60000]})
+    info = {"number": pr["number"], "url": pr["html_url"]}
+    meta["pr"] = info
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("github_publish", project=name, session=session, pr=info["number"])
+    return info, None
+
+
+def gh_delete_branch(token, repo, branch):
+    gh_api(token, "DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+
+
+# --- Runs --------------------------------------------------------------------
+
+def run_path(run_id, ext="json"):
+    return f"{RUNS_DIR}/{run_id}.{ext}"
+
+
+def load_run(run_id):
+    if not ID_RE.match(run_id):
+        die("run IDs are 8 hex characters")
+    rec = read_json(run_path(run_id))
+    if rec is None:
+        die(f"unknown run '{run_id}' (see: skyard runs)")
+    return rec
+
+
+def pi_container_args(cfg, name, session, run_id, interactive):
+    if not os.path.isfile(cfg["env_file"]):
+        die(f"missing secrets file {cfg['env_file']}")
+    args = docker_base(cfg, cfg["network"], name=f"skyard-{run_id}",
+                       labels={"project": name, "session": session, "run": run_id})
+    for d in cfg["dns"]:
+        args += ["--dns", d]
+    args += ["-v", f"{ws_dir(name, session)}:/workspace",
+             "-v", f"{sess_dir(name, session)}/pi:/pi",
+             "-w", "/workspace",
+             "-e", "PI_CODING_AGENT_DIR=/pi",
+             "--env-file", cfg["env_file"]]
+    if interactive:
+        args += ["-it"]
+    return args + [cfg["image"]]
+
+
+def start_run(name, session_mode, prompt, model_override=None, allow_stale=False):
+    """session_mode: None (new), "continue", or a session ID."""
+    cfg = load_config(name)
+    model = model_override or cfg["model"]
+    interactive = prompt is None
+    if interactive and not sys.stdin.isatty():
+        die("interactive mode needs a terminal; pass -p \"task\" for a headless run")
+
+    preflight(name, cfg, allow_stale)
+    if session_mode is None:
+        text = (prompt or "").strip()
+        title = text.splitlines()[0][:72] if text else "interactive session"
+        session, meta = create_session(name, cfg, title)
+    elif session_mode == "continue":
+        meta = latest_session(name)
+        if meta is None:
+            die(f"project '{name}' has no sessions yet")
+        session = meta["session"]
+    else:
+        session = session_mode
+        meta = require_session(name, session)
+
+    lock_fd = lock_session(name, session)
+    if lock_fd is None:
+        die(f"session {session} is busy with another run")
+
+    os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
+    run_id = secrets.token_hex(4)
+    resume = meta["runs"] > 0
+    rec = {"run": run_id, "project": name, "session": session, "branch": meta["branch"],
+           "mode": "interactive" if interactive else "headless", "model": model,
+           "prompt": prompt, "resumed": resume, "status": "running",
+           "started": now(), "ended": None, "exit_code": None,
+           "ahead": None, "message": None, "actor": actor()}
+    write_json(run_path(run_id), rec)
+    audit("run_start", project=name, session=session, run=run_id, mode=rec["mode"],
+          model=model, prompt=prompt)
+
+    refresh_upstream(name, session, meta, cfg)
+    prepare_pi_dir(name, session, meta)
+    pi_args = ["--provider", cfg["provider"], "--model", model] + (["-c"] if resume else [])
+
+    if interactive:
+        args = pi_container_args(cfg, name, session, run_id, True) + pi_args
+        rc = subprocess.run(args).returncode
+        rec = finish_run(run_id, rc, timed_out=False, output=None)
+        print(f"\nSession {session}: {rec['ahead'] or 0} commit(s) ahead of "
+              f"{meta['base_branch']} on {meta['branch']}.")
+        if rec.get("warning"):
+            print(f"Warning: {rec['warning']}")
+        print(f"Resume with: skyard run {name} --session {session}")
+        return rec
+
+    # Headless: hand the lock to a detached worker and return right away.
+    worker_log = open(run_path(run_id, "worker.log"), "w")
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_worker", run_id],
+                     start_new_session=True, pass_fds=(lock_fd,),
+                     stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT)
+    return rec
+
+
+def run_worker(run_id):
+    try:
+        _run_worker(run_id)
+    except BaseException as e:   # never leave a run silently "running"
+        if isinstance(e, SystemExit) and e.code in (0, None):
+            raise
+        rec = read_json(run_path(run_id)) or {}
+        if rec.get("status") == "running":
+            rec.update({"status": "failed", "ended": now(),
+                        "message": f"internal error in the skyard worker: {type(e).__name__}: {e}"})
+            write_json(run_path(run_id), rec)
+            audit("run_end", project=rec.get("project"), session=rec.get("session"), run=run_id,
+                  status="failed", error=str(e))
+            notify(load_config(rec.get("project")), run_payload(rec))
+        raise
+
+
+def _run_worker(run_id):
+    rec = load_run(run_id)
+    name, session = rec["project"], rec["session"]
+    cfg = load_config(name)
+    resume = rec["resumed"]
+    pi_args = ["--provider", cfg["provider"], "--model", rec["model"]] + (["-c"] if resume else [])
+    args = pi_container_args(cfg, name, session, run_id, False) + pi_args + ["-p", rec["prompt"]]
+    timed_out, rc = False, None
+    with open(run_path(run_id, "out"), "w") as out, open(run_path(run_id, "log"), "w") as err:
+        try:
+            rc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                timeout=int(cfg["timeout_minutes"]) * 60).returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            subprocess.run(["docker", "kill", f"skyard-{run_id}"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(run_path(run_id, "out"), encoding="utf-8", errors="replace") as f:
+        output = f.read()
+    finish_run(run_id, rc, timed_out, output)
+
+
+def finish_run(run_id, rc, timed_out, output):
+    rec = load_run(run_id)
+    name, session = rec["project"], rec["session"]
+    cfg = load_config(name)
+    meta = require_session(name, session)
+
+    export_warnings = []
+    ahead = export_branch(name, session, meta, cfg, export_warnings)
+    stopped = os.path.exists(run_path(run_id, "stop"))
+    message = None
+    if output is not None:
+        text = output.strip()
+        blocked = list(re.finditer(r"^\s*BLOCKED:\s*", text, re.MULTILINE))
+        if blocked:
+            message = text[blocked[-1].start():].strip()[:4000]
+        else:
+            message = text[-4000:]
+
+    if stopped:
+        status = "stopped"
+    elif timed_out:
+        status = "timeout"
+    elif rc != 0:
+        status = "failed"
+    elif message and message.startswith("BLOCKED:"):
+        status = "blocked"
+    else:
+        status = "done"
+
+    rec.update({"status": status, "ended": now(), "exit_code": rc, "ahead": ahead,
+                "message": message})
+    warnings = list(export_warnings)
+    if ahead is None:
+        warnings.append("could not export the branch from the workspace (see skyard logs); "
+                        f"retry with: skyard sync {name} {session}")
+    elif ahead and gh_repo(cfg):
+        pr, err = gh_publish(name, session, meta, rec, cfg)
+        if pr:
+            rec["pr_url"] = pr["url"]
+        else:
+            warnings.append(f"{err}; publish later with: skyard sync {name} {session}")
+    rec["warning"] = "; ".join(warnings) or None
+    write_json(run_path(run_id), rec)
+    meta.update({"last_used": now(), "runs": meta["runs"] + 1, "last_run": run_id})
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("run_end", project=name, session=session, run=run_id, status=status,
+          exit_code=rc, ahead=ahead)
+    if rec["mode"] == "headless":
+        ok, info = notify(cfg, run_payload(rec))
+        if ok is not None:
+            rec["notified"] = ok
+            write_json(run_path(run_id), rec)
+            audit("notify", project=name, run=run_id, ok=ok, info=info)
+    if ahead and rec["mode"] == "headless":
+        try:
+            maybe_deploy(name, f"preview-{session}")
+        except (DeployError, OSError) as e:
+            print(f"skyard: warning: preview deploy not started: {e}", file=sys.stderr)
+    return rec
+
+
+# --- Notifications -----------------------------------------------------------
+
+def run_payload(rec):
+    task = (rec.get("prompt") or "").strip()
+    return {"event": "run_finished", "run": rec["run"], "project": rec["project"],
+            "session": rec["session"], "branch": rec["branch"], "status": rec["status"],
+            "ahead": rec["ahead"] or 0, "task": task[:500], "message": rec["message"] or "",
+            "pr_url": rec.get("pr_url") or "",
+            "warning": rec.get("warning") or "",
+            "started": rec["started"], "ended": rec["ended"]}
+
+
+def notify(cfg, payload, kind="run"):
+    """POST a signed event to the configured webhook. Returns (ok, info), or (None, None) if off."""
+    n = cfg.get("notify") or {}
+    url = (n.get("deploy_url") if kind == "deploy" else None) or n.get("url")
+    if not url:
+        return None, None
+    key = "deploy_secret_file" if kind == "deploy" and n.get("deploy_url") else "secret_file"
+    try:
+        with open(n[key], encoding="utf-8") as f:
+            secret = f.read().strip()
+    except (KeyError, OSError) as e:
+        return False, f"cannot read notify.{key}: {e}"
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    ts = str(int(time.time()))
+    sig = hmac.new(secret.encode(), ts.encode() + b"." + body, hashlib.sha256).hexdigest()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "X-Webhook-Timestamp": ts,
+        "X-Webhook-Signature-V2": sig,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return True, f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}: {e.read()[:300].decode(errors='replace')}"
+    except (urllib.error.URLError, OSError) as e:
+        return False, str(e)
+
+
+# --- Commands: projects ------------------------------------------------------
+
+def ensure_group():
+    try:
+        g = grp.getgrnam(GIT_GROUP)
+    except KeyError:
+        subprocess.run(["groupadd", "--system", GIT_GROUP], check=True)
+        g = grp.getgrnam(GIT_GROUP)
+    user = os.environ.get("SUDO_USER")
+    if user and user != "root":
+        pw = pwd.getpwnam(user)
+        if user not in g.gr_mem and pw.pw_gid != g.gr_gid:
+            subprocess.run(["usermod", "-aG", GIT_GROUP, user], check=True)
+            print(f"Added {user} to group '{GIT_GROUP}' (log out and in again to use it).")
+    return g.gr_gid
+
+
+def fix_repo_perms(path, gid):
+    """root:skyard, setgid dirs, group read/write, nothing for others."""
+    for root, dirs, files in os.walk(path):
+        os.lchown(root, 0, gid)
+        os.chmod(root, 0o2770)
+        for f in files:
+            p = os.path.join(root, f)
+            os.lchown(p, 0, gid)
+            if not os.path.islink(p):
+                os.chmod(p, (os.lstat(p).st_mode | 0o660) & 0o770)
+
+
+def clone_bare(src, dest):
+    """Clone as the invoking user (their keys and credentials), then move into place."""
+    user = os.environ.get("SUDO_USER")
+    if os.path.exists(src):
+        src = os.path.abspath(src)
+    tmp = tempfile.mkdtemp(prefix="skyard-init-")
+    target = f"{tmp}/repo.git"
+    cmd = ["git", "-c", "transfer.fsckObjects=true", "clone", "--bare", "--no-local", src, target]
+    if user and user != "root":
+        pw = pwd.getpwnam(user)
+        os.chown(tmp, pw.pw_uid, pw.pw_gid)
+        cmd = ["runuser", "-u", user, "--", "env", f"HOME={pw.pw_dir}"] + cmd
+    try:
+        if subprocess.run(cmd, cwd=tmp).returncode != 0:
+            die(f"cloning {src} failed")
+        shutil.move(target, dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return src
+
+
+def cmd_setup(a):
+    """Create the directory layout, the git group and the global config (idempotent)."""
+    require_root()
+    for d, mode in [(ETC, 0o700), (PROJECTS_ETC, 0o700), (f"{ETC}/secrets", 0o700), (STATE, 0o700),
+                    (RUNS_DIR, 0o700), (TMP_DIR, 0o700), (os.path.dirname(AUDIT_LOG), 0o700),
+                    (WS_ROOT, 0o755), (RELEASES, 0o755), (CACHE_ROOT, 0o700), (BACKUPS_ROOT, 0o700)]:
+        if not os.path.isdir(d):
+            os.makedirs(d, mode=mode)
+            os.chmod(d, mode)
+    gid = ensure_group()
+    os.makedirs(GIT_ROOT, exist_ok=True)
+    os.chown(GIT_ROOT, 0, gid)
+    os.chmod(GIT_ROOT, 0o750)
+    if not os.path.exists(GLOBAL_CONFIG):
+        with open(GLOBAL_CONFIG, "w") as f:
+            f.write(GLOBAL_TEMPLATE)
+        os.chmod(GLOBAL_CONFIG, 0o600)
+        print(f"Created {GLOBAL_CONFIG}")
+    if not os.path.exists(AUDIT_LOG):
+        audit("setup", version=VERSION)
+    print("Layout ready. Next: skyard doctor")
+
+
+def cmd_init(a):
+    require_root()
+    name = a.name
+    check_name(name)
+    gd = gitdir(name)
+    if os.path.exists(proj_etc(name)):
+        die(f"project '{name}' already exists")
+
+    for d, mode in [(ETC, 0o700), (PROJECTS_ETC, 0o700), (STATE, 0o700), (RUNS_DIR, 0o700)]:
+        os.makedirs(d, mode=mode, exist_ok=True)
+    if not os.path.exists(GLOBAL_CONFIG):
+        with open(GLOBAL_CONFIG, "w") as f:
+            f.write(GLOBAL_TEMPLATE)
+        os.chmod(GLOBAL_CONFIG, 0o600)
+        print(f"Created {GLOBAL_CONFIG}")
+
+    gid = ensure_group()
+    os.makedirs(GIT_ROOT, exist_ok=True)
+    os.chown(GIT_ROOT, 0, gid)
+    os.chmod(GIT_ROOT, 0o750)
+
+    upstream = ""
+    if a.source:
+        if os.path.exists(gd):
+            die(f"{gd} already exists; drop --from to adopt it")
+        upstream = clone_bare(a.source, gd)
+    elif not os.path.isdir(gd):
+        die(f"{gd} does not exist; pass --from <path or URL>")
+
+    if git(gd, "rev-parse", "--is-bare-repository", check=False).stdout.strip() != "true":
+        die(f"{gd} is not a bare git repository")
+
+    branch = a.branch
+    if not branch:
+        head = git(gd, "symbolic-ref", "--short", "HEAD", check=False).stdout.strip()
+        branch = head or "main"
+    if not BRANCH_RE.match(branch):
+        die(f"invalid branch name {branch!r}")
+    if git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False).returncode != 0:
+        die(f"branch '{branch}' not found in {gd} (use --branch)")
+    git(gd, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+
+    for key, value in [("core.hooksPath", "/dev/null"), ("core.sharedRepository", "group"),
+                       ("receive.fsckObjects", "true"), ("transfer.fsckObjects", "true"),
+                       ("fetch.fsckObjects", "true"), ("receive.denyNonFastForwards", "true"),
+                       ("receive.denyDeletes", "true")]:
+        git(gd, "config", key, value)
+    if os.path.isdir(f"{gd}/hooks"):
+        shutil.rmtree(f"{gd}/hooks")
+    fix_repo_perms(gd, gid)
+
+    pe = proj_etc(name)
+    os.makedirs(pe, mode=0o700)
+    with open(f"{pe}/project.toml", "w") as f:
+        m = GITHUB_RE.match(upstream or "")
+        github = (f"[github]\nrepo = {toml_str(m[1])}" if m
+                  else '# [github]\n# repo = "owner/name"')
+        f.write(PROJECT_TEMPLATE.format(name=name, branch=toml_str(branch),
+                                        upstream=toml_str(upstream), github=github))
+    with open(f"{pe}/AGENTS.md", "w") as f:
+        f.write(AGENTS_MD_TEMPLATE)
+
+    os.makedirs(f"{WS_ROOT}/{name}", exist_ok=True)
+    os.chown(f"{WS_ROOT}/{name}", AGENT_UID, AGENT_GID)
+    os.makedirs(f"{STATE}/{name}/sessions", mode=0o700, exist_ok=True)
+
+    audit("project_init", project=name, branch=branch, upstream=upstream or None)
+    print(f"Project '{name}' is ready (branch {branch}).")
+    print(f"  repo:   {gd}")
+    print(f"  config: {pe}/project.toml and {pe}/AGENTS.md")
+    print(f"Start a session:     sudo skyard run {name}")
+    print(f"Optional, in a checkout of your own:")
+    print(f"  git remote add skyard {gd}")
+
+
+def cmd_projects(a):
+    require_root()
+    if not os.path.isdir(PROJECTS_ETC):
+        return
+    for name in sorted(os.listdir(PROJECTS_ETC)):
+        cfg = load_config(name)
+        print(f"{name:20} branch={cfg['branch']:10} model={cfg['model']}")
+
+
+# --- Commands: runs and sessions ---------------------------------------------
+
+def cmd_run(a):
+    require_root()
+    require_project(a.name)
+    mode = "continue" if a.continue_ else a.session
+    if a.prompt is not None and not a.prompt.strip():
+        die("the prompt is empty")
+    rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale)
+    if rec["mode"] == "headless":
+        if a.json:
+            print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
+        else:
+            print(f"Started run {rec['run']} (session {rec['session']}).")
+            print(f"Check it with: skyard status {rec['run']}")
+
+
+def print_table(rows, cols):
+    cell = lambda r, c: "" if r.get(c) is None else str(r.get(c))
+    widths = [max(len(cell(r, c)) for r in rows + [dict(zip(cols, cols))]) for c in cols]
+    print("  ".join(c.upper().ljust(w) for c, w in zip(cols, widths)))
+    for r in rows:
+        print("  ".join(cell(r, c).ljust(w) for c, w in zip(cols, widths)).rstrip())
+
+
+def cmd_runs(a):
+    require_root()
+    if a.name:
+        require_project(a.name)
+    recs = []
+    if os.path.isdir(RUNS_DIR):
+        for f in os.listdir(RUNS_DIR):
+            if f.endswith(".json"):
+                r = read_json(f"{RUNS_DIR}/{f}")
+                if r and (not a.name or r["project"] == a.name):
+                    recs.append(r)
+    for r in recs:
+        if run_is_stale(r):
+            r["status"] = "stale"
+    recs.sort(key=lambda r: r["started"], reverse=True)
+    recs = recs if a.all else recs[:20]
+    if a.json:
+        print(json.dumps(recs, indent=2, ensure_ascii=False))
+        return
+    rows = [{**r, "started": r["started"][:16].replace("T", " "),
+             "task": (r.get("task") or r["prompt"] or "(interactive)").splitlines()[0][:40]} for r in recs]
+    print_table(rows, ["run", "project", "session", "status", "started", "task"])
+
+
+def cmd_status(a):
+    require_root()
+    rec = load_run(a.run)
+    if run_is_stale(rec):
+        rec["status"] = "stale"
+    if a.json:
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+        return
+    if rec.get("kind") == "deploy":
+        print(f"deploy {rec['run']}  {rec['project']} / {rec['instance']}")
+        print(f"status:  {rec['status']}")
+        print(f"task:    {rec.get('task')}")
+        print(f"started: {rec['started']}   ended: {rec['ended'] or '-'}")
+        if rec.get("commit"):
+            print(f"commit:  {rec['commit'][:12]}   release: {rec.get('release')}")
+        if rec.get("url"):
+            print(f"url:     {rec['url']}")
+        if rec.get("message"):
+            print(f"\nresult:\n{rec['message']}")
+        return
+    print(f"run {rec['run']}  {rec['project']} / session {rec['session']}  ({rec['mode']})")
+    print(f"status:  {rec['status']}")
+    print(f"model:   {rec['model']}")
+    print(f"started: {rec['started']}   ended: {rec['ended'] or '-'}")
+    if rec["ahead"] is not None:
+        print(f"branch:  {rec['branch']} ({rec['ahead']} commit(s) ahead)")
+    if rec.get("pr_url"):
+        print(f"pr:      {rec['pr_url']}")
+    if rec.get("warning"):
+        print(f"warning: {rec['warning']}")
+    if rec["prompt"]:
+        print(f"\ntask:\n{rec['prompt']}")
+    if rec["message"]:
+        print(f"\nresult:\n{rec['message']}")
+
+
+def cmd_stop(a):
+    require_root()
+    rec = load_run(a.run)
+    if rec["status"] != "running":
+        die(f"run {a.run} is not running ({rec['status']})")
+    open(run_path(a.run, "stop"), "w").close()
+    if rec.get("kind") == "deploy":
+        r = subprocess.run(["docker", "ps", "-q", "--filter", f"name=skyard-build-{a.run}-"],
+                           capture_output=True, text=True)
+        if r.stdout.split():
+            subprocess.run(["docker", "kill", *r.stdout.split()], stdout=subprocess.DEVNULL)
+    else:
+        subprocess.run(["docker", "kill", f"skyard-{a.run}"], stdout=subprocess.DEVNULL)
+    audit("run_stop", project=rec["project"], session=rec.get("session"), run=a.run)
+    print(f"Stopping run {a.run}.")
+
+
+def cmd_sessions(a):
+    require_root()
+    require_project(a.name)
+    root = f"{STATE}/{a.name}/sessions"
+    metas = [read_json(f"{root}/{s}/meta.json") for s in sorted(os.listdir(root))]
+    metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
+    gd = gitdir(a.name)
+    for m in metas:
+        r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..refs/heads/{m['branch']}",
+                check=False)
+        m["ahead"] = int(r.stdout.strip()) if r.returncode == 0 else None
+    if a.json:
+        print(json.dumps(metas, indent=2, ensure_ascii=False))
+        return
+    rows = [{**m, "last_used": m["last_used"][:16].replace("T", " "),
+             "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
+    print_table(rows, ["session", "last_used", "runs", "ahead", "title"])
+
+
+# --- Commands: branches ------------------------------------------------------
+
+def agent_branches(gd):
+    out = git(gd, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/").stdout
+    return [b for b in out.split() if b]
+
+
+def merge_tree(gd, ours, theirs, base=None):
+    """Return the merged tree, or None if the merge has conflicts."""
+    args = ["merge-tree", "--write-tree"] + ([f"--merge-base={base}"] if base else []) + [ours, theirs]
+    r = git(gd, *args, check=False)
+    if r.returncode == 0:
+        return r.stdout.split()[0]
+    if r.returncode == 1:
+        return None
+    die(f"git merge-tree failed: {r.stderr.strip()}")
+
+
+def cmd_branches(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    sync_base(a.name, cfg)
+    gd, base = gitdir(a.name), f"refs/heads/{cfg['branch']}"
+    rows = []
+    for b in agent_branches(gd):
+        session = b.split("/", 1)[1]
+        meta = read_json(f"{sess_dir(a.name, session)}/meta.json") or {}
+        ahead = git(gd, "rev-list", "--count", f"{base}..refs/heads/{b}").stdout.strip()
+        behind = git(gd, "rev-list", "--count", f"refs/heads/{b}..{base}").stdout.strip()
+        stat = git(gd, "diff", "--shortstat", f"{base}...refs/heads/{b}").stdout.strip()
+        clean = merge_tree(gd, base, f"refs/heads/{b}") is not None
+        rows.append({"session": session, "branch": b, "ahead": int(ahead), "behind": int(behind),
+                     "merges_cleanly": clean, "changes": stat, "title": meta.get("title", ""),
+                     "pr": (meta.get("pr") or {}).get("url")})
+    if a.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        print("No agent branches.")
+        return
+    print_table([{**r, "merge": "clean" if r["merges_cleanly"] else "CONFLICT"} for r in rows],
+                ["session", "ahead", "behind", "merge", "changes", "title"]
+                + (["pr"] if any(r["pr"] for r in rows) else []))
+
+
+def branch_tip(gd, session):
+    if not ID_RE.match(session):
+        die("session IDs are 8 hex characters")
+    r = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{session}", check=False)
+    if r.returncode != 0:
+        die(f"no branch agent/{session} (see: skyard branches)")
+    return r.stdout.strip()
+
+
+def cmd_diff(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    sync_base(a.name, cfg)
+    gd = gitdir(a.name)
+    branch_tip(gd, a.session)
+    rng = f"refs/heads/{cfg['branch']}...refs/heads/agent/{a.session}"
+    print(git(gd, "log", "--format=%h %s", f"refs/heads/{cfg['branch']}..refs/heads/agent/{a.session}").stdout)
+    print(git(gd, "diff", "--stat", rng).stdout)
+    if not a.stat:
+        print(git(gd, "diff", rng).stdout)
+
+
+def cmd_merge(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    if gh_repo(cfg):
+        return gh_merge(a, cfg)
+    gd, base_ref = gitdir(a.name), f"refs/heads/{cfg['branch']}"
+    tip = branch_tip(gd, a.session)
+    head = git(gd, "rev-parse", base_ref).stdout.strip()
+    if git(gd, "merge-base", "--is-ancestor", tip, head, check=False).returncode == 0:
+        die(f"agent/{a.session} has nothing new; it is already in {cfg['branch']}")
+    tree = merge_tree(gd, head, tip)
+    if tree is None:
+        die(f"agent/{a.session} conflicts with {cfg['branch']}; resolve with: skyard rebase {a.name} {a.session}")
+    meta = read_json(f"{sess_dir(a.name, a.session)}/meta.json") or {}
+    title = meta.get("title") or a.session
+    msg = f"Merge agent/{a.session}: {title}\n\nMerged by the skyard CLI on behalf of {actor()}."
+    new = git(gd, "commit-tree", tree, "-p", head, "-p", tip, "-m", msg,
+              env=git_identity_env(cfg)).stdout.strip()
+    git(gd, "update-ref", base_ref, new, head)
+    git(gd, "update-ref", "-d", f"refs/heads/agent/{a.session}", tip)
+    audit("merge", project=a.name, session=a.session, branch_tip=tip, old=head, new=new)
+    print(f"Merged agent/{a.session} into {cfg['branch']} ({new[:10]}). Undo with: "
+          f"skyard revert {a.name} {new[:10]}")
+    after_merge(a.name, a.session)
+
+
+def gh_merge(a, cfg):
+    repo, token = gh_repo(cfg), gh_token(cfg)
+    gd = gitdir(a.name)
+    tip = branch_tip(gd, a.session)
+    branch = f"agent/{a.session}"
+    pr = gh_open_pr(token, repo, branch)
+    if pr is None:
+        meta = require_session(a.name, a.session)
+        owner = repo.split("/")[0]
+        st, closed = gh_api(token, "GET", f"/repos/{repo}/pulls?state=closed&head={owner}:{branch}")
+        if st == 200 and any(c.get("merged_at") and c["head"]["sha"] == tip for c in closed):
+            die(f"{branch} was already merged on GitHub")
+        sync_base(a.name, cfg, strict=True)
+        if git(gd, "merge-base", "--is-ancestor", tip, f"refs/heads/{cfg['branch']}", check=False).returncode == 0:
+            die(f"{branch} is already merged into {cfg['branch']}")
+        rec = {"run": meta.get("last_run") or "-", "status": "manual", "prompt": meta["title"], "message": ""}
+        pr, err = gh_publish(a.name, a.session, meta, rec, cfg)
+        if pr is None:
+            die(err)
+        pr = {"number": pr["number"], "html_url": pr["url"]}
+    meta = read_json(f"{sess_dir(a.name, a.session)}/meta.json") or {}
+    method = (cfg.get("github") or {}).get("merge_method", "merge")
+    st, data = gh_api(token, "PUT", f"/repos/{repo}/pulls/{pr['number']}/merge", {
+        "merge_method": method, "sha": tip,
+        "commit_title": f"Merge {branch}: {meta.get('title') or a.session} (#{pr['number']})"[:250]})
+    if st == 405:
+        die(f"GitHub refuses the merge: {(data or {}).get('message', data)}. "
+            f"If it conflicts: skyard rebase {a.name} {a.session}")
+    if st == 409:
+        die("the branch on GitHub differs from the local one; run: skyard sync, then try again")
+    if st != 200:
+        die(f"merge failed: HTTP {st} {data}")
+    gh_delete_branch(token, repo, branch)
+    git(gd, "update-ref", "-d", f"refs/heads/{branch}", tip)
+    sync_base(a.name, cfg)
+    audit("merge", project=a.name, session=a.session, branch_tip=tip, pr=pr["number"], new=data.get("sha"))
+    print(f"Merged {pr['html_url']} ({(data.get('sha') or '')[:10]}). Undo with: "
+          f"skyard revert {a.name} {(data.get('sha') or '')[:10]}")
+    after_merge(a.name, a.session)
+
+
+def gh_revert(a, cfg, commit, head, tree, msg, subject):
+    repo, token = gh_repo(cfg), gh_token(cfg)
+    gd = gitdir(a.name)
+    new = git(gd, "commit-tree", tree, "-p", head, "-m", msg, env=git_identity_env(cfg)).stdout.strip()
+    branch = f"revert/{commit[:10]}"
+    git(gd, "update-ref", f"refs/heads/{branch}", new)
+    r = git(gd, "push", "-q", "--force", gh_url(repo), f"refs/heads/{branch}:refs/heads/{branch}",
+            check=False, env=gh_git_env(token))
+    git(gd, "update-ref", "-d", f"refs/heads/{branch}")
+    if r.returncode != 0:
+        die(f"push to GitHub failed: {r.stderr.strip()}")
+    st, pr = gh_api(token, "POST", f"/repos/{repo}/pulls", {
+        "title": f'Revert "{subject}"'[:120], "head": branch, "base": cfg["branch"],
+        "body": f"Reverts {commit}.\n\nRequested via the skyard CLI by {actor()}."})
+    if st != 201:
+        die(f"could not open the revert pull request: HTTP {st} {pr}")
+    st, data = gh_api(token, "PUT", f"/repos/{repo}/pulls/{pr['number']}/merge",
+                      {"merge_method": "merge", "sha": new})
+    if st != 200:
+        audit("revert_pr", project=a.name, commit=commit, pr=pr["number"])
+        die(f"opened {pr['html_url']}, but could not merge it (HTTP {st}); merge it on GitHub")
+    gh_delete_branch(token, repo, branch)
+    sync_base(a.name, cfg)
+    audit("revert", project=a.name, commit=commit, pr=pr["number"], new=data.get("sha"))
+    print(f"Reverted {commit[:10]} via {pr['html_url']}.")
+
+
+def after_merge(name, session):
+    try:
+        if drop_preview(name, session):
+            print(f"Removed the preview of session {session}.")
+        rec = maybe_deploy(name, "staging")
+        if rec:
+            print(f"Deploying the new {load_config(name)['branch']} to staging: skyard status {rec['run']}")
+    except (DeployError, OSError) as e:
+        print(f"skyard: warning: {e}", file=sys.stderr)
+
+
+def cmd_rebase(a):
+    require_root()
+    require_project(a.name)
+    meta = require_session(a.name, a.session)
+    prompt = REBASE_PROMPT.format(base=meta["base_branch"])
+    rec = start_run(a.name, a.session, prompt, a.model, a.allow_stale)
+    if a.json:
+        print(json.dumps({"run": rec["run"], "project": a.name, "session": a.session}))
+    else:
+        print(f"Started rebase run {rec['run']} on session {a.session}.")
+        print(f"Check it with: skyard status {rec['run']}")
+
+
+def cmd_revert(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    if not SHA_RE.match(a.commit):
+        die("give a commit hash (7-40 hex characters)")
+    sync_base(a.name, cfg, strict=True)
+    gd, base_ref = gitdir(a.name), f"refs/heads/{cfg['branch']}"
+    c = git(gd, "rev-parse", "--verify", "-q", f"{a.commit}^{{commit}}", check=False)
+    if c.returncode != 0:
+        die(f"unknown commit {a.commit}")
+    commit = c.stdout.strip()
+    head = git(gd, "rev-parse", base_ref).stdout.strip()
+    if git(gd, "merge-base", "--is-ancestor", commit, head, check=False).returncode != 0:
+        die(f"{a.commit} is not part of {cfg['branch']}")
+    parents = git(gd, "rev-list", "--parents", "-n", "1", commit).stdout.split()[1:]
+    if not parents:
+        die("cannot revert the root commit")
+    tree = merge_tree(gd, head, parents[0], base=commit)
+    if tree is None:
+        die(f"reverting {a.commit} conflicts with later changes; revert by hand or via an agent session")
+    subject = git(gd, "log", "-1", "--format=%s", commit).stdout.strip()
+    msg = f'Revert "{subject}"\n\nThis reverts commit {commit}.\nReverted by the skyard CLI on behalf of {actor()}.'
+    if gh_repo(cfg):
+        return gh_revert(a, cfg, commit, head, tree, msg, subject)
+    new = git(gd, "commit-tree", tree, "-p", head, "-m", msg, env=git_identity_env(cfg)).stdout.strip()
+    git(gd, "update-ref", base_ref, new, head)
+    audit("revert", project=a.name, commit=commit, old=head, new=new)
+    print(f"Reverted {commit[:10]} on {cfg['branch']} ({new[:10]}).")
+
+
+def cmd_drop(a):
+    require_root()
+    require_project(a.name)
+    require_session(a.name, a.session)
+    fd = lock_session(a.name, a.session)
+    if fd is None:
+        die(f"session {a.session} is busy with a run; stop it first")
+    gd = gitdir(a.name)
+    try:
+        drop_preview(a.name, a.session)
+    except DeployError as e:
+        print(f"skyard: warning: could not remove the preview: {e}", file=sys.stderr)
+    r = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{a.session}", check=False)
+    if r.returncode == 0:
+        git(gd, "update-ref", "-d", f"refs/heads/agent/{a.session}")
+    if os.path.lexists(ws_dir(a.name, a.session)):
+        remove_path(ws_dir(a.name, a.session))
+    shutil.rmtree(sess_dir(a.name, a.session))
+    os.close(fd)
+    audit("drop", project=a.name, session=a.session, branch_tip=r.stdout.strip() or None)
+    print(f"Dropped session {a.session} and its branch.")
+
+
+# --- Commands: lifecycle -----------------------------------------------------
+
+def busy_sessions(name):
+    """Sessions of a project that currently hold a run lock."""
+    root = f"{STATE}/{name}/sessions"
+    busy = []
+    for s in (os.listdir(root) if os.path.isdir(root) else []):
+        if not ID_RE.match(s) or not os.path.isdir(f"{root}/{s}"):
+            continue
+        fd = lock_session(name, s)
+        if fd is None:
+            busy.append(s)
+        else:
+            os.close(fd)
+    return busy
+
+
+def run_is_stale(rec):
+    """A run marked running whose session lock nobody holds (worker died)."""
+    if rec["status"] != "running":
+        return False
+    if rec.get("kind") == "deploy":
+        fd = deploy_lock(rec["project"], rec["instance"])
+        if fd is None:
+            return False
+        os.close(fd)
+        return read_json(run_path(rec["run"]), {}).get("status") == "running"
+    if not os.path.isdir(sess_dir(rec["project"], rec["session"])):
+        return False
+    fd = lock_session(rec["project"], rec["session"])
+    if fd is None:
+        return False
+    os.close(fd)
+    return read_json(run_path(rec["run"]), {}).get("status") == "running"
+
+
+def project_runs(name):
+    out = []
+    if os.path.isdir(RUNS_DIR):
+        for f in os.listdir(RUNS_DIR):
+            if f.endswith(".json"):
+                r = read_json(f"{RUNS_DIR}/{f}")
+                if r and r.get("project") == name:
+                    out.append(r)
+    return out
+
+
+def delete_run_files(run_id):
+    for ext in ("json", "out", "log", "worker.log", "stop"):
+        try:
+            os.unlink(run_path(run_id, ext))
+        except FileNotFoundError:
+            pass
+
+
+def confirm(prompt, expected, assume_yes):
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        die("refusing without a terminal; pass --yes to confirm")
+    if input(prompt).strip() != expected:
+        die("aborted")
+
+
+def cmd_rm(a):
+    require_root()
+    require_project(a.name)
+    busy = busy_sessions(a.name)
+    if busy:
+        die(f"sessions still running: {', '.join(busy)}; stop them first (skyard runs {a.name})")
+    paths = [gitdir(a.name), proj_etc(a.name), f"{WS_ROOT}/{a.name}", f"{STATE}/{a.name}"]
+    runs = project_runs(a.name)
+    print(f"This permanently deletes project '{a.name}':")
+    for pth in paths:
+        if os.path.lexists(pth):
+            print(f"  {pth}")
+    print(f"  {len(runs)} run record(s) in {RUNS_DIR}")
+    deployed = all_instances(a.name)
+    if deployed:
+        print(f"  deployed apps: {', '.join(s['instance'] for s in deployed)} (containers, data, router entries)")
+    if a.backup:
+        print(f"A mirror of the repo is saved to {a.backup} first.")
+    else:
+        print("No backup will be made (use --backup <path>). The audit log is kept.")
+    confirm(f"Type the project name to confirm: ", a.name, a.yes)
+
+    if a.backup:
+        dest = os.path.abspath(a.backup)
+        if os.path.exists(dest):
+            die(f"{dest} already exists")
+        subprocess.run(["git", "-c", f"safe.directory={gitdir(a.name)}", "clone", "-q", "--mirror",
+                        gitdir(a.name), dest], check=True)
+        user = os.environ.get("SUDO_USER")
+        if user and user != "root":
+            pw = pwd.getpwnam(user)
+            lchown_tree(dest, pw.pw_uid, pw.pw_gid)
+        print(f"Backup written to {dest}")
+    cfg = load_config(a.name)
+    for st in all_instances(a.name):
+        try:
+            undeploy_instance(cfg, a.name, st["instance"], purge=True)
+        except DeployError as e:
+            print(f"skyard: warning: {st['instance']}: {e}", file=sys.stderr)
+    r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{a.name}-", check=False)
+    leftovers = [v for v in r.stdout.split() if v.startswith(f"skyard-{a.name}-")]
+    if leftovers:
+        docker("volume", "rm", *leftovers, check=False)
+    for pth in paths + [f"{RELEASES}/{a.name}", f"{CACHE_ROOT}/{a.name}"]:
+        if os.path.lexists(pth):
+            remove_path(pth)
+    for r in runs:
+        delete_run_files(r["run"])
+    audit("project_rm", project=a.name, backup=a.backup, runs=len(runs))
+    print(f"Project '{a.name}' removed.")
+
+
+def cmd_rename(a):
+    require_root()
+    require_project(a.name)
+    check_name(a.new)
+    new_paths = [gitdir(a.new), proj_etc(a.new), f"{WS_ROOT}/{a.new}", f"{STATE}/{a.new}"]
+    if any(os.path.lexists(pth) for pth in new_paths):
+        die(f"'{a.new}' is already taken")
+    busy = busy_sessions(a.name)
+    if busy:
+        die(f"sessions still running: {', '.join(busy)}; stop them first")
+    if all_instances(a.name):
+        die(f"{a.name} has deployed apps; remove them first (skyard undeploy), since their names "
+            f"and URLs contain the project name")
+    old_paths = [gitdir(a.name), proj_etc(a.name), f"{WS_ROOT}/{a.name}", f"{STATE}/{a.name}"]
+    for old, new in zip(old_paths, new_paths):
+        if os.path.lexists(old):
+            os.rename(old, new)
+    root = f"{STATE}/{a.new}/sessions"
+    for s in (os.listdir(root) if os.path.isdir(root) else []):
+        meta = read_json(f"{root}/{s}/meta.json")
+        if meta:
+            meta["project"] = a.new
+            write_json(f"{root}/{s}/meta.json", meta)
+    runs = project_runs(a.name)
+    for r in runs:
+        r["project"] = a.new
+        write_json(run_path(r["run"]), r)
+    toml_path = f"{proj_etc(a.new)}/project.toml"
+    with open(toml_path, encoding="utf-8") as f:
+        text = f.read()
+    with open(toml_path, "w", encoding="utf-8") as f:
+        f.write(text.replace(f'# Project "{a.name}".', f'# Project "{a.new}".', 1))
+    audit("project_rename", project=a.new, old=a.name, runs=len(runs))
+    print(f"Renamed '{a.name}' to '{a.new}' (sessions, branches and history kept).")
+    print(f"In your own checkout, if you use one:")
+    print(f"  git remote set-url skyard {gitdir(a.new)}")
+
+
+def cmd_log(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    sync_base(a.name, cfg)
+    args = ["log", f"-n{a.n}", "--format=%H%x1f%cs%x1f%an%x1f%s"]
+    if a.session:
+        branch_tip(gitdir(a.name), a.session)
+        rev = [f"refs/heads/{cfg['branch']}..refs/heads/agent/{a.session}"]
+    else:
+        rev = [f"refs/heads/{cfg['branch']}"]
+        if not a.all_commits:
+            args.append("--first-parent")
+    out = git(gitdir(a.name), *args, *rev).stdout
+    rows = [dict(zip(["commit", "date", "author", "subject"], line.split("\x1f")))
+            for line in out.splitlines() if line]
+    if a.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        print(f"{r['commit'][:10]}  {r['date']}  {r['author'][:18]:18}  {r['subject']}")
+
+
+def cmd_logs(a):
+    require_root()
+    rec = load_run(a.run)
+    for ext, label in (("out", "output"), ("log", "errors"), ("worker.log", "worker")):
+        pth = run_path(a.run, ext)
+        if not os.path.exists(pth):
+            continue
+        with open(pth, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+        if not lines:
+            continue
+        print(f"===== {label} ({len(lines)} lines) =====")
+        print("\n".join(lines[-a.tail:] if a.tail else lines))
+    if rec["mode"] == "interactive":
+        print("(interactive runs keep no output log)")
+
+
+def cmd_sync(a):
+    require_root()
+    require_project(a.name)
+    meta = require_session(a.name, a.session)
+    fd = lock_session(a.name, a.session)
+    if fd is None:
+        die(f"session {a.session} is busy with a run; its branch is exported when the run ends")
+    try:
+        ahead = export_branch(a.name, a.session, meta, load_config(a.name))
+    finally:
+        os.close(fd)
+    if ahead is None:
+        die("export failed (see the warning above)")
+    print(f"{meta['branch']}: {ahead} commit(s) ahead of {meta['base_branch']}.")
+    cfg = load_config(a.name)
+    if ahead and gh_repo(cfg):
+        last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
+        rec = last or {"run": "-", "status": "manual", "prompt": meta["title"], "message": ""}
+        pr, err = gh_publish(a.name, a.session, meta, rec, cfg)
+        if pr is None:
+            die(err)
+        print(f"Pull request: {pr['url']}")
+
+
+def cmd_prune(a):
+    require_root()
+    names = [a.name] if a.name else (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])
+    if a.name:
+        require_project(a.name)
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=a.days)
+    old = lambda ts: ts and dt.datetime.fromisoformat(ts) < cutoff
+    removed_runs, removed_sessions, kept = 0, [], []
+    for name in names:
+        cfg = load_config(name)
+        gd = gitdir(name)
+        for r in project_runs(name):
+            if r["status"] != "running" and old(r.get("ended") or r["started"]):
+                if not a.dry_run:
+                    delete_run_files(r["run"])
+                removed_runs += 1
+        root = f"{STATE}/{name}/sessions"
+        for s in (os.listdir(root) if os.path.isdir(root) else []):
+            meta = read_json(f"{root}/{s}/meta.json")
+            if not meta or not old(meta["last_used"]):
+                continue
+            ref = f"refs/heads/{meta['branch']}"
+            exists = git(gd, "rev-parse", "--verify", "-q", ref, check=False).returncode == 0
+            ahead = int(git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}").stdout.strip()) if exists else 0
+            if ahead:
+                kept.append(f"{name}/{s} ({ahead} unmerged commit(s))")
+                continue
+            fd = lock_session(name, s)
+            if fd is None:
+                continue
+            if not a.dry_run:
+                if exists:
+                    git(gd, "update-ref", "-d", ref)
+                if os.path.lexists(ws_dir(name, s)):
+                    remove_path(ws_dir(name, s))
+                shutil.rmtree(f"{root}/{s}")
+            os.close(fd)
+            removed_sessions.append(f"{name}/{s}")
+    removed_releases = []
+    for name in names:
+        keep = set()
+        for st in all_instances(name):
+            keep |= set(st.get("history", [])) | {st["release"]}
+        rroot = f"{RELEASES}/{name}"
+        for rel in sorted(os.listdir(rroot)) if os.path.isdir(rroot) else []:
+            if rel in keep:
+                continue
+            if old(dt.datetime.fromtimestamp(os.path.getmtime(f"{rroot}/{rel}"), dt.timezone.utc).isoformat()):
+                if not a.dry_run:
+                    remove_path(f"{rroot}/{rel}")
+                removed_releases.append(f"{name}/{rel}")
+    verb = "Would remove" if a.dry_run else "Removed"
+    if removed_releases:
+        print(f"{verb} {len(removed_releases)} unused release(s).")
+    print(f"{verb} {removed_runs} run record(s) and {len(removed_sessions)} session(s) idle for {a.days}+ days.")
+    for s in removed_sessions:
+        print(f"  - {s}")
+    for s in kept:
+        print(f"  kept {s}; merge or drop it")
+    if not a.dry_run and (removed_runs or removed_sessions):
+        audit("prune", days=a.days, runs=removed_runs, sessions=removed_sessions)
+
+
+def cmd_audit(a):
+    require_root()
+    if a.name:
+        check_name(a.name)
+    if not os.path.exists(AUDIT_LOG):
+        return
+    with open(AUDIT_LOG, encoding="utf-8") as f:
+        entries = [json.loads(line) for line in f if line.strip()]
+    if a.name:
+        names = {a.name}
+        for e in reversed(entries):   # follow renames back to earlier names
+            if e.get("action") == "project_rename" and e.get("project") in names:
+                names.add(e.get("old"))
+        entries = [e for e in entries if e.get("project") in names]
+    entries = entries[-a.n:]
+    if a.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        return
+    for e in entries:
+        details = {k: v for k, v in e.items() if k not in ("ts", "actor", "action", "prompt")}
+        extra = " ".join(f"{k}={v}" for k, v in details.items() if v is not None)
+        print(f"{e['ts'][:19].replace('T', ' ')}  {e['actor']:10}  {e['action']:15}  {extra}")
+
+
+CONFIG_KEYS = {
+    "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
+    "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
+}
+
+
+def config_value(key, raw):
+    kind = CONFIG_KEYS[key]
+    if kind is bool:
+        if raw.lower() in ("true", "on", "yes", "1"):
+            return True
+        if raw.lower() in ("false", "off", "no", "0"):
+            return False
+        die(f"{key} is true or false")
+    if kind is int:
+        if not re.fullmatch(r"\d{1,6}", raw) or int(raw) < 1:
+            die(f"{key} is a positive number")
+        return int(raw)
+    if key == "memory" and not re.fullmatch(r"\d+[mg]", raw):
+        die("memory looks like 512m or 4g")
+    if key == "cpus" and not re.fullmatch(r"\d+(\.\d+)?", raw):
+        die("cpus is a number, e.g. 2 or 1.5")
+    if key == "model" and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
+        die("that doesn't look like a model ID")
+    return raw
+
+
+def set_project_key(name, key, value):
+    """Set (value) or remove (None) a top-level key in project.toml, keeping everything else."""
+    path = f"{proj_etc(name)}/project.toml"
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    end = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
+    active = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    commented = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+    new = None
+    if value is not None:
+        new = f"{key} = " + ("true" if value is True else "false" if value is False
+                             else str(value) if isinstance(value, int) else json.dumps(value))
+    idx = next((i for i in range(end) if active.match(lines[i])), None)
+    if idx is None and new is not None:
+        idx = next((i for i in range(end) if commented.match(lines[i])), None)
+        if idx is None:
+            keyline = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+            last = max((i for i in range(end) if keyline.match(lines[i])), default=None)
+            if last is not None:
+                lines.insert(last + 1, new)
+            else:
+                while end > 0 and not lines[end - 1].strip():
+                    end -= 1
+                lines.insert(end, new)
+        else:
+            lines[idx] = new
+    elif idx is not None:
+        if new is None:
+            del lines[idx]
+        else:
+            lines[idx] = new
+    text = "\n".join(lines) + "\n"
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        die(f"refusing to write an invalid project.toml: {e}")
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    audit("config_set" if value is not None else "config_unset", project=name, key=key,
+          value=value if key != "model" or value is None else value)
+
+
+def cmd_config(a):
+    require_root()
+    require_project(a.name)
+    if a.action:
+        if a.key not in CONFIG_KEYS:
+            die(f"settable keys: {', '.join(sorted(CONFIG_KEYS))}")
+        if a.action == "set":
+            if a.value is None:
+                die(f"give a value: skyard config {a.name} set {a.key} <value>")
+            set_project_key(a.name, a.key, config_value(a.key, a.value))
+            print(f"{a.name}: {a.key} = {json.dumps(load_config(a.name)[a.key])}")
+        else:
+            set_project_key(a.name, a.key, None)
+            print(f"{a.name}: {a.key} back to the default ({json.dumps(load_config(a.name)[a.key])})")
+        return
+    cfg = load_config(a.name)
+    if a.json:
+        print(json.dumps(cfg, indent=2))
+        return
+    for k in sorted(cfg):
+        print(f"{k:16} = {json.dumps(cfg[k])}")
+
+
+def cmd_wait(a):
+    """Block until a run finishes. Exit 0 done, 2 blocked, 1 otherwise, 124 on wait timeout."""
+    require_root()
+    rec = load_run(a.run)
+    deadline = time.monotonic() + a.timeout if a.timeout else None
+    while rec["status"] == "running":
+        if run_is_stale(rec):
+            rec["status"] = "stale"
+            break
+        if deadline and time.monotonic() > deadline:
+            print(f"run {a.run} still running after {a.timeout}s", file=sys.stderr)
+            sys.exit(124)
+        time.sleep(2)
+        rec = load_run(a.run)
+    if a.json:
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+    else:
+        print(f"run {a.run}: {rec['status']}")
+        if rec.get("message"):
+            print(rec["message"])
+    sys.exit({"done": 0, "blocked": 2}.get(rec["status"], 1))
+
+
+def cmd_notify_test(a):
+    require_root()
+    cfg = load_config()
+    payload = {"event": "test", "run": "00000000", "project": "test", "session": "00000000",
+               "branch": "agent/00000000", "status": "done", "ahead": 0,
+               "task": "Webhook test from `skyard notify-test`",
+               "message": "If you can read this in Telegram, notifications work.",
+               "started": now(), "ended": now()}
+    ok, info = notify(cfg, payload)
+    if ok is None:
+        die(f"no [notify] url configured in {GLOBAL_CONFIG}")
+    audit("notify_test", ok=ok, info=info)
+    print(f"{'OK' if ok else 'FAILED'}: {info}")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_doctor(a):
+    require_root()
+    cfg = load_config()
+    problems = 0
+
+    def check(ok, label, hint=""):
+        nonlocal problems
+        print(f"{'ok  ' if ok else 'FAIL'}  {label}" + (f"\n      -> {hint}" if not ok and hint else ""))
+        problems += 0 if ok else 1
+
+    def warn(label):
+        print(f"warn  {label}")
+
+    def out(cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout.strip()
+
+    rc, ver = out(["git", "--version"])
+    m = re.search(r"(\d+)\.(\d+)", ver)
+    check(rc == 0 and m and (int(m[1]), int(m[2])) >= (2, 40), f"git {ver.split()[-1] if ver else '?'} (need 2.40+)")
+
+    rc, server = out(["docker", "info", "--format", "{{.ServerVersion}}"])
+    check(rc == 0, f"docker daemon reachable ({server or 'no'})", "is docker running?")
+    if rc == 0:
+        rc, runtimes = out(["docker", "info", "--format", "{{json .Runtimes}}"])
+        check(cfg["runtime"] in (json.loads(runtimes) if rc == 0 else {}),
+              f"runtime '{cfg['runtime']}' available", "set runtime = \"runc\" or install it")
+        rc, pulled = out(["docker", "image", "inspect", cfg["image"], "--format", "{{.Metadata.LastTagTime}}"])
+        check(rc == 0, f"image {cfg['image']} present", f"sudo docker pull {cfg['image']}")
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", pulled or "")
+        if rc == 0 and m and not m[1].startswith("0001"):
+            age = (dt.date.today() - dt.date.fromisoformat(m[1])).days
+            if age > 30:
+                warn(f"image last pulled {age} days ago; consider: sudo docker pull {cfg['image']}")
+        rc, bridge = out(["docker", "network", "inspect", cfg["network"], "--format",
+                          '{{index .Options "com.docker.network.bridge.name"}}'])
+        check(rc == 0, f"network {cfg['network']} exists", "run install.sh from the skyard repo")
+        if rc == 0:
+            ipt = lambda *r: subprocess.run(["iptables", "-C", *r], capture_output=True).returncode == 0
+            fw = ipt("INPUT", "-j", "SKYARD-IN") and ipt("DOCKER-USER", "-j", "SKYARD-FWD") \
+                and ipt("SKYARD-IN", "-i", bridge, "-j", "DROP")
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"):
+                fw = fw and ipt("SKYARD-FWD", "-i", bridge, "-d", net, "-j", "DROP")
+            check(fw, f"firewall rules for {bridge} active",
+                  "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            if ipt("SKYARD-IN", "-i", "br-hermes", "-j", "DROP"):
+                print("ok    firewall rules for br-hermes active")
+            else:
+                warn("no firewall rules for br-hermes (fine if Hermes uses host networking)")
+
+    env_ok = os.path.isfile(cfg["env_file"])
+    if env_ok:
+        st = os.stat(cfg["env_file"])
+        with open(cfg["env_file"], encoding="utf-8") as f:
+            has_key = any(line.startswith("OPENROUTER_API_KEY=") for line in f)
+        check(has_key, f"{cfg['env_file']} has OPENROUTER_API_KEY")
+        check(st.st_uid == 0 and not st.st_mode & 0o077, f"{cfg['env_file']} readable by root only",
+              f"sudo chown root: {cfg['env_file']} && sudo chmod 600 {cfg['env_file']}")
+    else:
+        check(False, f"{cfg['env_file']} exists")
+
+    try:
+        gid = grp.getgrnam(GIT_GROUP).gr_gid
+        st = os.stat(GIT_ROOT)
+        check(st.st_uid == 0 and st.st_gid == gid and not st.st_mode & 0o007,
+              f"{GIT_ROOT} owned by root:{GIT_GROUP}, closed to others")
+    except (KeyError, FileNotFoundError):
+        warn(f"group '{GIT_GROUP}' or {GIT_ROOT} missing (created by the first skyard init)")
+
+    for name in (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []):
+        pcfg = load_config(name)
+        gd = gitdir(name)
+        ok = os.path.isdir(gd) and git(gd, "config", "core.hooksPath", check=False).stdout.strip() == "/dev/null" \
+            and git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{pcfg['branch']}", check=False).returncode == 0
+        check(ok, f"project {name}: repo hardened, branch {pcfg['branch']} exists")
+
+    stale = []
+    if os.path.isdir(RUNS_DIR):
+        for f in os.listdir(RUNS_DIR):
+            if f.endswith(".json"):
+                r = read_json(f"{RUNS_DIR}/{f}")
+                if r and run_is_stale(r):
+                    stale.append(r)
+    for r in stale:
+        if a.fix:
+            r.update({"status": "failed", "ended": now(), "message": "worker died (marked by skyard doctor)"})
+            write_json(run_path(r["run"]), r)
+            audit("run_stale_fixed", project=r["project"], run=r["run"])
+    check(not stale or a.fix, f"no stale runs ({len(stale)} found{', marked failed' if a.fix and stale else ''})",
+          "sudo skyard doctor --fix")
+
+    gh_projects = [(nm, gh_repo(load_config(nm))) for nm in
+                   (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])]
+    gh_projects = [(nm, repo) for nm, repo in gh_projects if repo]
+    if gh_projects:
+        tok_file = cfg["github_env"]
+        ok = os.path.isfile(tok_file)
+        check(ok, f"{tok_file} exists")
+        if ok:
+            st = os.stat(tok_file)
+            check(st.st_uid == 0 and not st.st_mode & 0o077, f"{tok_file} readable by root only",
+                  f"sudo chown root: {tok_file} && sudo chmod 600 {tok_file}")
+            token = gh_token(cfg)
+            for nm, repo in gh_projects:
+                pcfg = load_config(nm)
+                code, data = gh_api(token, "GET", f"/repos/{repo}")
+                push = code == 200 and (data.get("permissions") or {}).get("push")
+                check(push, f"project {nm}: token can push to github.com/{repo}",
+                      "check the token's repository access and Contents: read and write")
+                if code == 200:
+                    code, b = gh_api(token, "GET", f"/repos/{repo}/branches/{pcfg['branch']}")
+                    if code == 200 and not b.get("protected"):
+                        warn(f"project {nm}: {pcfg['branch']} on GitHub is not protected (require pull requests)")
+                    if data.get("visibility") == "public" or data.get("private") is False:
+                        warn(f"project {nm}: public repo, so agent pull requests are public too")
+
+    if cfg.get("app_domain"):
+        check(bool(DOMAIN_RE.match(cfg["app_domain"])), f"app_domain {cfg['app_domain']}")
+        adir = f"{cfg['router_dir']}/caddy/skyard"
+        check(os.path.isdir(adir), f"router directory {adir} exists")
+        r = subprocess.run(["docker", "compose", "--project-directory", cfg["router_dir"], "exec", "-T",
+                            cfg["router_service"], "test", "-d", RELEASES], capture_output=True)
+        check(r.returncode == 0, f"router container sees {RELEASES}",
+              f"mount {RELEASES}:{RELEASES}:ro into the router service")
+        check(read_staging_auth(cfg) is not None, "staging login is set", "skyard staging-login")
+        ipt = lambda *r: subprocess.run(["iptables", "-C", *r], capture_output=True).returncode == 0
+        pool = cfg["deploy_subnet_pool"]
+        check(ipt("SKYARD-FWD", "-s", pool, "-d", "10.0.0.0/8", "-j", "DROP"),
+              f"firewall rules for app networks ({pool}) active",
+              "install the current /opt/skyard/sbin/firewall, then: systemctl restart skyard-firewall")
+        if otp_secret(cfg):
+            st = read_json(otp_state_path(), {})
+            check(not st.get("locked"), "prod approvals not locked", "skyard otp-unlock")
+        else:
+            warn("no authenticator set up; prod deploys need: skyard otp-setup")
+        check("NTFY_TOKEN" in read_env(cfg["approval_ntfy_env"]), f"{cfg['approval_ntfy_env']} has NTFY_TOKEN")
+    else:
+        warn("deploys off (no app_domain in skyard.toml)")
+
+    n = cfg.get("notify") or {}
+    if n.get("url"):
+        base = n["url"].split("/webhooks/")[0]
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+                check(r.status == 200, f"webhook receiver {base} healthy")
+        except (urllib.error.URLError, OSError) as e:
+            check(False, f"webhook receiver {base} reachable", str(e))
+        check(os.path.isfile(n.get("secret_file", "")), "webhook secret file exists")
+    else:
+        warn("notifications off (no [notify] in skyard.toml)")
+
+    print(f"\n{'All good.' if not problems else f'{problems} problem(s).'}")
+    sys.exit(1 if problems else 0)
+
+
+# --- Deploy: manifest ----------------------------------------------------------
+
+APPS_UID = 10001                    # user inside app and build containers
+RELEASES = "/srv/skyard/releases"
+CACHE_ROOT = "/srv/skyard/cache"
+ROUTER_HEADER = ("# Generated by the skyard CLI. Do not edit: this file is "
+                 "rewritten on every deploy.\n")
+
+SVC_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
+RELPATH_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
+ROUTE_RE = re.compile(r"^/([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$")
+ABSPATH_RE = re.compile(r"^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
+ENVNAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+
+SVC_KEYS = {
+    "http": {"type", "dir", "runtime", "build", "build_env", "start", "path", "health", "port", "data"},
+    "worker": {"type", "dir", "runtime", "build", "build_env", "start", "data"},
+    "static": {"type", "dir", "runtime", "build", "build_env", "output", "spa", "path"},
+}
+
+DEPLOY_RULES = """
+## Deploying
+
+The app is deployed by the skyard CLI, which reads `deploy.toml` in the repo
+root. Create it if it is missing, and keep it current whenever the build, the
+start command or the services change. One section per service:
+
+```toml
+[services.web]                  # name: lowercase letters, digits, dashes
+type    = "http"                # "http" (default), "static" or "worker"
+dir     = "."                   # where this service lives in the repo
+runtime = "python3.12"          # one of: {runtimes}
+build   = "python -m venv .venv && .venv/bin/pip install -r requirements.txt"
+start   = "..."                 # http services must listen on 0.0.0.0:$PORT
+path    = "/"                   # URL prefix, e.g. "/api" for an API next to a frontend
+health  = "/"                   # answers 200 once the service is ready
+data    = "/data"               # optional: a directory that survives deploys
+```
+
+- `static`: built, then served as plain files. Set `output` (the build output
+  directory, e.g. "dist") and `spa = true` for single-page apps. Builds only
+  get the variables listed in `build_env`, and only names starting with
+  {prefixes}. These end up in the browser: never secrets.
+- `worker`: a background service without URL. Needs `start`; no `path`, `health`.
+- Services of one app reach each other by service name, e.g. `http://api:8000`.
+- Apps run as a non-root user on a read-only filesystem: write only to /tmp
+  or the `data` directory.
+- List every environment variable the app needs in `.env.example` (names with
+  dummy values, never real secrets).
+"""
+
+
+class DeployError(Exception):
+    pass
+
+
+def parse_manifest(text, cfg):
+    """Validate deploy.toml. Returns {service: spec} or raises DeployError."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise DeployError(f"deploy.toml is not valid TOML: {e}")
+    errors = []
+    extra = set(data) - {"services"}
+    if extra:
+        errors.append(f"unknown top-level keys: {', '.join(sorted(extra))} (only [services.<name>])")
+    services = data.get("services")
+    if not isinstance(services, dict) or not services:
+        raise DeployError("deploy.toml needs at least one [services.<name>] section")
+    runtimes = cfg["runtimes"]
+    prefixes = tuple(cfg["public_build_prefixes"])
+    out, paths = {}, {}
+    for name, s in services.items():
+        where = f"[services.{name}]"
+        if not SVC_RE.match(name):
+            errors.append(f"{where}: service names use lowercase letters, digits and dashes")
+            continue
+        if not isinstance(s, dict):
+            errors.append(f"{where}: must be a table")
+            continue
+        typ = s.get("type") or ("static" if "output" in s else "http")
+        if typ not in SVC_KEYS:
+            errors.append(f"{where}: type must be http, static or worker")
+            continue
+        unknown = set(s) - SVC_KEYS[typ]
+        if unknown:
+            errors.append(f"{where}: keys not allowed for type {typ}: {', '.join(sorted(unknown))}")
+        spec = {"type": typ}
+        d = s.get("dir", ".")
+        if d != "." and (not isinstance(d, str) or not RELPATH_RE.match(d) or ".." in d.split("/")):
+            errors.append(f"{where}: dir must be a relative path inside the repo")
+        spec["dir"] = d if isinstance(d, str) else "."
+        rt = s.get("runtime")
+        if rt not in runtimes:
+            errors.append(f"{where}: runtime must be one of: {', '.join(sorted(runtimes))}")
+        spec["runtime"] = rt
+        for key in ("build", "start"):
+            if key in s and (not isinstance(s[key], str) or not s[key].strip()):
+                errors.append(f"{where}: {key} must be a non-empty string")
+        spec["build"] = s.get("build")
+        be = s.get("build_env", [])
+        if not isinstance(be, list) or not all(isinstance(v, str) and ENVNAME_RE.match(v) for v in be):
+            errors.append(f"{where}: build_env must be a list of variable names")
+            be = []
+        bad = [v for v in be if not v.startswith(prefixes)]
+        if bad:
+            errors.append(f"{where}: build_env only allows names starting with {', '.join(prefixes)} "
+                          f"(not {', '.join(bad)})")
+        spec["build_env"] = be
+        if typ in ("http", "worker"):
+            if not s.get("start"):
+                errors.append(f"{where}: start is required")
+            spec["start"] = s.get("start")
+            data_dir = s.get("data")
+            if data_dir is not None and (not isinstance(data_dir, str) or not ABSPATH_RE.match(data_dir)
+                                         or data_dir == "/app" or data_dir.startswith(("/app/", "/tmp"))):
+                errors.append(f"{where}: data must be an absolute path outside /app and /tmp, e.g. /data")
+            spec["data"] = data_dir
+        if typ == "http":
+            port = s.get("port", 8000)
+            if not isinstance(port, int) or not 1024 <= port <= 65535:
+                errors.append(f"{where}: port must be a number between 1024 and 65535")
+            spec["port"] = port
+            health = s.get("health", "/")
+            if not isinstance(health, str) or not health.startswith("/") or re.search(r"[\s{}]", health):
+                errors.append(f"{where}: health must be a URL path, e.g. /health")
+            spec["health"] = health
+        if typ == "static":
+            o = s.get("output")
+            if not isinstance(o, str) or not RELPATH_RE.match(o) or ".." in o.split("/"):
+                errors.append(f"{where}: output (the build output directory) is required, e.g. dist")
+            spec["output"] = o
+            spa = s.get("spa", False)
+            if not isinstance(spa, bool):
+                errors.append(f"{where}: spa must be true or false")
+            spec["spa"] = bool(spa)
+        if typ in ("http", "static"):
+            p = s.get("path", "/")
+            if not isinstance(p, str) or not ROUTE_RE.match(p):
+                errors.append(f"{where}: path must look like / or /api")
+            elif p in paths:
+                errors.append(f"{where}: path {p} is already used by service {paths[p]}")
+            else:
+                paths[p] = name
+            spec["path"] = p
+        out[name] = spec
+    if errors:
+        raise DeployError("deploy.toml has problems:\n  - " + "\n  - ".join(errors))
+    return out
+
+
+def env_names(text):
+    names = set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key = line.split("=", 1)[0].strip()
+        if ENVNAME_RE.match(key):
+            names.add(key)
+    return names
+
+
+def repo_file(name, commit, path):
+    r = git(gitdir(name), "show", f"{commit}:{path}", check=False)
+    return r.stdout if r.returncode == 0 else None
+
+
+def required_env(name, commit, services):
+    """Variable names from .env.example in the repo root and in each service dir."""
+    names = set()
+    dirs = {"."} | {s["dir"] for s in services.values()}
+    for d in sorted(dirs):
+        text = repo_file(name, commit, ".env.example" if d == "." else f"{d}/.env.example")
+        names |= env_names(text)
+    return names
+
+
+# --- Deploy: environment files ------------------------------------------------
+
+ENV_TARGETS = ("staging", "prod")
+
+
+def env_path(name, env):
+    return f"{proj_etc(name)}/env/{env}.env"
+
+
+def read_env(path):
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line or line.lstrip().startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                values[k.strip()] = v
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def write_env(path, values):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("# Managed with: skyard env <project> <env> set|unset\n")
+        for k in sorted(values):
+            f.write(f"{k}={values[k]}\n")
+    os.replace(tmp, path)
+
+
+def effective_env(name, env):
+    """Values a deploy gets: prod.env, or staging.env (on top of prod.env with env_inherit)."""
+    own = read_env(env_path(name, env))
+    if env == "staging" and load_config(name).get("env_inherit"):
+        return {**read_env(env_path(name, "prod")), **own}
+    return own
+
+
+def write_runtime_env(name, inst):
+    """A private temp copy of the effective variables, for docker --env-file."""
+    os.makedirs(TMP_DIR, mode=0o700, exist_ok=True)
+    fd, path = tempfile.mkstemp(dir=TMP_DIR, prefix=f"env-{name}-{inst}-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for k, v in sorted(effective_env(name, instance_env(inst)).items()):
+            f.write(f"{k}={v}\n")
+    return path
+
+
+def read_staging_auth(cfg):
+    try:
+        with open(cfg["staging_auth_file"], encoding="utf-8") as f:
+            parts = f.read().split()
+    except OSError:
+        return None
+    if len(parts) == 2 and re.match(r"^[A-Za-z0-9._-]+$", parts[0]) and parts[1].startswith("$2"):
+        return parts[0], parts[1]
+    return None
+
+
+# --- Deploy: instances --------------------------------------------------------
+
+def parse_target(target):
+    if target in ("staging", "prod"):
+        return target
+    t = target[8:] if target.startswith("preview-") else target
+    if ID_RE.match(t):
+        return f"preview-{t}"
+    die("target must be staging, prod, or a session ID (for its preview)")
+
+
+def instance_env(inst):
+    return "prod" if inst == "prod" else "staging"
+
+
+def instance_domain(cfg, name, inst):
+    base = f"{name}.{cfg['app_domain']}"
+    if inst == "prod":
+        return base
+    if inst == "staging":
+        return f"staging.{base}"
+    return f"{inst.split('-', 1)[1]}.{base}"
+
+
+def instances_dir(name):
+    return f"{STATE}/{name}/instances"
+
+
+def instance_state(name, inst):
+    return read_json(f"{instances_dir(name)}/{inst}.json")
+
+
+def save_instance(name, inst, data):
+    os.makedirs(instances_dir(name), mode=0o700, exist_ok=True)
+    write_json(f"{instances_dir(name)}/{inst}.json", data)
+
+
+def all_instances(name=None):
+    names = [name] if name else (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])
+    out = []
+    for n in names:
+        d = instances_dir(n)
+        for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            if f.endswith(".json"):
+                st = read_json(f"{d}/{f}")
+                if st:
+                    out.append(st)
+    return out
+
+
+def deploy_lock(name, inst):
+    os.makedirs(f"{STATE}/{name}", mode=0o700, exist_ok=True)
+    fd = os.open(f"{STATE}/{name}/deploy-{inst}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# --- Deploy: docker helpers -----------------------------------------------------
+
+def docker(*args, check=True, timeout=120):
+    try:
+        r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"docker {args[0]} timed out")
+    if check and r.returncode != 0:
+        raise DeployError(f"docker {' '.join(args[:2])} failed: {git_error(r.stderr)}")
+    return r
+
+
+def instance_containers(name, inst):
+    r = docker("ps", "-a", "--filter", "label=skyard.deploy=1", "--filter", f"label=skyard.project={name}",
+               "--filter", f"label=skyard.instance={inst}", "--format", "{{.Names}}", check=False)
+    return [c for c in r.stdout.split() if c]
+
+
+def ensure_network(cfg, name, inst):
+    net = f"skyard-{name}-{inst}"
+    if docker("network", "inspect", net, check=False).returncode == 0:
+        return net
+    ids = docker("network", "ls", "-q").stdout.split()
+    used = []
+    if ids:
+        fmt = "{{range .IPAM.Config}}{{.Subnet}} {{end}}"
+        for sub in docker("network", "inspect", "--format", fmt, *ids).stdout.split():
+            try:
+                used.append(ipaddress.ip_network(sub, strict=False))
+            except ValueError:
+                pass
+    pool = ipaddress.ip_network(cfg["deploy_subnet_pool"])
+    for sub in pool.subnets(new_prefix=24):
+        if not any(sub.overlaps(u) for u in used if u.version == 4):
+            break
+    else:
+        raise DeployError(f"no free /24 left in {pool}")
+    docker("network", "create", "--driver", "bridge", "--subnet", str(sub),
+           "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
+           "--label", f"skyard.instance={inst}", net)
+    return net
+
+
+def free_port(cfg, taken=()):
+    lo, hi = cfg["port_range"]
+    r = docker("ps", "-a", "--filter", "label=skyard.deploy=1", "--format", '{{.Label "skyard.port"}}',
+               check=False)
+    used = set(r.stdout.split()) | {str(p) for p in taken}
+    for p in range(int(lo), int(hi) + 1):
+        if str(p) in used:
+            continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
+        except OSError:
+            continue
+        finally:
+            s.close()
+        return p
+    raise DeployError(f"no free port in {lo}-{hi}")
+
+
+def ensure_volume(cfg, vol, image):
+    if docker("volume", "inspect", vol, check=False).returncode == 0:
+        return
+    docker("volume", "create", "--label", "skyard.deploy=1", vol)
+    docker("run", "--rm", "--user", "0", "--network", "none", "--cap-drop=ALL", "--cap-add", "CHOWN",
+           "--security-opt", "no-new-privileges", "-v", f"{vol}:/d", "--entrypoint", "chown",
+           image, f"{APPS_UID}:{APPS_UID}", "/d", timeout=300)
+
+
+def wait_healthy(cfg, cname, port, path):
+    deadline = time.monotonic() + int(cfg["health_timeout_seconds"])
+    last = "no answer yet"
+    while time.monotonic() < deadline:
+        state = docker("inspect", "-f", "{{.State.Status}}", cname, check=False).stdout.strip()
+        if state in ("exited", "dead", ""):
+            return False, f"the container stopped ({state or 'gone'})"
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as r:
+                if r.status < 400:
+                    return True, f"HTTP {r.status}"
+                last = f"HTTP {r.status}"
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+        except (urllib.error.URLError, OSError) as e:
+            last = str(e)
+        time.sleep(2)
+    return False, f"no healthy answer on {path} within {cfg['health_timeout_seconds']}s ({last})"
+
+
+# --- Deploy: build ------------------------------------------------------------------
+
+def release_marker(rdir):
+    return read_json(f"{rdir}/.skyard-release.json")
+
+
+def check_static_output(rdir, spec, svc):
+    out = os.path.join(rdir, spec["dir"], spec["output"])
+    if not os.path.isdir(out) or os.path.islink(out):
+        raise DeployError(f"service {svc}: build output {spec['dir']}/{spec['output']} does not exist")
+    if spec["spa"] and not os.path.isfile(os.path.join(out, "index.html")):
+        raise DeployError(f"service {svc}: spa = true, but there is no index.html in the build output")
+    real_root = os.path.realpath(rdir) + "/"
+    for root, dirs, files in os.walk(out):
+        for n in dirs + files:
+            p = os.path.join(root, n)
+            if os.path.islink(p) and not os.path.realpath(p).startswith(real_root):
+                raise DeployError(f"service {svc}: build output contains a link leaving the release: "
+                                  f"{os.path.relpath(p, rdir)}")
+
+
+def build_release(cfg, name, commit, envname, services, job_id, say, stopped):
+    release = f"{commit[:12]}-{envname}"
+    rdir = f"{RELEASES}/{name}/{release}"
+    marker = release_marker(rdir)
+    if marker and marker.get("ok"):
+        say(f"release {release} is already built")
+        return release, rdir
+    if os.path.lexists(rdir):
+        remove_path(rdir)
+    os.makedirs(rdir, mode=0o755)
+    os.chmod(f"{RELEASES}/{name}", 0o755)
+    say(f"exporting {commit[:12]}")
+    arch = subprocess.Popen(["git", "-c", f"safe.directory={gitdir(name)}", "--git-dir", gitdir(name),
+                             "archive", "--format=tar", commit], stdout=subprocess.PIPE)
+    tar = subprocess.run(["tar", "-x", "--no-same-owner", "-C", rdir], stdin=arch.stdout,
+                         capture_output=True, text=True)
+    arch.stdout.close()
+    if arch.wait() != 0 or tar.returncode != 0:
+        raise DeployError(f"exporting the commit failed: {tar.stderr.strip()}")
+    for svc, spec in services.items():
+        d = os.path.join(rdir, spec["dir"])
+        if not os.path.isdir(d) or os.path.islink(d):
+            raise DeployError(f"service {svc}: directory {spec['dir']} does not exist in the repo")
+    lchown_tree(rdir, APPS_UID, APPS_UID)
+    cache = f"{CACHE_ROOT}/{name}"
+    os.makedirs(cache, exist_ok=True)
+    os.chown(cache, APPS_UID, APPS_UID)
+    env_values = effective_env(name, envname)
+
+    for svc, spec in services.items():
+        if not spec.get("build"):
+            continue
+        if stopped():
+            raise DeployError("stopped")
+        image = cfg["runtimes"][spec["runtime"]]["build"]
+        say(f"building {svc} ({spec['runtime']}): {spec['build']}")
+        args = ["docker", "run", "--rm", "--name", f"skyard-build-{job_id}-{svc}",
+                "--runtime", cfg["runtime"], "--network", cfg["network"],
+                "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+                "--pids-limit", str(cfg["pids_limit"]), "--memory", str(cfg["memory"]),
+                "--cpus", str(cfg["cpus"]), "--user", f"{APPS_UID}:{APPS_UID}",
+                "--tmpfs", "/tmp:rw,exec,size=2g",
+                "-v", f"{rdir}:/app", "-v", f"{cache}:/cache",
+                "-w", "/app" if spec["dir"] == "." else f"/app/{spec['dir']}",
+                "-e", "HOME=/tmp", "-e", "CI=1",
+                "-e", "PIP_CACHE_DIR=/cache/pip", "-e", "npm_config_cache=/cache/npm",
+                "-e", "GOPATH=/cache/go", "-e", "GOCACHE=/cache/go-build", "-e", "GOFLAGS=-buildvcs=false",
+                "--label", "skyard.build=1", "--label", f"skyard.project={name}"]
+        for d in cfg["dns"]:
+            args += ["--dns", d]
+        for var in spec["build_env"]:
+            if var in env_values:
+                args += ["-e", f"{var}={env_values[var]}"]
+        args += ["--entrypoint", "sh", image, "-c", spec["build"]]
+        with open(run_path(job_id, "out"), "a") as log:
+            try:
+                rc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    timeout=int(cfg["build_timeout_minutes"]) * 60).returncode
+            except subprocess.TimeoutExpired:
+                subprocess.run(["docker", "kill", f"skyard-build-{job_id}-{svc}"], capture_output=True)
+                raise DeployError(f"building {svc} took longer than {cfg['build_timeout_minutes']} minutes")
+        if stopped():
+            raise DeployError("stopped")
+        if rc != 0:
+            raise DeployError(f"building {svc} failed (exit {rc}); see: skyard logs {job_id}")
+
+    for svc, spec in services.items():
+        if spec["type"] == "static":
+            check_static_output(rdir, spec, svc)
+    write_json(f"{rdir}/.skyard-release.json", {"ok": True, "commit": commit, "env": envname,
+                                                "services": services, "built": now()}, mode=0o644)
+    say(f"release {release} built")
+    return release, rdir
+
+
+# --- Deploy: router -----------------------------------------------------------------
+
+def router_dir(cfg, sub):
+    return f"{cfg['router_dir']}/caddy/{sub}"
+
+
+def router_cmd(cfg, action):
+    try:
+        return subprocess.run(["docker", "compose", "--project-directory", cfg["router_dir"], "exec", "-T",
+                               cfg["router_service"], "caddy", action, "--config", "/etc/caddy/Caddyfile"],
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 124, "", f"caddy {action} timed out")
+
+
+def domain_in_manual(cfg, domain):
+    d = router_dir(cfg, "manual")
+    pat = re.compile(r"(^|[\s,])(https?://)?" + re.escape(domain) + r"(:\d+)?(?=[\s,{]|$)", re.M)
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        try:
+            with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                if pat.search(fh.read()):
+                    return f
+        except OSError:
+            pass
+    return None
+
+
+def render_router(name, inst, domain, release, rdir, services, ports, auth):
+    lines = [ROUTER_HEADER.rstrip("\n"), f"# project {name}, {inst}, release {release}",
+             f"http://{domain}:8080 {{", "\timport exists", "\thandle {",
+             f'\t\theader X-Release "{release}"']
+    if auth:
+        lines += ["\t\tbasic_auth {"] + [f"\t\t\t{u} {h}" for u, h in auth] + ["\t\t}"]
+    routed = [(s, sp) for s, sp in services.items() if sp["type"] in ("http", "static")]
+    routed.sort(key=lambda x: (x[1]["path"] == "/", -len(x[1]["path"])))
+    for i, (svc, sp) in enumerate(routed):
+        p = sp["path"]
+        if p == "/":
+            lines.append("\t\thandle {")
+        else:
+            lines += [f"\t\t@r{i} path {p} {p}/*", f"\t\thandle @r{i} {{"]
+        if sp["type"] == "http":
+            lines.append(f"\t\t\treverse_proxy 127.0.0.1:{ports[svc]}")
+        else:
+            root = os.path.normpath(os.path.join(rdir, sp["dir"], sp["output"]))
+            if p != "/":
+                lines.append(f"\t\t\turi strip_prefix {p}")
+            lines.append(f"\t\t\troot * {root}")
+            lines.append("\t\t\ttry_files {path} {path}/" + (" /index.html" if sp["spa"] else ""))
+            lines += ["\t\t\tfile_server {", "\t\t\t\tindex index.html index.htm index.txt", "\t\t\t}"]
+        lines.append("\t\t}")
+    lines += ["\t}", "}", ""]
+    return "\n".join(lines)
+
+
+def router_apply(cfg, domain, content):
+    d = router_dir(cfg, "skyard")
+    if not os.path.isdir(d):
+        raise DeployError(f"router directory {d} does not exist")
+    clash = domain_in_manual(cfg, domain)
+    if clash:
+        raise DeployError(f"{domain} is already defined in the router's manual/{clash}")
+    path = f"{d}/{domain}"
+    old = None
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+
+    def restore():
+        if old is None:
+            if os.path.exists(path):
+                os.unlink(path)
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(old)
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(path, 0o644)
+    r = router_cmd(cfg, "validate")
+    if r.returncode != 0:
+        restore()
+        raise DeployError(f"the router rejected the new config: {git_error(r.stderr or r.stdout, 600)}")
+    r = router_cmd(cfg, "reload")
+    if r.returncode != 0:
+        restore()
+        router_cmd(cfg, "reload")
+        raise DeployError(f"reloading the router failed: {git_error(r.stderr or r.stdout, 600)}")
+
+
+def router_remove(cfg, domain):
+    path = f"{router_dir(cfg, 'skyard')}/{domain}"
+    if os.path.exists(path):
+        os.unlink(path)
+        r = router_cmd(cfg, "reload")
+        if r.returncode != 0:
+            print(f"skyard: warning: router reload failed: {git_error(r.stderr)}", file=sys.stderr)
+
+
+# --- Deploy: containers -----------------------------------------------------------
+
+def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken):
+    rt = cfg["runtimes"][spec["runtime"]]
+    cname = f"skyard-{name}-{inst}-{svc}-{secrets.token_hex(2)}"
+    args = ["run", "-d", "--name", cname, "--restart", "unless-stopped",
+            "--runtime", cfg["runtime"], "--network", net, "--network-alias", svc,
+            "--user", f"{APPS_UID}:{APPS_UID}", "--read-only", "--tmpfs", "/tmp:rw,size=256m",
+            "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+            "--pids-limit", str(cfg["app_pids_limit"]), "--memory", str(cfg["app_memory"]),
+            "--cpus", str(cfg["app_cpus"]), "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+            "-v", f"{rdir}:/app:ro", "-w", "/app" if spec["dir"] == "." else f"/app/{spec['dir']}",
+            "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"SKYARD_RELEASE={release}",
+            "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
+            "--label", f"skyard.instance={inst}", "--label", f"skyard.service={svc}",
+            "--label", f"skyard.release={release}"]
+    for d in cfg["dns"]:
+        args += ["--dns", d]
+    if os.path.isfile(env_file):
+        args += ["--env-file", env_file]
+    port = None
+    if spec["type"] == "http":
+        port = free_port(cfg, taken)
+        args += ["-p", f"127.0.0.1:{port}:{spec['port']}", "-e", f"PORT={spec['port']}",
+                 "--label", f"skyard.port={port}"]
+    if spec.get("data"):
+        vol = f"skyard-{name}-{inst}-{svc}-data"
+        ensure_volume(cfg, vol, rt["run"])
+        args += ["-v", f"{vol}:{spec['data']}"]
+    args += ["--entrypoint", "sh", rt["run"], "-c", spec["start"]]
+    docker(*args, timeout=600)
+    return cname, port
+
+
+def remove_containers(names):
+    if names:
+        docker("rm", "-f", *names, check=False)
+
+
+def run_deploy(rec, say, stopped):
+    name, inst, job = rec["project"], rec["instance"], rec["run"]
+    cfg = load_config(name)
+    if not cfg["app_domain"]:
+        raise DeployError(f"set app_domain in {GLOBAL_CONFIG} first")
+    gd = gitdir(name)
+    envname = instance_env(inst)
+
+    if rec.get("release"):
+        release = rec["release"]
+        rdir = f"{RELEASES}/{name}/{release}"
+        marker = release_marker(rdir)
+        if not marker or not marker.get("ok"):
+            raise DeployError(f"release {release} is no longer on disk")
+        commit, services = marker["commit"], marker["services"]
+        say(f"using the built release {release}")
+    elif rec.get("pin_commit"):
+        commit = rec["pin_commit"]
+        say(f"building {commit[:12]} for {inst}")
+        text = repo_file(name, commit, "deploy.toml")
+        if text is None:
+            raise DeployError(f"commit {commit[:12]} has no deploy.toml")
+        services = parse_manifest(text, cfg)
+        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped)
+    else:
+        if inst in ("staging", "prod"):
+            repo = gh_repo(cfg)
+            if repo:
+                br = cfg["branch"]
+                r = git(gd, "fetch", "-q", "--no-tags", gh_url(repo), f"+refs/heads/{br}:refs/heads/{br}",
+                        check=False, env=gh_git_env(gh_token(cfg)))
+                if r.returncode != 0:
+                    raise DeployError(f"cannot fetch {br} from GitHub: {git_error(r.stderr)}")
+            ref = f"refs/heads/{cfg['branch']}"
+        else:
+            ref = f"refs/heads/agent/{inst.split('-', 1)[1]}"
+        r = git(gd, "rev-parse", "--verify", "-q", ref, check=False)
+        if r.returncode != 0:
+            raise DeployError(f"{ref[11:]} does not exist (nothing to deploy)")
+        commit = r.stdout.strip()
+        say(f"deploying {ref[11:]} at {commit[:12]} to {inst}")
+        text = repo_file(name, commit, "deploy.toml")
+        if text is None:
+            raise DeployError("the repo has no deploy.toml; ask the agent to create one "
+                              "(it knows the format from its house rules)")
+        services = parse_manifest(text, cfg)
+        missing = sorted(required_env(name, commit, services) - set(effective_env(name, envname)))
+        if missing:
+            raise DeployError(f"missing in the {envname} environment: {', '.join(missing)}; "
+                              f"set with: skyard env {name} {envname} set <NAME>")
+        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped)
+
+    rec.update({"commit": commit, "release": release})
+    write_json(run_path(job), {**load_run(job), "commit": commit, "release": release})
+    auth = auth_for(cfg, name, inst)
+    if inst != "prod" and not auth:
+        raise DeployError("set a staging login first, on the host: skyard staging-login")
+    domain = instance_domain(cfg, name, inst)
+    routed = any(s["type"] in ("http", "static") for s in services.values())
+
+    old_state = instance_state(name, inst)
+    if inst.startswith("preview-") and not old_state:
+        previews = sorted((s for s in all_instances(name) if s["instance"].startswith("preview-")),
+                          key=lambda s: s["updated"])
+        while len(previews) >= int(cfg["max_previews"]):
+            oldest = previews.pop(0)
+            say(f"removing the oldest preview {oldest['instance']} (max_previews = {cfg['max_previews']})")
+            undeploy_instance(cfg, name, oldest["instance"], purge=True)
+
+    if stopped():
+        raise DeployError("stopped")
+    if inst == "prod":
+        backup_volumes(cfg, name, inst, services, say)
+    before = set(instance_containers(name, inst))
+    net = ensure_network(cfg, name, inst)
+    started, ports = {}, {}
+    env_file = write_runtime_env(name, inst)
+    try:
+        for svc, spec in services.items():
+            if spec["type"] == "static":
+                continue
+            say(f"starting {svc}")
+            started[svc], port = start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file,
+                                               ports.values())
+            if port:
+                ports[svc] = port
+        for svc, spec in services.items():
+            if spec["type"] == "http":
+                say(f"waiting for {svc} to answer on {spec['health']}")
+                ok, why = wait_healthy(cfg, started[svc], ports[svc], spec["health"])
+            elif spec["type"] == "worker":
+                time.sleep(3)
+                state = docker("inspect", "-f", "{{.State.Status}}", started[svc], check=False).stdout.strip()
+                ok, why = state == "running", f"the container is {state or 'gone'}"
+            else:
+                continue
+            if not ok:
+                logs = docker("logs", "--tail", "40", started[svc], check=False)
+                raise DeployError(f"{svc} did not start properly: {why}\n\nLast log lines:\n"
+                                  f"{(logs.stdout + logs.stderr)[-3000:]}")
+        if routed:
+            say(f"switching {domain} to release {release}")
+            router_apply(cfg, domain, render_router(name, inst, domain, release, rdir, services, ports, auth))
+    except BaseException:
+        remove_containers(list(started.values()))
+        raise
+    finally:
+        os.unlink(env_file)
+    remove_containers(sorted(before - set(started.values())))
+
+    history = [h for h in (old_state or {}).get("history", []) if h != release] + [release]
+    save_instance(name, inst, {
+        "project": name, "instance": inst, "domain": domain if routed else None,
+        "release": release, "commit": commit, "rdir": rdir, "services": services,
+        "containers": started,
+        "ports": ports, "env": envname, "updated": now(), "history": history[-5:]})
+    audit("deploy", project=name, instance=inst, release=release, commit=commit)
+    return (f"https://{domain}" if routed else None), commit, release
+
+
+def undeploy_instance(cfg, name, inst, purge=False):
+    st = instance_state(name, inst)
+    remove_containers(instance_containers(name, inst))
+    if st and st.get("domain"):
+        router_remove(cfg, st["domain"])
+    docker("network", "rm", f"skyard-{name}-{inst}", check=False)
+    if purge:
+        r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{name}-{inst}-", check=False)
+        vols = [v for v in r.stdout.split() if v.startswith(f"skyard-{name}-{inst}-")]
+        if vols:
+            docker("volume", "rm", *vols, check=False)
+    p = f"{instances_dir(name)}/{inst}.json"
+    if os.path.exists(p):
+        os.unlink(p)
+    audit("undeploy", project=name, instance=inst, purge=purge)
+
+
+# --- Deploy: jobs ---------------------------------------------------------------------
+
+def deploy_payload(rec):
+    return {"event": "deploy_finished", "run": rec["run"], "project": rec["project"],
+            "session": rec["instance"], "branch": rec.get("branch") or "", "status": rec["status"],
+            "ahead": 0, "task": rec.get("task") or "", "message": rec.get("message") or "",
+            "pr_url": "", "warning": rec.get("warning") or "", "url": rec.get("url") or "",
+            "commit": rec.get("commit") or "", "started": rec["started"], "ended": rec["ended"]}
+
+
+def start_deploy(name, inst, release=None, quiet=False, pin_commit=None, approval=None, kind="deploy"):
+    """Start a detached deploy. Returns its record, or None if one is already running (quiet)."""
+    os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
+    fd = deploy_lock(name, inst)
+    if fd is None:
+        if quiet:
+            return None
+        die(f"a deploy of {name} {inst} is already running")
+    cfg = load_config(name)
+    rid = secrets.token_hex(4)
+    branch = cfg["branch"] if inst in ("staging", "prod") else f"agent/{inst.split('-', 1)[1]}"
+    if kind == "rollback":
+        task = f"rollback {inst} to {release}"
+    elif kind == "redeploy":
+        task = f"redeploy {inst} ({release})"
+    elif inst == "prod":
+        task = f"deploy prod ({(pin_commit or release or '')[:12]}, approved {approval})"
+    else:
+        task = f"deploy {inst} from {branch}"
+    rec = {"run": rid, "kind": "deploy", "project": name, "instance": inst, "session": inst,
+           "branch": branch, "mode": "deploy", "prompt": None, "task": task, "release": release,
+           "pin_commit": pin_commit, "approval": approval,
+           "status": "running", "started": now(), "ended": None, "exit_code": None, "ahead": None,
+           "message": None, "url": None, "commit": None, "actor": actor()}
+    write_json(run_path(rid), rec)
+    audit("deploy_start", project=name, instance=inst, run=rid, release=release)
+    worker_log = open(run_path(rid, "worker.log"), "w")
+    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_deploy", rid],
+                     start_new_session=True, pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                     stdout=worker_log, stderr=subprocess.STDOUT)
+    os.close(fd)
+    return rec
+
+
+def deploy_worker(rid):
+    rec = load_run(rid)
+    log = open(run_path(rid, "out"), "a")
+
+    def say(msg):
+        log.write(f"[skyard] {msg}\n")
+        log.flush()
+
+    stopped = lambda: os.path.exists(run_path(rid, "stop"))
+    url = warning = None
+    try:
+        url, commit, release = run_deploy(rec, say, stopped)
+        status = "done"
+        message = (f"Live at {url}" if url else "Deployed (no web service)") + f" (release {release})"
+    except DeployError as e:
+        status, message = ("stopped" if str(e) == "stopped" else "failed"), str(e)
+    except SystemExit:
+        status, message = "failed", f"the deploy aborted; see: skyard logs {rid}"
+    except Exception as e:
+        status, message = "failed", f"internal error: {type(e).__name__}: {e}"
+    say(f"{status}: {message.splitlines()[0]}")
+    rec = load_run(rid)
+    rec.update({"status": status, "ended": now(), "message": message[:4000], "url": url,
+                "warning": warning})
+    write_json(run_path(rid), rec)
+    audit("deploy_end", project=rec["project"], instance=rec["instance"], run=rid, status=status)
+    cfg = load_config(rec["project"])
+    if rec["instance"] == "prod":
+        ntfy_push(cfg, f"Prod {status}: {rec['project']}", message[:1000], click=url,
+                  priority="default", tags="white_check_mark" if status == "done" else "x")
+    ok, info = notify(cfg, deploy_payload(rec), kind="deploy")
+    if ok is not None:
+        rec["notified"] = ok
+        write_json(run_path(rid), rec)
+
+
+def maybe_deploy(name, inst):
+    """Auto-deploy hook: start a deploy if enabled and the target has a deploy.toml."""
+    cfg = load_config(name)
+    key = "auto_staging" if inst == "staging" else "auto_preview"
+    if not cfg.get(key) or not cfg.get("app_domain"):
+        return None
+    ref = f"refs/heads/{cfg['branch']}" if inst == "staging" else f"refs/heads/agent/{inst.split('-', 1)[1]}"
+    r = git(gitdir(name), "rev-parse", "--verify", "-q", ref, check=False)
+    if r.returncode != 0 or repo_file(name, r.stdout.strip(), "deploy.toml") is None:
+        return None
+    return start_deploy(name, inst, quiet=True)
+
+
+def drop_preview(name, session):
+    if instance_state(name, f"preview-{session}"):
+        undeploy_instance(load_config(name), name, f"preview-{session}", purge=True)
+        return True
+    return False
+
+
+# --- Commands: deploy ----------------------------------------------------------------
+
+def follow_job(rid, timeout=0):
+    deadline = time.monotonic() + timeout if timeout else None
+    rec = load_run(rid)
+    while rec["status"] == "running":
+        if run_is_stale(rec):
+            rec["status"] = "stale"
+            break
+        if deadline and time.monotonic() > deadline:
+            return rec
+        time.sleep(2)
+        rec = load_run(rid)
+    return rec
+
+
+def cmd_deploy(a):
+    require_root()
+    require_project(a.name)
+    inst = parse_target(a.target)
+    if not load_config(a.name)["app_domain"]:
+        die(f"set app_domain in {GLOBAL_CONFIG} first")
+    if inst == "prod":
+        st = instance_state(a.name, "staging")
+        if not st:
+            die(f"{a.name} has nothing on staging; prod deploys the release that runs on staging")
+        return request_prod(a, a.name, st["release"], st["commit"], st["services"], "deploy")
+    rec = start_deploy(a.name, inst)
+    report_job(rec, a)
+
+
+def report_job(rec, a):
+    if a.wait:
+        rec = follow_job(rec["run"])
+        if a.json:
+            print(json.dumps(rec, indent=2, ensure_ascii=False))
+        else:
+            print(f"deploy {rec['run']}: {rec['status']}\n{rec.get('message') or ''}")
+        sys.exit(0 if rec["status"] == "done" else 1)
+    if a.json:
+        print(json.dumps({"run": rec["run"], "project": rec["project"], "instance": rec["instance"]}))
+    else:
+        print(f"Started deploy {rec['run']} ({rec['project']} {rec['instance']}).")
+        print(f"Check it with: skyard status {rec['run']}")
+
+
+def cmd_redeploy(a):
+    """Start the running release again: picks up changed variables, recreates the containers.
+    Host only (not allowed through the gate); for prod it needs no approval, since the
+    release stays the same and only root on the host can run it."""
+    require_root()
+    require_project(a.name)
+    inst = parse_target(a.target)
+    st = instance_state(a.name, inst)
+    if not st:
+        die(f"{a.name} {inst} is not deployed")
+    release = st["release"]
+    marker = release_marker(f"{RELEASES}/{a.name}/{release}")
+    if not marker or not marker.get("ok"):
+        die(f"release {release} is no longer on disk; deploy again instead")
+    if inst == "prod" and not a.yes:
+        confirm(f"Restart prod of {a.name} with release {release} (no approval needed)? Type 'yes': ", "yes", False)
+    rec = start_deploy(a.name, inst, release=release, kind="redeploy")
+    report_job(rec, a)
+
+
+def cmd_rollback(a):
+    require_root()
+    require_project(a.name)
+    inst = parse_target(a.target)
+    st = instance_state(a.name, inst)
+    hist = (st or {}).get("history", [])
+    if len(hist) < 2:
+        die(f"{a.name} {inst} has no earlier release to roll back to")
+    if inst == "prod":
+        marker = release_marker(f"{RELEASES}/{a.name}/{hist[-2]}")
+        if not marker:
+            die(f"release {hist[-2]} is no longer on disk")
+        return request_prod(a, a.name, hist[-2], marker["commit"], marker["services"], "rollback")
+    rec = start_deploy(a.name, inst, release=hist[-2], kind="rollback")
+    report_job(rec, a)
+
+
+def cmd_undeploy(a):
+    require_root()
+    require_project(a.name)
+    inst = parse_target(a.target)
+    if not instance_state(a.name, inst) and not instance_containers(a.name, inst):
+        die(f"{a.name} {inst} is not deployed")
+    if inst == "prod":
+        confirm(f"Type the project name to take {a.name} prod offline: ", a.name, a.yes)
+    purge = inst.startswith("preview-") or a.purge
+    undeploy_instance(load_config(a.name), a.name, inst, purge=purge)
+    print(f"Removed {a.name} {inst}" + (" and its data." if purge else " (its data volume is kept)."))
+
+
+def container_states():
+    r = docker("ps", "-a", "--filter", "label=skyard.deploy=1", "--format", "{{.Names}} {{.State}}", check=False)
+    return dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+
+
+def cmd_apps(a):
+    require_root()
+    if a.name:
+        require_project(a.name)
+    states = container_states()
+    rows = []
+    for st in all_instances(a.name):
+        cont = st.get("containers", {})
+        running = sum(1 for c in cont.values() if states.get(c) == "running")
+        rows.append({"project": st["project"], "instance": st["instance"],
+                     "url": f"https://{st['domain']}" if st.get("domain") else "-",
+                     "commit": st["commit"][:10], "services": f"{running}/{len(cont)} running" if cont else "static",
+                     "updated": st["updated"][:16].replace("T", " ")})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("Nothing deployed.")
+        return
+    print_table(rows, ["project", "instance", "url", "commit", "services", "updated"])
+
+
+def cmd_app_logs(a):
+    require_root()
+    require_project(a.name)
+    inst = parse_target(a.target)
+    st = instance_state(a.name, inst)
+    if not st:
+        die(f"{a.name} {inst} is not deployed")
+    cont = st.get("containers", {})
+    if not cont:
+        die(f"{a.name} {inst} has no running services (static files only)")
+    svc = a.service or (next(iter(cont)) if len(cont) == 1 else None)
+    if svc not in cont:
+        die(f"choose a service with --service: {', '.join(cont)}")
+    r = docker("logs", "--tail", str(a.tail), cont[svc], check=False)
+    sys.stdout.write(r.stdout)
+    sys.stdout.write(r.stderr)
+
+
+def cmd_env(a):
+    """skyard env <project> check | inherit [on|off] | copy <from> <to> [--yes]
+                 | <staging|prod> [list | set <VAR> | unset <VAR>]"""
+    require_root()
+    require_project(a.name)
+    args = list(a.args)
+    if not args:
+        die("usage: skyard env <project> <staging|prod> [list|set VAR|unset VAR] | check | inherit [on|off] "
+            "| copy <from> <to>")
+    sub = args[0]
+    cfg = load_config(a.name)
+
+    if sub == "check":
+        r = git(gitdir(a.name), "rev-parse", "--verify", "-q", f"refs/heads/{cfg['branch']}", check=False)
+        commit = r.stdout.strip()
+        text = repo_file(a.name, commit, "deploy.toml")
+        try:
+            services = parse_manifest(text, cfg) if text else {}
+        except DeployError:
+            services = {}
+        need = required_env(a.name, commit, services)
+        if not need:
+            print("The repo has no .env.example, so there is nothing to check.")
+            return
+        problems = 0
+        for env in ENV_TARGETS:
+            missing = sorted(need - set(effective_env(a.name, env)))
+            note = " (inherits prod)" if env == "staging" and cfg.get("env_inherit") else ""
+            print(f"{env:8} " + ("complete" if not missing else "missing: " + ", ".join(missing)) + note)
+            problems += bool(missing)
+        sys.exit(1 if problems else 0)
+
+    if sub == "inherit":
+        if len(args) == 1:
+            on = cfg.get("env_inherit")
+            print(f"{a.name}: staging and previews {'use prod.env, with staging.env overrides' if on else 'use only staging.env'}"
+                  f" (env_inherit = {'true' if on else 'false'})")
+            return
+        set_project_key(a.name, "env_inherit", config_value("env_inherit", args[1]))
+        on = load_config(a.name)["env_inherit"]
+        print(f"{a.name}: env_inherit = {'true' if on else 'false'}. Takes effect with the next deploy.")
+        if on:
+            print("Note: previews run unreviewed code; with this, they get your prod values.")
+        return
+
+    if sub == "copy":
+        if len(args) != 3 or set(args[1:]) != set(ENV_TARGETS):
+            die("usage: skyard env <project> copy prod staging   (or staging prod)")
+        src, dst = args[1], args[2]
+        values, target = read_env(env_path(a.name, src)), read_env(env_path(a.name, dst))
+        if not values:
+            die(f"{src} has no variables")
+        clash = sorted(k for k in values if k in target and target[k] != values[k])
+        if clash and not a.yes:
+            confirm(f"This overwrites {', '.join(clash)} in {dst}. Type 'yes' to continue: ", "yes", False)
+        target.update(values)
+        write_env(env_path(a.name, dst), target)
+        audit("env_copy", project=a.name, src=src, dst=dst, vars=sorted(values))
+        print(f"Copied {len(values)} variable(s) from {src} to {dst}.")
+        return
+
+    if sub not in ENV_TARGETS:
+        die("the environment is staging or prod (previews use staging)")
+    action = args[1] if len(args) > 1 else "list"
+    var = args[2] if len(args) > 2 else None
+    path = env_path(a.name, sub)
+    values = read_env(path)
+    if action == "list":
+        inherit = sub == "staging" and cfg.get("env_inherit")
+        shown = effective_env(a.name, sub)
+        for k in sorted(shown):
+            src = "" if not inherit else ("  (staging)" if k in values else "  (from prod)")
+            print(f"{k}={'(empty)' if not shown[k] else '********'}{src}")
+        if not shown:
+            print(f"(no variables in {path})")
+        return
+    if action not in ("set", "unset"):
+        die("the action is list, set or unset")
+    if not var or not ENVNAME_RE.match(var):
+        die("give a variable name like API_KEY")
+    if action == "unset":
+        if values.pop(var, None) is None:
+            die(f"{var} is not set in {sub}")
+        write_env(path, values)
+        audit("env_unset", project=a.name, env=sub, var=var)
+        print(f"Removed {var} from {sub}.")
+        return
+    if sys.stdin.isatty():
+        value = getpass.getpass(f"{var} for {a.name} {sub}: ")
+    else:
+        value = sys.stdin.readline().rstrip("\n")
+    if "\n" in value or "\r" in value:
+        die("values cannot contain line breaks")
+    values[var] = value
+    write_env(path, values)
+    audit("env_set", project=a.name, env=sub, var=var)
+    print(f"Set {var} for {sub}. It takes effect with the next deploy.")
+
+
+def cmd_staging_login(a):
+    require_root()
+    cfg = load_config()
+    if not re.match(r"^[A-Za-z0-9._-]+$", a.user):
+        die("user names use letters, digits, dots, dashes and underscores")
+    if not sys.stdin.isatty():
+        die("run this in a terminal")
+    pw = getpass.getpass(f"Password for staging user '{a.user}': ")
+    if len(pw) < 12:
+        die("use at least 12 characters")
+    if getpass.getpass("Repeat: ") != pw:
+        die("the passwords differ")
+    try:
+        r = subprocess.run(["docker", "compose", "--project-directory", cfg["router_dir"], "exec", "-T",
+                            cfg["router_service"], "caddy", "hash-password"],
+                           input=pw + "\n", capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        die("hashing the password timed out")
+    h = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if r.returncode != 0 or not h.startswith("$2"):
+        die(f"could not hash the password with the router's caddy: {git_error(r.stderr)}")
+    path = cfg["staging_auth_file"]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{a.user} {h}\n")
+    audit("staging_login", user=a.user)
+    print(f"Staging login set for '{a.user}'.")
+    router_sync(cfg)
+
+
+def router_sync(cfg, name=None, instances=None):
+    """Rewrite the router files of deployed instances from their saved state."""
+    n = 0
+    for st in all_instances(name):
+        if not st.get("domain") or (instances is not None and st["instance"] not in instances):
+            continue
+        content = render_router(st["project"], st["instance"], st["domain"], st["release"], f"{RELEASES}/{st['project']}/{st['release']}",
+                                st["services"], st.get("ports", {}),
+                                auth_for(load_config(st["project"]), st["project"], st["instance"]))
+        try:
+            router_apply(cfg, st["domain"], content)
+            n += 1
+        except DeployError as e:
+            print(f"skyard: warning: {st['project']} {st['instance']}: {e}", file=sys.stderr)
+    print(f"Router updated for {n} deployed instance(s).")
+
+
+def cmd_router_sync(a):
+    require_root()
+    router_sync(load_config())
+
+
+def cmd_autodeploy(a):
+    """For a timer: deploy staging when main moved, and remove previews of merged branches."""
+    require_root()
+    for name in sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []:
+        cfg = load_config(name)
+        if not cfg.get("app_domain"):
+            continue
+        sync_base(name, cfg)
+        gd = gitdir(name)
+        main = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{cfg['branch']}", check=False).stdout.strip()
+        for st in all_instances(name):
+            if not st["instance"].startswith("preview-"):
+                continue
+            session = st["instance"].split("-", 1)[1]
+            tip = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{session}", check=False)
+            merged = tip.returncode != 0 or git(gd, "merge-base", "--is-ancestor", tip.stdout.strip(),
+                                                main, check=False).returncode == 0
+            if merged and st["commit"] != main:
+                print(f"{name}: removing preview {session} (branch merged or gone)")
+                undeploy_instance(cfg, name, st["instance"], purge=True)
+        if not cfg.get("auto_staging") or not main:
+            continue
+        st = instance_state(name, "staging")
+        if st and st["commit"] == main:
+            continue
+        rec = maybe_deploy(name, "staging")
+        if rec:
+            print(f"{name}: deploying {main[:10]} to staging ({rec['run']})")
+
+# --- Prod: one-time codes ------------------------------------------------------------
+
+APPROVALS_DIR = f"{STATE}/approvals"
+BACKUPS_ROOT = "/srv/skyard/backups"
+OTP_MAX_FAILURES = 5
+
+
+def totp(secret_b32, step):
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{code:06d}"
+
+
+def otp_state_path():
+    return f"{APPROVALS_DIR}/otp-state.json"
+
+
+def otp_secret(cfg):
+    data = read_json(cfg["totp_file"])
+    return (data or {}).get("secret")
+
+
+def otp_lock():
+    os.makedirs(APPROVALS_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(f"{APPROVALS_DIR}/otp.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def otp_check(cfg, code, purpose):
+    """Verify a code: single use, +-30s, locked after repeated failures. Dies on failure."""
+    secret = otp_secret(cfg)
+    if not secret:
+        die("no authenticator is set up yet; on the host run: skyard otp-setup")
+    fd = otp_lock()
+    try:
+        st = read_json(otp_state_path(), {"last_step": 0, "failures": 0, "locked": False})
+        if st.get("locked"):
+            die("approvals are locked after too many wrong codes; on the host run: skyard otp-unlock")
+        code = (code or "").strip().replace(" ", "")
+        step = int(time.time() // 30)
+        ok_step = None
+        if re.fullmatch(r"\d{6}", code):
+            for s in (step - 1, step, step + 1):
+                if s > st.get("last_step", 0) and hmac.compare_digest(totp(secret, s), code):
+                    ok_step = s
+                    break
+        if ok_step is None:
+            st["failures"] = st.get("failures", 0) + 1
+            if st["failures"] >= OTP_MAX_FAILURES:
+                st["locked"] = True
+            write_json(otp_state_path(), st)
+            audit("otp_failed", purpose=purpose, failures=st["failures"], locked=st["locked"])
+            if st["locked"]:
+                die("wrong code; approvals are now locked. On the host run: skyard otp-unlock")
+            used = any(hmac.compare_digest(totp(secret, s), code) for s in (step - 1, step, step + 1))
+            die("this code was already used; wait for the next one" if used else
+                f"wrong code ({st['failures']} of {OTP_MAX_FAILURES} attempts)")
+        st.update({"last_step": ok_step, "failures": 0})
+        write_json(otp_state_path(), st)
+        audit("otp_ok", purpose=purpose)
+    finally:
+        os.close(fd)
+
+
+def cmd_otp_setup(a):
+    require_root()
+    cfg = load_config()
+    if otp_secret(cfg) and not a.reset:
+        die("an authenticator is already set up; use --reset to replace it (the old one stops working)")
+    if not sys.stdin.isatty():
+        die("run this in a terminal")
+    secret = base64.b32encode(os.urandom(20)).decode().rstrip("=")
+    host = socket.gethostname().split(".")[0]
+    uri = f"otpauth://totp/skyard:{host}?secret={secret}&issuer=skyard&digits=6&period=30"
+    print("Add this to your authenticator app:\n")
+    if shutil.which("qrencode"):
+        subprocess.run(["qrencode", "-t", "ansiutf8", uri])
+    else:
+        print("(install qrencode to get a QR code here: pacman -S qrencode)\n")
+    print(f"  account: skyard:{host}\n  key:     {secret}\n")
+    for _ in range(3):
+        code = input("Enter the 6-digit code it shows, to confirm: ").strip()
+        step = int(time.time() // 30)
+        if any(hmac.compare_digest(totp(secret, s), code) for s in (step - 1, step, step + 1)):
+            break
+        print("That code doesn't match. Check the entry and try again.")
+    else:
+        die("not confirmed; nothing was changed")
+    path = cfg["totp_file"]
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    write_json(path, {"secret": secret, "created": now()})
+    os.makedirs(APPROVALS_DIR, mode=0o700, exist_ok=True)
+    write_json(otp_state_path(), {"last_step": step + 1, "failures": 0, "locked": False})
+    audit("otp_setup", reset=bool(a.reset))
+    print("Authenticator set up. Prod deploys now need a code from it.")
+
+
+def cmd_otp_unlock(a):
+    require_root()
+    fd = otp_lock()
+    try:
+        st = read_json(otp_state_path(), {"last_step": 0, "failures": 0, "locked": False})
+        st.update({"failures": 0, "locked": False})
+        write_json(otp_state_path(), st)
+    finally:
+        os.close(fd)
+    audit("otp_unlock")
+    print("Approvals unlocked.")
+
+
+# --- Prod: approval requests ----------------------------------------------------------
+
+def ntfy_push(cfg, title, body, click=None, priority="high", tags="rocket"):
+    """Send a push to the approvals topic, with a token Hermes never sees. Returns error or None."""
+    env = read_env(cfg["approval_ntfy_env"])
+    token = env.get("NTFY_TOKEN")
+    if not token:
+        return f"NTFY_TOKEN missing in {cfg['approval_ntfy_env']}"
+    headers = {"Authorization": f"Bearer {token}", "Title": title.encode("ascii", "replace").decode(),
+               "Priority": priority, "Tags": tags}
+    if click:
+        headers["Click"] = click
+    req = urllib.request.Request(f"{cfg['approval_ntfy_url'].rstrip('/')}/{cfg['approval_ntfy_topic']}",
+                                 data=body.encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return None
+    except urllib.error.HTTPError as e:
+        return f"ntfy answered HTTP {e.code}"
+    except (urllib.error.URLError, OSError) as e:
+        return f"ntfy not reachable: {e}"
+
+
+def approval_path(aid):
+    return f"{APPROVALS_DIR}/{aid}.json"
+
+
+def load_approval(aid):
+    if not re.fullmatch(r"[0-9a-f]{6}", aid or ""):
+        die("request IDs are 6 hex characters")
+    req = read_json(approval_path(aid))
+    if not req:
+        die(f"unknown request {aid}")
+    return req
+
+
+def request_prod(a, name, release, commit, services, kind):
+    cfg = load_config(name)
+    prod = instance_state(name, "prod")
+    if prod and prod["release"] == release:
+        die(f"prod already runs release {release}")
+    missing = sorted(required_env(name, commit, services) - set(read_env(env_path(name, "prod"))))
+    if missing:
+        die(f"missing in the prod environment: {', '.join(missing)}; set with: skyard env {name} prod set <NAME>")
+    rebuild = kind == "deploy" and any(s.get("build_env") for s in services.values())
+
+    os.makedirs(APPROVALS_DIR, mode=0o700, exist_ok=True)
+    for f in os.listdir(APPROVALS_DIR):
+        if f.endswith(".json") and f != "otp-state.json":
+            old = read_json(f"{APPROVALS_DIR}/{f}")
+            if old and old.get("project") == name and old.get("status") == "pending":
+                old["status"] = "superseded"
+                write_json(f"{APPROVALS_DIR}/{f}", old)
+    aid = secrets.token_hex(3)
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=int(cfg["approval_minutes"]))
+    gd = gitdir(name)
+    subject = git(gd, "log", "-1", "--format=%s", commit, check=False).stdout.strip()
+    if prod:
+        changes = git(gd, "log", "--oneline", "--no-decorate", "-n", "10",
+                      f"{prod['commit']}..{commit}", check=False).stdout.strip()
+        if not changes and kind == "rollback":
+            changes = git(gd, "log", "--oneline", "--no-decorate", "-n", "10",
+                          f"{commit}..{prod['commit']}", check=False).stdout.strip()
+            changes = "Undoes:\n" + changes if changes else ""
+    else:
+        changes = "(first prod deploy)"
+    req = {"id": aid, "project": name, "kind": kind, "commit": commit, "release": release,
+           "rebuild": rebuild, "status": "pending", "requested_by": actor(), "created": now(),
+           "expires": expires.isoformat(timespec="seconds")}
+    lines = [f"{'Rollback' if kind == 'rollback' else 'Release'} {commit[:12]}: {subject}"]
+    if rebuild:
+        lines.append("Static parts are rebuilt with the prod variables.")
+    if changes:
+        lines.append("")
+        if not changes.startswith(("Undoes", "(first")):
+            lines.append("Changes:")
+        lines.append(changes)
+    lines += ["", f"Requested by {actor()}. Valid {cfg['approval_minutes']} minutes.", f"Request {aid}"]
+    staging = instance_state(name, "staging")
+    click = f"https://{staging['domain']}" if staging and staging.get("domain") else None
+    err = ntfy_push(cfg, f"Prod {kind}: {name}", "\n".join(lines), click)
+    if err:
+        die(f"could not send the approval push ({err}); nothing was requested")
+    write_json(approval_path(aid), req)
+    audit("prod_request", project=name, request=aid, kind=kind, commit=commit, release=release)
+    if a.json:
+        print(json.dumps({"request": aid, "project": name, "commit": commit, "expires": req["expires"]}))
+    else:
+        print(f"Approval requested ({aid}): prod {kind} of {name} to {commit[:12]}.")
+        print("Check the push on your phone, then send the code from your authenticator:")
+        print(f"  skyard approve {aid} <code>")
+
+
+def cmd_approve(a):
+    require_root()
+    req = load_approval(a.request)
+    if req["status"] != "pending":
+        die(f"request {a.request} is {req['status']}")
+    if dt.datetime.now(dt.timezone.utc) > dt.datetime.fromisoformat(req["expires"]):
+        req["status"] = "expired"
+        write_json(approval_path(a.request), req)
+        die(f"request {a.request} has expired; request the deploy again")
+    otp_check(load_config(req["project"]), a.code, f"prod {req['kind']} {req['project']} {a.request}")
+    req = load_approval(a.request)
+    if req["status"] != "pending":
+        die(f"request {a.request} is {req['status']}")
+    rec = start_deploy(req["project"], "prod", release=None if req["rebuild"] else req["release"],
+                       pin_commit=req["commit"] if req["rebuild"] else None, approval=a.request,
+                       kind=req["kind"])
+    req.update({"status": "approved", "approved_by": actor(), "approved": now(), "deploy": rec["run"]})
+    write_json(approval_path(a.request), req)
+    audit("prod_approved", project=req["project"], request=a.request, deploy=rec["run"])
+    report_job(rec, a)
+
+
+def backup_volumes(cfg, name, inst, services, say):
+    """Before a prod switch: archive each data volume, keep the newest few."""
+    vols = [(svc, f"skyard-{name}-{inst}-{svc}-data", s) for svc, s in services.items() if s.get("data")]
+    vols = [(svc, v, s) for svc, v, s in vols if docker("volume", "inspect", v, check=False).returncode == 0]
+    if not vols:
+        return
+    bdir = f"{BACKUPS_ROOT}/{name}"
+    os.makedirs(bdir, mode=0o700, exist_ok=True)
+    os.chown(bdir, APPS_UID, APPS_UID)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    for svc, vol, spec in vols:
+        fname = f"{stamp}-{inst}-{svc}.tar.gz"
+        say(f"backing up the {svc} data volume to {bdir}/{fname}")
+        docker("run", "--rm", "--network", "none", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
+               "--user", f"{APPS_UID}:{APPS_UID}", "-v", f"{vol}:/d:ro", "-v", f"{bdir}:/b",
+               "--entrypoint", "tar", cfg["runtimes"][spec["runtime"]]["run"],
+               "czf", f"/b/{fname}", "-C", "/d", ".", timeout=1800)
+        old = sorted(f for f in os.listdir(bdir) if f.endswith(f"-{inst}-{svc}.tar.gz"))
+        for f in old[:-int(cfg["backup_keep"])]:
+            os.unlink(f"{bdir}/{f}")
+
+
+# --- Per-project logins -----------------------------------------------------------------
+
+def auth_file(name, env):
+    return f"{proj_etc(name)}/auth/{env}"
+
+
+def read_auth(name, env):
+    users = []
+    try:
+        with open(auth_file(name, env), encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 2 and parts[1].startswith("$2"):
+                    users.append((parts[0], parts[1]))
+    except OSError:
+        pass
+    return users
+
+
+def auth_for(cfg, name, inst):
+    """Logins for an instance: the project's own, else the shared staging login (not for prod)."""
+    env = "prod" if inst == "prod" else "staging"
+    users = read_auth(name, env)
+    if users or env == "prod":
+        return users
+    shared = read_staging_auth(cfg)
+    return [shared] if shared else []
+
+
+def caddy_hash(cfg, pw):
+    try:
+        r = subprocess.run(["docker", "compose", "--project-directory", cfg["router_dir"], "exec", "-T",
+                            cfg["router_service"], "caddy", "hash-password"],
+                           input=pw + "\n", capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        die("hashing the password timed out")
+    h = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    if r.returncode != 0 or not h.startswith("$2"):
+        die(f"could not hash the password with the router's caddy: {git_error(r.stderr)}")
+    return h
+
+
+def ask_password(prompt, minimum):
+    if not sys.stdin.isatty():
+        die("run this in a terminal")
+    pw = getpass.getpass(prompt)
+    if len(pw) < minimum:
+        die(f"use at least {minimum} characters")
+    if getpass.getpass("Repeat: ") != pw:
+        die("the passwords differ")
+    return pw
+
+
+def cmd_auth(a):
+    require_root()
+    require_project(a.name)
+    if a.env not in ("prod", "staging"):
+        die("the environment is prod or staging (staging logins also cover previews)")
+    users = read_auth(a.name, a.env)
+    if a.action == "list":
+        if users:
+            print("\n".join(u for u, _ in users))
+        elif a.env == "prod":
+            print("(no users: prod is public)")
+        else:
+            print("(no project users: the shared staging login applies)")
+        return
+    if not a.user or not re.match(r"^[A-Za-z0-9._-]+$", a.user):
+        die("give a user name (letters, digits, dots, dashes, underscores)")
+    cfg = load_config(a.name)
+    if a.action == "add":
+        pw = ask_password(f"Password for {a.user} ({a.name} {a.env}): ", 8)
+        users = [(u, h) for u, h in users if u != a.user] + [(a.user, caddy_hash(cfg, pw))]
+    else:
+        if a.user not in [u for u, _ in users]:
+            die(f"{a.user} is not a user of {a.name} {a.env}")
+        users = [(u, h) for u, h in users if u != a.user]
+    path = auth_file(a.name, a.env)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    if users:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.writelines(f"{u} {h}\n" for u, h in users)
+    elif os.path.exists(path):
+        os.unlink(path)
+    audit(f"auth_{a.action}", project=a.name, env=a.env, user=a.user)
+    print(f"{'Added' if a.action == 'add' else 'Removed'} {a.user} for {a.name} {a.env}.")
+    insts = ["prod"] if a.env == "prod" else [s["instance"] for s in all_instances(a.name)
+                                              if s["instance"] != "prod"]
+    router_sync(cfg, name=a.name, instances=insts)
+
+
+# --- CLI ---------------------------------------------------------------------
+
+def main():
+    # Called as a normal user: re-run through sudo, with the exact path the
+    # sudoers rule names (e.g. "alice ALL=(root) NOPASSWD: /opt/skyard/bin/skyard").
+    if os.geteuid() != 0 and not (len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "--version")):
+        try:
+            os.execv("/usr/bin/sudo", ["sudo", os.path.realpath(__file__), *sys.argv[1:]])
+        except OSError as e:
+            die(f"cannot run sudo: {e}")
+    if len(sys.argv) == 3 and sys.argv[1] == "_worker":
+        require_root()
+        run_worker(sys.argv[2])
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == "_deploy":
+        require_root()
+        deploy_worker(sys.argv[2])
+        return
+
+    p = argparse.ArgumentParser(prog="skyard", description="Sandboxed coding agents and app deploys, one bare repo per project.")
+    p.add_argument("--version", action="version", version=f"skyard {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    s = sub.add_parser("init", help="register a project")
+    s.add_argument("name")
+    s.add_argument("--from", dest="source", metavar="SRC", help="local path or git URL to clone")
+    s.add_argument("--branch", help="base branch (default: the repo's HEAD)")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("projects", help="list projects")
+    s.set_defaults(fn=cmd_projects)
+
+    s = sub.add_parser("run", help="start a session (interactive, or headless with -p)")
+    s.add_argument("name")
+    s.add_argument("-p", "--prompt", help="task for a headless run; returns a run ID right away")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--continue", dest="continue_", action="store_true", help="resume the latest session")
+    g.add_argument("--session", help="resume this session")
+    s.add_argument("--model", help="override the model for this run")
+    s.add_argument("--allow-stale", action="store_true",
+                   help="start even if the base branch cannot be fetched from GitHub")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("runs", help="list recent runs")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--all", action="store_true", help="show all, not just the last 20")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_runs)
+
+    s = sub.add_parser("status", help="show one run")
+    s.add_argument("run")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("stop", help="abort a running headless run")
+    s.add_argument("run")
+    s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("sessions", help="list a project's sessions")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sessions)
+
+    s = sub.add_parser("branches", help="list agent branches and whether they merge cleanly")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_branches)
+
+    s = sub.add_parser("diff", help="show the changes on a session's branch")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.add_argument("--stat", action="store_true", help="summary only")
+    s.set_defaults(fn=cmd_diff)
+
+    s = sub.add_parser("merge", help="merge a session's branch into the base branch")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.set_defaults(fn=cmd_merge)
+
+    s = sub.add_parser("rebase", help="let the agent rebase its branch and resolve conflicts")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.add_argument("--model")
+    s.add_argument("--allow-stale", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_rebase)
+
+    s = sub.add_parser("revert", help="undo a commit on the base branch with a new commit")
+    s.add_argument("name")
+    s.add_argument("commit")
+    s.set_defaults(fn=cmd_revert)
+
+    s = sub.add_parser("drop", help="delete a session, its workspace and its branch")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.set_defaults(fn=cmd_drop)
+
+    s = sub.add_parser("rm", help="permanently remove a project")
+    s.add_argument("name")
+    s.add_argument("--backup", metavar="PATH", help="save a git mirror of the repo here first")
+    s.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    s.set_defaults(fn=cmd_rm)
+
+    s = sub.add_parser("rename", help="rename a project, keeping sessions and history")
+    s.add_argument("name")
+    s.add_argument("new")
+    s.set_defaults(fn=cmd_rename)
+
+    s = sub.add_parser("log", help="history of the base branch")
+    s.add_argument("name")
+    s.add_argument("-n", type=int, default=20)
+    s.add_argument("--all-commits", action="store_true", help="include commits inside merged branches")
+    s.add_argument("--session", help="show the commits of this session's branch instead")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_log)
+
+    s = sub.add_parser("logs", help="output and errors of a run")
+    s.add_argument("run")
+    s.add_argument("--tail", type=int, default=0, help="only the last N lines of each log")
+    s.set_defaults(fn=cmd_logs)
+
+    s = sub.add_parser("wait", help="wait until a run finishes (exit 0 done, 2 blocked, 1 other)")
+    s.add_argument("run")
+    s.add_argument("--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("sync", help="export a session's branch now (and publish it to GitHub)")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("prune", help="clean up old runs and idle sessions without unmerged work")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--days", type=int, default=30, help="idle for at least N days (default 30)")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_prune)
+
+    s = sub.add_parser("audit", help="show the audit log")
+    s.add_argument("name", nargs="?")
+    s.add_argument("-n", type=int, default=50)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_audit)
+
+    s = sub.add_parser("config", help="show a project's settings, or: set|unset <key> [value]")
+    s.add_argument("name")
+    s.add_argument("action", nargs="?", choices=["set", "unset"])
+    s.add_argument("key", nargs="?")
+    s.add_argument("value", nargs="?")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("doctor", help="check that the host is set up correctly")
+    s.add_argument("--fix", action="store_true", help="mark stale runs as failed")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("notify-test", help="send a test event to the configured webhook")
+    s.set_defaults(fn=cmd_notify_test)
+
+    s = sub.add_parser("deploy", help="deploy to staging or a preview; prod asks for approval")
+    s.add_argument("name")
+    s.add_argument("target", help="staging, prod, or a session ID for its preview")
+    s.add_argument("--wait", action="store_true", help="wait until the deploy is done")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_deploy)
+
+    s = sub.add_parser("setup", help="create directories, group and global config (used by install.sh)")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("redeploy", help="start the running release again (new variables, new containers)")
+    s.add_argument("name")
+    s.add_argument("target")
+    s.add_argument("--yes", action="store_true")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_redeploy)
+
+    s = sub.add_parser("rollback", help="switch back to the previous release")
+    s.add_argument("name")
+    s.add_argument("target")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_rollback)
+
+    s = sub.add_parser("undeploy", help="take a deployed app offline")
+    s.add_argument("name")
+    s.add_argument("target")
+    s.add_argument("--purge", action="store_true", help="also delete its data volume")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=cmd_undeploy)
+
+    s = sub.add_parser("apps", help="list deployed apps")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_apps)
+
+    s = sub.add_parser("app-logs", help="output of a deployed app")
+    s.add_argument("name")
+    s.add_argument("target")
+    s.add_argument("--service")
+    s.add_argument("--tail", type=int, default=100)
+    s.set_defaults(fn=cmd_app_logs)
+
+    s = sub.add_parser("env", help="variables for deploys: <project> <staging|prod> [list|set VAR|unset VAR], "
+                                   "check, inherit [on|off], copy <from> <to>")
+    s.add_argument("name")
+    s.add_argument("args", nargs="*")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(fn=cmd_env)
+
+    s = sub.add_parser("staging-login", help="set the login for staging and previews")
+    s.add_argument("user", nargs="?", default="staging")
+    s.set_defaults(fn=cmd_staging_login)
+
+    s = sub.add_parser("approve", help="approve a prod request with a code from your authenticator")
+    s.add_argument("request")
+    s.add_argument("code")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("otp-setup", help="set up the authenticator for prod approvals")
+    s.add_argument("--reset", action="store_true", help="replace an existing one")
+    s.set_defaults(fn=cmd_otp_setup)
+
+    s = sub.add_parser("otp-unlock", help="unlock approvals after too many wrong codes")
+    s.set_defaults(fn=cmd_otp_unlock)
+
+    s = sub.add_parser("auth", help="logins for an app: skyard auth <project> prod|staging add|remove|list [user]")
+    s.add_argument("name")
+    s.add_argument("env")
+    s.add_argument("action", choices=["list", "add", "remove"], nargs="?", default="list")
+    s.add_argument("user", nargs="?")
+    s.set_defaults(fn=cmd_auth)
+
+    s = sub.add_parser("router-sync", help="rewrite the router files of all deployed apps")
+    s.set_defaults(fn=cmd_router_sync)
+
+    s = sub.add_parser("autodeploy", help="deploy staging when main moved; remove merged previews")
+    s.set_defaults(fn=cmd_autodeploy)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Fake docker for tests: keeps containers/networks/volumes in a JSON file."""
+import json, os, subprocess, sys
+
+STATE = os.environ["FAKE_DOCKER_STATE"]
+LOG = os.environ.get("FAKE_DOCKER_LOG")
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except FileNotFoundError:
+        return {"containers": {}, "networks": {}, "volumes": [], "seq": 0}
+
+
+def save(s):
+    json.dump(s, open(STATE, "w"), indent=1)
+
+
+args = sys.argv[1:]
+if LOG:
+    with open(LOG, "a") as f:
+        f.write(" ".join(args) + "\n")
+s = load()
+
+
+def labels_of(argv):
+    out = {}
+    for i, a in enumerate(argv):
+        if a == "--label":
+            k, v = argv[i + 1].split("=", 1)
+            out[k] = v
+    return out
+
+
+def filters(argv):
+    fl = []
+    for i, a in enumerate(argv):
+        if a == "--filter":
+            fl.append(argv[i + 1])
+    return fl
+
+
+def match(c, fl):
+    for f in fl:
+        k, v = f.split("=", 1)
+        if k == "label":
+            lk, lv = (v.split("=", 1) + [None])[:2]
+            if lk not in c["labels"] or (lv is not None and c["labels"][lk] != lv):
+                return False
+        elif k == "name":
+            if v not in c["name"]:
+                return False
+    return True
+
+
+cmd = args[0]
+if cmd == "compose":
+    i = args.index("caddy")
+    action = args[i + 1]
+    if action == "hash-password":
+        pw = sys.stdin.read()
+        print("$2a$14$fakehashfor" + str(len(pw.strip())))
+    elif action in ("validate", "reload"):
+        if os.environ.get("FAKE_ROUTER_FAIL") == action:
+            print("Error: adapting config: bad thing", file=sys.stderr)
+            sys.exit(1)
+    elif args[i - 1] == "router" and "test" in args:
+        sys.exit(0)
+    sys.exit(0)
+
+if cmd == "ps":
+    fmt = args[args.index("--format") + 1]
+    for name, c in s["containers"].items():
+        if not match(c, filters(args)):
+            continue
+        if fmt == "{{.Names}}":
+            print(name)
+        elif "skyard.port" in fmt:
+            print(c["labels"].get("skyard.port", ""))
+        elif fmt == "{{.Names}} {{.State}}":
+            print(f"{name} {c['state']}")
+    if "-q" in args:
+        for name, c in s["containers"].items():
+            if match(c, filters(args)):
+                print(name)
+    sys.exit(0)
+
+if cmd == "run":
+    name = args[args.index("--name") + 1] if "--name" in args else None
+    lab = labels_of(args)
+    if "--rm" in args:
+        if lab.get("skyard.build") == "1":
+            mounts = {}
+            for i, a in enumerate(args):
+                if a == "-v":
+                    src, dst = args[i + 1].split(":")[:2]
+                    mounts[dst] = src
+            w = args[args.index("-w") + 1]
+            cwd = mounts["/app"] + w[len("/app"):]
+            cmdline = args[-1]
+            r = subprocess.run(["sh", "-c", cmdline], cwd=cwd)
+            sys.exit(r.returncode)
+        sys.exit(0)
+    s["seq"] += 1
+    state = "running"
+    if os.environ.get("FAKE_EXIT_SERVICE") and lab.get("skyard.service") == os.environ["FAKE_EXIT_SERVICE"]:
+        state = "exited"
+    s["containers"][name] = {"name": name, "labels": lab, "state": state, "args": args}
+    save(s)
+    print(f"id{s['seq']}")
+    sys.exit(0)
+
+if cmd == "inspect":
+    name = args[-1]
+    c = s["containers"].get(name)
+    if not c:
+        sys.exit(1)
+    print(c["state"])
+    sys.exit(0)
+
+if cmd == "logs":
+    print("fake log line 1\nfake log line 2")
+    sys.exit(0)
+
+if cmd == "rm":
+    for n in args[1:]:
+        s["containers"].pop(n, None)
+    save(s)
+    sys.exit(0)
+
+if cmd == "kill":
+    sys.exit(0)
+
+if cmd == "network":
+    sub = args[1]
+    if sub == "inspect":
+        if "--format" in args:
+            ids = args[args.index("--format") + 2:]
+            for i in ids:
+                print(s["networks"].get(i, {}).get("subnet", ""), "")
+            sys.exit(0)
+        sys.exit(0 if args[2] in s["networks"] else 1)
+    if sub == "ls":
+        for n in s["networks"]:
+            print(n)
+        sys.exit(0)
+    if sub == "create":
+        subnet = args[args.index("--subnet") + 1]
+        s["networks"][args[-1]] = {"subnet": subnet}
+        save(s)
+        sys.exit(0)
+    if sub == "rm":
+        s["networks"].pop(args[2], None)
+        save(s)
+        sys.exit(0)
+
+if cmd == "volume":
+    sub = args[1]
+    if sub == "inspect":
+        sys.exit(0 if args[2] in s["volumes"] else 1)
+    if sub == "create":
+        s["volumes"].append(args[-1])
+        save(s)
+        sys.exit(0)
+    if sub == "ls":
+        pref = [f.split("=", 1)[1] for f in filters(args) if f.startswith("name=")][0]
+        for v in s["volumes"]:
+            if pref in v:
+                print(v)
+        sys.exit(0)
+    if sub == "rm":
+        s["volumes"] = [v for v in s["volumes"] if v not in args[2:]]
+        save(s)
+        sys.exit(0)
+
+print(f"fake docker: unhandled {args}", file=sys.stderr)
+sys.exit(1)

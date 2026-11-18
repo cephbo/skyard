@@ -1,0 +1,18 @@
+#!/bin/sh
+# skyard for Hermes: runs the skyard CLI on the host over SSH.
+# Lives inside the Hermes container as /opt/skyard/bin/skyard (mounted read-only
+# from the host's /opt/skyard/hermes/bin), so Hermes calls `skyard ...` like on the host.
+# The compose file maps skyard-host to the host (extra_hosts: skyard-host:host-gateway).
+# On the host, the hermes user's key is tied to skyard-gate, which decides what is allowed.
+# Arguments are quoted safely; pass a long prompt as `-p -` on stdin.
+HOST="${SKYARD_HOST:-skyard-host}"
+KEY="${SKYARD_KEY:-/opt/data/.ssh/skyard_ed25519}"
+
+cmd="skyard"
+for a in "$@"; do
+  cmd="$cmd '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+done
+
+exec ssh -i "$KEY" -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new \
+  -o UserKnownHostsFile=/opt/data/.ssh/known_hosts \
+  "hermes@$HOST" "$cmd"

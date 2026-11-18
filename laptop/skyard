@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# skyard on your laptop: runs the CLI on the server over SSH, as if it were local.
+# Put this in your PATH (e.g. ~/bin/skyard). SKYARD_SSH is the ssh host (default: myserver).
+# A terminal is only requested when you are at one, so piping works too:
+#   cat prompt.txt | skyard run myproject -p -
+host="${SKYARD_SSH:-myserver}"
+args=()
+for a in "$@"; do args+=("$(printf '%q' "$a")"); done
+if [[ -t 0 && -t 1 ]]; then tty=-t; else tty=-T; fi
+exec ssh "$tty" -o LogLevel=ERROR "$host" skyard "${args[@]}"
