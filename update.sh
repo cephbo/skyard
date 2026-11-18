@@ -51,7 +51,7 @@ sha() { if [ -f "$1" ]; then sha256sum "$1" | cut -d' ' -f1; else echo none; fi;
 #   restart:U    restart unit U (if it is running; skyard-firewall is started if it is not)
 #   hermes       restart the Hermes container, so it reloads its skills
 FILES=(
-  "bin/skyard|/opt/skyard/bin/skyard|755|cli"
+  "bin/skyard|/opt/skyard/bin/skyard|755|cli,restart:skyard-approvals.service"
   "bin/skyard-gate|/opt/skyard/bin/skyard-gate|755|"
   "sbin/firewall|/opt/skyard/sbin/firewall|755|restart:skyard-firewall.service"
   "hermes/skyard|/opt/skyard/hermes/bin/skyard|755|"
@@ -60,6 +60,7 @@ FILES=(
   "systemd/skyard-autodeploy.service|/etc/systemd/system/skyard-autodeploy.service|644|reload"
   "systemd/skyard-autodeploy.timer|/etc/systemd/system/skyard-autodeploy.timer|644|reload,restart:skyard-autodeploy.timer"
   "systemd/host-firewall.service|/etc/systemd/system/host-firewall.service|644|reload"
+  "systemd/skyard-approvals.service|/etc/systemd/system/skyard-approvals.service|644|reload,restart:skyard-approvals.service"
 )
 # Units added to systemd/ later, and not listed above, are installed with a daemon-reload
 # and a note; a migration enables them if they should run.
