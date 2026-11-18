@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1967,8 +1967,11 @@ def cmd_config(a):
 
 
 def cmd_wait(a):
-    """Block until a run finishes. Exit 0 done, 2 blocked, 1 otherwise, 124 on wait timeout."""
+    """Block until a run, deploy or approval request finishes.
+    Exit 0 done (or approved), 2 blocked, 1 otherwise, 124 on wait timeout."""
     require_root()
+    if re.fullmatch(r"[0-9a-f]{6}", a.run or ""):
+        return wait_request(a)
     rec = load_run(a.run)
     deadline = time.monotonic() + a.timeout if a.timeout else None
     while rec["status"] == "running":
@@ -1987,6 +1990,36 @@ def cmd_wait(a):
         if rec.get("message"):
             print(rec["message"])
     sys.exit({"done": 0, "blocked": 2}.get(rec["status"], 1))
+
+
+def wait_request(a):
+    """`skyard wait <request>`: until it is approved and carried out, rejected or expired."""
+    cfg = load_config()
+    try:
+        req = read_request(a.run)
+    except ApprovalError as e:
+        die(str(e))
+    deadline = time.monotonic() + a.timeout if a.timeout else None
+    last_advance = 0.0
+    # "approved" is final for prod requests (the deploy has started); a command is still running.
+    while req["status"] in ("queued", "pending") or (req["status"] == "approved" and req["kind"] == "command"):
+        if deadline and time.monotonic() > deadline:
+            print(f"request {a.run} still {req['status']} after {a.timeout}s", file=sys.stderr)
+            sys.exit(124)
+        if time.monotonic() - last_advance > 10:     # expiry works even without the listener
+            queue_advance(cfg)
+            last_advance = time.monotonic()
+        time.sleep(2)
+        req = read_request(a.run)
+    if a.json:
+        print(json.dumps({k: v for k, v in req.items() if k != "body"}, indent=2, ensure_ascii=False))
+    else:
+        print(f"request {a.run}: {req['status']} ({req.get('title', '')})")
+        if req.get("deploy"):
+            print(f"Deploy {req['deploy']} started; follow it with: skyard wait {req['deploy']}")
+        if req.get("result"):
+            print(req["result"])
+    sys.exit(0 if req["status"] in ("done", "approved") else 1)
 
 
 def cmd_notify_test(a):
@@ -4211,6 +4244,10 @@ def completion_items(kind, project):
             what = (r.get("task") or r.get("prompt") or r.get("mode") or "").splitlines()
             yield r["run"], f"{r.get('project')} {r.get('status')}: {what[0][:40] if what else ''}"
         return
+    if kind == "waitables":
+        yield from completion_items("requests", "")
+        yield from completion_items("runs", project)
+        return
     if kind == "config-keys":
         for k in sorted(CONFIG_KEYS):
             yield k, CONFIG_KEYS[k].__name__
@@ -4291,6 +4328,8 @@ def completion_kind(cmd, act):
         return "targets" if cmd == "deploy" else "deployed"
     if cmd == "config" and act.dest == "key":
         return "config-keys"
+    if cmd == "wait":
+        return "waitables"
     return {"session": "sessions", "run": "runs", "request": "requests"}.get(act.dest)
 
 
@@ -4329,6 +4368,7 @@ def render_zsh(cmds):
            '_skyard_projects()    { _skyard_values projects; }',
            '_skyard_runs()        { _skyard_values runs; }',
            '_skyard_requests()    { _skyard_values requests; }',
+           '_skyard_waitables()   { _skyard_values waitables; }',
            '_skyard_config_keys() { _skyard_values config-keys; }',
            '_skyard_sessions()    { _skyard_values sessions "$(_skyard_project)"; }',
            '_skyard_targets()     { _skyard_values targets "$(_skyard_project)"; }',
@@ -4570,8 +4610,13 @@ def build_parser():
     s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines of each log")
     s.set_defaults(fn=cmd_logs)
 
-    s = sub.add_parser("wait", help="wait until a run finishes (exit 0 done, 2 blocked, 1 other)")
-    s.add_argument("run")
+    s = sub.add_parser("wait", help="wait until a run, deploy or approval request finishes "
+                                    "(exit 0 done, 2 blocked, 1 other)",
+                       description="Waits for a run or deploy (8-character ID) or an approval request "
+                                   "(6 characters) to finish. A request finishes when it is approved and "
+                                   "carried out (exit 0), or rejected or expired (exit 1). For an approved "
+                                   "prod request, the deploy has started then: wait for its ID next.")
+    s.add_argument("run", metavar="id", help="run, deploy or request ID")
     s.add_argument("-t", "--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_wait)

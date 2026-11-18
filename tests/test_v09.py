@@ -134,3 +134,26 @@ try:
     A.validate_command(["init", "fresh3", "--empty", "--from", "https://github.com/a/b"])
 except SystemExit as e:
     print("--empty with --from -> refused, exit", e.code)
+
+print("--- skyard wait <request>")
+def wait(rid, timeout=0):
+    try:
+        A.cmd_wait(ns(run=rid, timeout=timeout, json=False))
+    except SystemExit as e:
+        return e.code
+req("config", "app", "set", "max_previews", "4")
+rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
+clock.monotonic = staticmethod(realtime.monotonic); clock.sleep = staticmethod(realtime.sleep)
+print("still waiting, timeout -> exit", wait(rid, timeout=1))
+A.approve_request(rid, code(), "test")
+print("approved and done -> exit", wait(rid))
+req("config", "app", "set", "max_previews", "5")
+rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
+A.reject_request(rid, "test")
+print("rejected -> exit", wait(rid))
+req("config", "app", "set", "max_previews", "6")
+rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
+A.utcnow = lambda: real_now() + dt.timedelta(minutes=20)
+print("expired -> exit", wait(rid))
+A.utcnow = real_now
+print("a run ID still works:", wait("abcdef12"))
