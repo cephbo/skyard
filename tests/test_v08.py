@@ -79,3 +79,12 @@ for shell, text in (("zsh", z), ("bash", b)):
         open(f"{R}/c.{shell}", "w").write(text)
         rc = subprocess.run([shell, "-n", f"{R}/c.{shell}"]).returncode
         print(f"{shell} -n:", "ok" if rc == 0 else "FAILED")
+
+print("--- router: a manifest that exists skips the login, nothing else does")
+static = {"web": {"type": "static", "path": "/", "dir": ".", "output": "dist", "spa": True}}
+r = A.render_router("p", "staging", "s.example", "rel", "/r", static, {}, [("u", "h")])
+print("@login with file check:", "basic_auth @login {" in r and "root /r/dist" in r and "/manifest.webmanifest" in r)
+r = A.render_router("p", "staging", "s.example", "rel", "/r", {"web": {"type": "http", "path": "/", "dir": "."}}, {"web": 1}, [("u", "h")])
+print("no static site -> plain login:", "basic_auth {" in r and "@login" not in r)
+r = A.render_router("p", "prod", "p.example", "rel", "/r", static, {}, [])
+print("no login -> no matcher:", "@login" not in r and "basic_auth" not in r)
