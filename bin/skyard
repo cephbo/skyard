@@ -30,7 +30,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -3633,9 +3633,9 @@ def main():
     s.add_argument("name")
     s.add_argument("-p", "--prompt", help="task for a headless run; returns a run ID right away")
     g = s.add_mutually_exclusive_group()
-    g.add_argument("--continue", dest="continue_", action="store_true", help="resume the latest session")
-    g.add_argument("--session", help="resume this session")
-    s.add_argument("--model", help="override the model for this run")
+    g.add_argument("-c", "--continue", dest="continue_", action="store_true", help="resume the latest session")
+    g.add_argument("-s", "--session", help="resume this session")
+    s.add_argument("-m", "--model", help="override the model for this run")
     s.add_argument("--allow-stale", action="store_true",
                    help="start even if the base branch cannot be fetched from GitHub")
     s.add_argument("--json", action="store_true")
@@ -3643,7 +3643,7 @@ def main():
 
     s = sub.add_parser("runs", help="list recent runs")
     s.add_argument("name", nargs="?")
-    s.add_argument("--all", action="store_true", help="show all, not just the last 20")
+    s.add_argument("-a", "--all", action="store_true", help="show all, not just the last 20")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_runs)
 
@@ -3680,7 +3680,7 @@ def main():
     s = sub.add_parser("rebase", help="let the agent rebase its branch and resolve conflicts")
     s.add_argument("name")
     s.add_argument("session")
-    s.add_argument("--model")
+    s.add_argument("-m", "--model", help="override the model for this run")
     s.add_argument("--allow-stale", action="store_true")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_rebase)
@@ -3698,7 +3698,7 @@ def main():
     s = sub.add_parser("rm", help="permanently remove a project")
     s.add_argument("name")
     s.add_argument("--backup", metavar="PATH", help="save a git mirror of the repo here first")
-    s.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
     s.set_defaults(fn=cmd_rm)
 
     s = sub.add_parser("rename", help="rename a project, keeping sessions and history")
@@ -3708,20 +3708,20 @@ def main():
 
     s = sub.add_parser("log", help="history of the base branch")
     s.add_argument("name")
-    s.add_argument("-n", type=int, default=20)
-    s.add_argument("--all-commits", action="store_true", help="include commits inside merged branches")
-    s.add_argument("--session", help="show the commits of this session's branch instead")
+    s.add_argument("-n", type=int, default=20, help="how many entries (default 20)")
+    s.add_argument("-a", "--all-commits", action="store_true", help="include commits inside merged branches")
+    s.add_argument("-s", "--session", help="show the commits of this session's branch instead")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_log)
 
     s = sub.add_parser("logs", help="output and errors of a run")
     s.add_argument("run")
-    s.add_argument("--tail", type=int, default=0, help="only the last N lines of each log")
+    s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines of each log")
     s.set_defaults(fn=cmd_logs)
 
     s = sub.add_parser("wait", help="wait until a run finishes (exit 0 done, 2 blocked, 1 other)")
     s.add_argument("run")
-    s.add_argument("--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
+    s.add_argument("-t", "--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_wait)
 
@@ -3733,7 +3733,7 @@ def main():
     s = sub.add_parser("prune", help="clean up old runs and idle sessions without unmerged work")
     s.add_argument("name", nargs="?")
     s.add_argument("--days", type=int, default=30, help="idle for at least N days (default 30)")
-    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("-n", "--dry-run", action="store_true", help="only show what would be removed")
     s.set_defaults(fn=cmd_prune)
 
     s = sub.add_parser("audit", help="show the audit log")
@@ -3764,7 +3764,7 @@ def main():
     s = sub.add_parser("deploy", help="deploy to staging or a preview; prod asks for approval")
     s.add_argument("name")
     s.add_argument("target", help="staging, prod, or a session ID for its preview")
-    s.add_argument("--wait", action="store_true", help="wait until the deploy is done")
+    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_deploy)
 
@@ -3774,15 +3774,15 @@ def main():
     s = sub.add_parser("redeploy", help="start the running release again (new variables, new containers)")
     s.add_argument("name")
     s.add_argument("target")
-    s.add_argument("--yes", action="store_true")
-    s.add_argument("--wait", action="store_true")
+    s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt (prod)")
+    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_redeploy)
 
     s = sub.add_parser("rollback", help="switch back to the previous release")
     s.add_argument("name")
     s.add_argument("target")
-    s.add_argument("--wait", action="store_true")
+    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_rollback)
 
@@ -3790,7 +3790,7 @@ def main():
     s.add_argument("name")
     s.add_argument("target")
     s.add_argument("--purge", action="store_true", help="also delete its data volume")
-    s.add_argument("--yes", action="store_true")
+    s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
     s.set_defaults(fn=cmd_undeploy)
 
     s = sub.add_parser("apps", help="list deployed apps")
@@ -3801,15 +3801,15 @@ def main():
     s = sub.add_parser("app-logs", help="output of a deployed app")
     s.add_argument("name")
     s.add_argument("target")
-    s.add_argument("--service")
-    s.add_argument("--tail", type=int, default=100)
+    s.add_argument("-s", "--service", help="only this service")
+    s.add_argument("-n", "--tail", type=int, default=100, help="last N lines (default 100)")
     s.set_defaults(fn=cmd_app_logs)
 
     s = sub.add_parser("env", help="variables for deploys: <project> <staging|prod> [list|set VAR|unset VAR], "
                                    "check, inherit [on|off], copy <from> <to>")
     s.add_argument("name")
     s.add_argument("args", nargs="*")
-    s.add_argument("--yes", action="store_true")
+    s.add_argument("-y", "--yes", action="store_true", help="copy: overwrite without asking")
     s.set_defaults(fn=cmd_env)
 
     s = sub.add_parser("staging-login", help="set the login for staging and previews")
@@ -3819,7 +3819,7 @@ def main():
     s = sub.add_parser("approve", help="approve a prod request with a code from your authenticator")
     s.add_argument("request")
     s.add_argument("code")
-    s.add_argument("--wait", action="store_true")
+    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_approve)
 
