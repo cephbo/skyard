@@ -1,0 +1,123 @@
+# skyard 0.10: approval queue, command requests, replies through ntfy
+exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_deploy.py")).read().split("# --- 1. manifest validation")[0])
+import http.server, threading, base64, time as realtime, datetime as dt
+
+A.APPROVALS_DIR = f"{A.STATE}/approvals"
+PUSHES = []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        PUSHES.append({"title": self.headers["Title"], "tags": self.headers["Tags"], "body": body})
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+open(f"{A.ETC}/secrets/ntfy.env", "w").write("NTFY_TOKEN=tk_test\n")
+with open(A.GLOBAL_CONFIG, "a") as f:
+    f.write(f'approval_ntfy_url = "http://127.0.0.1:{srv.server_port}"\napproval_ntfy_env = "{A.ETC}/secrets/ntfy.env"\n'
+            f'totp_file = "{A.ETC}/secrets/totp.json"\n')
+class Clock:
+    t = realtime.time()
+    def time(self): return self.t
+    sleep = staticmethod(realtime.sleep); monotonic = staticmethod(realtime.monotonic)
+clock = Clock(); A.time = clock
+secret = base64.b32encode(os.urandom(20)).decode().rstrip("=")
+A.write_json(f"{A.ETC}/secrets/totp.json", {"secret": secret})
+def code():
+    clock.t += 31          # each code once: move to the next 30-second step
+    return A.totp(secret, int(clock.t // 30))
+
+src = f"{R}/src"; os.makedirs(src)
+sh("git init -q -b main && git config user.name t && git config user.email t@t", src)
+open(f"{src}/app.py", "w").write("1\n")
+sh("git add -A && git commit -qm init", src)
+A.cmd_init(ns(name="app", source=src, branch=None))
+commit = A.git(A.gitdir("app"), "rev-parse", "main").stdout.strip()
+
+def req(*argv):
+    try:
+        A.cmd_request(ns(command=list(argv), json=False))
+    except SystemExit as e:
+        print("  refused, exit", e.code)
+def status():
+    return [(r["id"], r["status"], r["title"]) for r in A.all_requests()]
+
+print("--- validation")
+req("init", "evil", "--from", "/srv/skyard/git/app.git")
+req("init", "evil", "--from", "https://gitlab.com/x/y")
+req("rm", "app")
+req("otp-unlock")
+req("env", "app", "staging", "set", "X")
+req("config", "app", "set", "memory", "lots")
+
+print("--- two requests: the first is active, the second waits")
+req("config", "app", "set", "model", "openai/gpt-x")
+req("init", "newapp", "--from", "https://github.com/alice/newapp")
+print([s[1] for s in status()], "| pushes:", len(PUSHES), PUSHES[-1]["title"], "| tag:", PUSHES[-1]["tags"])
+print("push shows the command:", "skyard config app set model openai/gpt-x" in PUSHES[-1]["body"])
+first, second = [s[0] for s in status()]
+A.cmd_requests(ns(json=False))
+try:
+    A.cmd_approve(ns(request=second, code=code(), wait=False, json=False))
+except SystemExit as e:
+    print("approving the waiting one -> exit", e.code)
+
+print("--- reply with the code in ntfy: approves the active request, the next one gets its push")
+print("ignored:", A.handle_reply("hello there", A.load_config()))
+print("reply:", A.handle_reply(code(), A.load_config()))
+print("model now:", A.load_config("app")["model"])
+print([s[1] for s in status()], "| last pushes:", [p["title"] for p in PUSHES[-2:]])
+audit = [json.loads(l) for l in open(A.AUDIT_LOG)]
+print("config change logged as requester:", [e["actor"] for e in audit if e["action"] == "config_set"][-1])
+
+print("--- reply no: rejects the active one")
+print("reply:", A.handle_reply("no", A.load_config()))
+print([s[1] for s in status()], "|", PUSHES[-1]["title"])
+print("wrong code with nothing waiting:", A.handle_reply(code(), A.load_config()))
+
+print("--- prod requests of the same project replace each other")
+A.write_env(A.env_path("app", "prod"), {})
+A.request_prod(ns(json=False), "app", "rel1", commit, {}, "deploy")
+A.request_prod(ns(json=False), "app", "rel2", commit, {}, "deploy")
+print([s[1] for s in status() if s[2] == "Prod deploy: app"])
+
+print("--- an active request expires; a waiting one comes up")
+req("config", "app", "unset", "model")
+real_now = A.utcnow
+A.utcnow = lambda: real_now() + dt.timedelta(minutes=20)
+A.queue_advance(A.load_config())
+print([s[1] for s in status()][-3:], "| pushes:", [p["title"] for p in PUSHES[-2:]])
+A.utcnow = real_now
+
+print("--- the listener: reads the stream, skips skyard's own pushes, acts on replies")
+A.reject_request(None, "test")          # clear the active one
+req("config", "app", "set", "timeout_minutes", "77")
+active = [r for r in A.all_requests() if r["status"] == "pending"][0]
+reply = code()
+STREAM = [{"event": "open", "id": "o1"},
+          {"event": "message", "id": "m1", "message": "Run: skyard ...", "tags": ["rocket", "skyard"]},
+          {"event": "keepalive", "id": "k1"},
+          {"event": "message", "id": "m2", "message": f" {reply[:3]} {reply[3:]} "}]
+SEEN = []
+class S(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        SEEN.append((self.path, self.headers["Authorization"]))
+        self.send_response(200); self.send_header("Content-Type", "application/x-ndjson"); self.end_headers()
+        for ev in STREAM:
+            self.wfile.write((json.dumps(ev) + "\n").encode()); self.wfile.flush()
+    def do_POST(self): H.do_POST(self)
+    def log_message(self, *a): pass
+srv2 = http.server.HTTPServer(("127.0.0.1", 0), S); threading.Thread(target=srv2.serve_forever, daemon=True).start()
+txt = open(A.GLOBAL_CONFIG).read().replace(f"127.0.0.1:{srv.server_port}", f"127.0.0.1:{srv2.server_port}")
+open(A.GLOBAL_CONFIG, "w").write(txt)
+class Stop(Exception): pass
+def stop(_): raise Stop()
+clock.sleep = staticmethod(stop)
+try:
+    A.cmd_approvals_listen(ns())
+except Stop:
+    pass
+print("subscribed:", SEEN[0][0].split("?")[0], "| token:", SEEN[0][1])
+print("approved via ntfy:", A.read_json(A.approval_path(active["id"]))["status"],
+      "| approved_by:", A.read_json(A.approval_path(active["id"]))["approved_by"],
+      "| timeout now:", A.load_config("app")["timeout_minutes"])
+print("cursor saved:", A.read_json(A.listen_cursor_path()))
