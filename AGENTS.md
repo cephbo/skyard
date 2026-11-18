@@ -1,0 +1,90 @@
+# Working on skyard
+
+Read README.md first: it explains the components, data flows and network limits.
+
+## Working agreements
+
+- Discuss new features and design changes with the owner before implementing them.
+  Bug fixes inside an agreed design are fine.
+- Keep the CLI simple and conventional. Compose small commands through IDs and `skyard wait`;
+  don't add options that chain commands (a `--then-run` was tried and rejected).
+- Commit in small, sensible steps. Bump `VERSION` in `bin/skyard` with every CLI change.
+- Run `tests/run.sh` before committing (scenario scripts with a fake docker, no root needed;
+  read their output in `tests/out/`, since a pass only means nothing crashed). Use
+  `shellcheck -S warning` on shell scripts.
+- Instructions for the owner: compose, never `docker run`; zsh; as root on the host.
+
+## Invariants: don't break these
+
+- **No root for agents.** Agent, build and app containers run unprivileged, with `--cap-drop=ALL`
+  and `no-new-privileges`, and never get the Docker socket.
+- **Never run git as root inside an agent workspace.** The agent controls its `.git/config`
+  (`core.fsmonitor`, `core.pager`, …). Work on workspaces only through `sandbox_sh` (uid 1000,
+  no network). Commits leave a workspace only as git bundles, which are checked before import.
+- **The bare repo is the source of truth**: hooks off (`core.hooksPath=/dev/null`), fsck on,
+  no non-fast-forward pushes and no deletions.
+- **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and
+  everything else is refused. argparse abbreviations stay off (`allow_abbrev`), or `--pur`
+  would slip past the gate as `--purge`.
+- **Three tiers of commands:**
+  - free for Hermes: the commands in the gate's `FLAGS`
+  - with approval: `skyard request …`, checked by `validate_command`, which rebuilds the argv
+    from parsed values. The gate passes `request` through unchanged, so validation there must
+    stay strict.
+  - host only: `rm`, `env set/unset`, `auth add/remove`, `staging-login`, `otp-*`, `setup`.
+    These are too final, or would put a secret through the chat.
+- **`init` via Hermes only from `https://github.com/…` or `--empty`.** A local path would let
+  Hermes clone any repo on the host.
+- **One active approval request at a time.** Codes aren't tied to a request, so a queue makes
+  a code always belong to the push the owner saw last. A new prod request replaces older ones
+  of the same project.
+- **Secrets stay on the host.** The TOTP secret and the ntfy token are read only by the CLI.
+  Hermes never sees them, and no value or password ever goes through Telegram.
+- **Previews run unreviewed code**: they live in the app pool (`10.234.0.0/16`, internet only)
+  and get the staging values. `env_inherit` gives them prod values, which is why it warns.
+- **Login exemptions** (web app manifests) apply only to files that exist in the static site,
+  never to the SPA fallback or a backend route.
+
+## Decisions worth knowing
+
+- **One file, standard library only.** `bin/skyard` is a single Python file. It re-runs itself
+  through `sudo` with its real path, which must match `/etc/sudoers.d/skyard`.
+- **Names:**
+  - `skyard` is the system, the CLI and the directories (`/etc`, `/srv`, `/var/lib`,
+    `/var/log`, `/opt`).
+  - Command names follow `<area>-<verb>` (`otp-setup`, `deploy-setup`, `app-logs`).
+  - The `hermes` user keeps its name: the audit log has to tell the owner's actions from
+    Hermes'.
+- **Firewalls:**
+  - Two layers: `sbin/firewall` (iptables, containers, `skyard-firewall.service`) and
+    `nftables/host.nft` (the host's inbound policy, `host-firewall.service`).
+  - The host unit is not `skyard-*` because it protects the machine, not skyard. It doesn't use
+    `nftables.service`, because Arch's default config runs `flush ruleset`, which wipes Docker's
+    rules.
+- **Deploys:**
+  - App containers are started with `docker run`, because the blue/green switch needs it.
+  - Router files are rendered self-contained (they don't use the owner's Caddy snippets).
+  - Prod reuses the staging release; it is rebuilt only for `build_env`.
+  - Only `staging.env` exists, no `preview.env`.
+  - Backends live under `/api`.
+  - Node builds get pnpm and yarn through corepack.
+- **`update.sh`:**
+  - It installs changed files from its `FILES` table and runs the follow-ups.
+  - It never touches templates (`host.nft`, `caddy/*`, `hermes/compose.yml`,
+    `workstation/skyard`).
+  - Host changes beyond that go into `migrations/`.
+- **Dropped:** gVisor (the AUR packages lack the sidecar; `runtime` stays configurable).
+  `ControlMaster` lives only in the workstation wrapper, not globally.
+
+## Checklists
+
+- **New CLI flag:** add it to the gate's `FLAGS` if Hermes may use it, and to the README's
+  short-option table if it has a short form. Completion picks it up by itself.
+- **New approvable command:** extend `APPROVABLE` and `validate_command`, the skill
+  (`hermes/SKILL.md`), the README and the tests.
+- **New file installed on the host:** add an entry to `FILES` in `update.sh` and to
+  `install.sh`.
+- **Existing hosts need a one-time step** (enable a unit, rename a key, redeploy): add
+  `migrations/NNNN-*.sh`. It must be safe to run twice; see `migrations/README.md`.
+- **Changed Hermes behaviour:** update `hermes/SKILL.md` (`update.sh` restarts Hermes).
+  Hermes picks skills by their description.
