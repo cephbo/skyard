@@ -60,3 +60,22 @@ except SystemExit:
     print("plain refused")
 A.cmd_deploy_setup(ns(name="myapp", refresh=True, model="x/y", json=True))
 print(calls[-1])
+
+print("--- completion")
+import contextlib, io as _io, shutil
+buf = _io.StringIO()
+with contextlib.redirect_stdout(buf):
+    A.complete_values(["projects"]); A.complete_values(["sessions", "myapp"]); A.complete_values(["targets", "myapp"])
+    A.complete_values(["sessions", "../../etc"]); A.complete_values(["nonsense"])
+lines = buf.getvalue().splitlines()
+print("projects/sessions/targets lines:", len(lines), "| first:", lines[0], "| has staging:", "staging:the main branch" in lines)
+cmds = {c["name"]: c for c in A.completion_model()}
+print("commands:", len(cmds), "| run flags:", sorted(o for f in cmds["run"]["flags"] for o in f["opts"]))
+print("kinds:", [(p["dest"], p["kind"]) for p in cmds["deploy"]["pos"]], [(p["dest"], p["kind"]) for p in cmds["app-logs"]["pos"]])
+z = A.render_zsh(list(cmds.values())); b = A.render_bash(list(cmds.values()))
+print("zsh:", z.startswith("#compdef skyard"), "_skyard_sessions" in z, "| bash:", "complete -F _skyard skyard" in b)
+for shell, text in (("zsh", z), ("bash", b)):
+    if shutil.which(shell):
+        open(f"{R}/c.{shell}", "w").write(text)
+        rc = subprocess.run([shell, "-n", f"{R}/c.{shell}"]).returncode
+        print(f"{shell} -n:", "ok" if rc == 0 else "FAILED")
