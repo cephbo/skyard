@@ -12,16 +12,45 @@ import sys
 
 SKYARD = "/opt/skyard/bin/skyard"
 
-# Commands Hermes may use. Not here: setup, init, rm, rename, drop, prune, notify-test,
+# Commands Hermes may use, with the only flags it may pass to each: (flags taking a value,
+# flags without one). Anything else starting with "-" is refused, so new or abbreviated
+# flags never slip through. Left out on purpose: doctor --fix, undeploy --purge/--yes,
+# env --yes. Not here at all: setup, init, rm, rename, drop, prune, notify-test,
 # staging-login, router-sync, autodeploy, redeploy, otp-setup, otp-unlock.
 # Prod deploys and rollbacks only create an approval request: they need a code
 # from the owner's authenticator (skyard approve), which Hermes cannot produce.
-ALLOWED = {
-    "projects", "run", "runs", "status", "stop", "wait", "sessions",
-    "branches", "diff", "merge", "rebase", "revert", "log", "logs",
-    "sync", "audit", "config", "doctor",
-    "deploy", "rollback", "undeploy", "apps", "app-logs", "env", "approve", "auth",
+JSON = {"--json"}
+WAIT = {"--wait"}
+FLAGS = {
+    "projects":  (set(), set()),
+    "run":       ({"-p", "--prompt", "--session", "--model"},
+                  {"--continue", "--allow-stale"} | JSON),
+    "runs":      (set(), {"--all"} | JSON),
+    "status":    (set(), JSON),
+    "stop":      (set(), set()),
+    "wait":      ({"--timeout"}, JSON),
+    "sessions":  (set(), JSON),
+    "branches":  (set(), JSON),
+    "diff":      (set(), {"--stat"}),
+    "merge":     (set(), set()),
+    "rebase":    ({"--model"}, {"--allow-stale"} | JSON),
+    "revert":    (set(), set()),
+    "log":       ({"-n", "--session"}, {"--all-commits"} | JSON),
+    "logs":      ({"--tail"}, set()),
+    "sync":      (set(), set()),
+    "audit":     ({"-n"}, JSON),
+    "config":    (set(), JSON),
+    "doctor":    (set(), set()),
+    "deploy":    (set(), WAIT | JSON),
+    "rollback":  (set(), WAIT | JSON),
+    "undeploy":  (set(), set()),
+    "apps":      (set(), JSON),
+    "app-logs":  ({"--service", "--tail"}, set()),
+    "env":       (set(), set()),
+    "approve":   (set(), WAIT | JSON),
+    "auth":      (set(), set()),
 }
+ALLOWED = set(FLAGS)
 MAX_PROMPT = 100_000
 
 
@@ -43,11 +72,27 @@ def main():
         sys.exit(0)
     if args[0] not in ALLOWED:
         refuse(f"'{args[0]}' is not allowed over this connection. Allowed: {', '.join(sorted(ALLOWED))}")
-    if args[0] == "doctor" and "--fix" in args:
-        refuse("doctor --fix is only available on the host")
-    pos = [a for a in args[1:] if not a.startswith("-")]
-    if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{8}", pos[1])
-                                  or {"--purge", "--yes"} & set(args)):
+    # Split the arguments into flags and positionals; only listed flags pass.
+    with_value, plain = FLAGS[args[0]]
+    pos, i = [], 1
+    while i < len(args):
+        a = args[i]
+        if a == "--" or (a.startswith("-") and a != "-"):
+            flag, eq, _ = a.partition("=")
+            if flag in with_value:
+                if not eq:
+                    i += 1
+                    if i >= len(args):
+                        refuse(f"{flag} needs a value")
+            elif flag in plain and not eq:
+                pass
+            else:
+                hint = " (only available on the host)" if args[0] in ("doctor", "undeploy", "env") else ""
+                refuse(f"option {a.split('=')[0]} is not allowed for {args[0]} over this connection{hint}")
+        else:
+            pos.append(a)
+        i += 1
+    if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{8}", pos[1])):
         refuse("over this connection, undeploy only removes previews")
     if args[0] == "config" and len(pos) > 1:
         refuse("over this connection, config is read-only; settings are changed on the host")
@@ -58,15 +103,18 @@ def main():
         refuse("over this connection, env only lists names or checks completeness; values are set on the host")
 
     # Prompts can be long and full of quotes: allow `-p -` to read them from stdin.
-    for flag in ("-p", "--prompt"):
-        if flag in args:
-            i = args.index(flag)
-            if i + 1 < len(args) and args[i + 1] == "-":
+    has_prompt = False
+    for i, a in enumerate(args):
+        if a in ("-p", "--prompt") and i + 1 < len(args):
+            has_prompt = True
+            if args[i + 1] == "-":
                 prompt = sys.stdin.read(MAX_PROMPT + 1)
                 if len(prompt) > MAX_PROMPT:
                     refuse("prompt is too long")
                 args[i + 1] = prompt
-    if args[0] == "run" and not ({"-p", "--prompt"} & set(args)):
+        elif a.startswith("--prompt="):
+            has_prompt = True
+    if args[0] == "run" and not has_prompt:
         refuse("interactive sessions need a terminal on the host; use run -p")
 
     os.execv("/usr/bin/sudo", ["sudo", "-n", SKYARD, *args])
