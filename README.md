@@ -141,7 +141,7 @@ new `main` and deploys `staging.myapp.<app_domain>` the same way.
    then deploys the release that staging runs, without rebuilding it.
 
 The same goes for the host commands Hermes may ask for with `skyard request`:
-- `init` from a GitHub URL
+- `init` from a GitHub URL, or empty
 - `drop`
 - `undeploy` of staging or prod
 - `redeploy`
@@ -220,8 +220,9 @@ Options are environment variables, listed at the top of the script. Then:
 
 1. **Model key:** put `OPENROUTER_API_KEY=…` into `/etc/skyard/secrets/openrouter.env` and run
    `chmod 600` on it.
-2. **First project:** `skyard init myapp --from <path or git URL>`, then `skyard run myapp`
-   (interactive) or `skyard run myapp -p "task"` (headless).
+2. **First project:** `skyard init myapp --from <path or git URL>`, or `skyard init myapp --empty`
+   to start from scratch. Then `skyard run myapp` (interactive) or `skyard run myapp -p "task"`
+   (headless).
 3. **Check:** `skyard doctor`.
 
 ### Host firewall
