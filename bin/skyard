@@ -3843,6 +3843,9 @@ def main():
     s = sub.add_parser("autodeploy", help="deploy staging when main moved; remove merged previews")
     s.set_defaults(fn=cmd_autodeploy)
 
+    # No abbreviated options (--pur for --purge): the gate checks flags by their exact name.
+    for parser in (p, *sub.choices.values()):
+        parser.allow_abbrev = False
     a = p.parse_args()
     a.fn(a)
 
