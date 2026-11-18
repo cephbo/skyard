@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 # skyard on your workstation: runs the CLI on the server over SSH, as if it were local.
-# Put this in your PATH (e.g. ~/bin/skyard). SKYARD_SSH is the ssh host (default: myserver).
-# A terminal is only requested when you are at one, so piping works too:
+# Install it, together with the shell completion, with ./workstation/install.sh from the repo.
+# SKYARD_SSH is the ssh host (default: myserver). A terminal is only requested when you are at
+# one, so piping works too:
 #   cat prompt.txt | skyard run myproject -p -
-#
-# Completion: the server generates the script, and it works through this wrapper. For zsh:
-#   mkdir -p ~/.zfunc && skyard completion zsh > ~/.zfunc/_skyard
-#   # in ~/.zshrc, before compinit:  fpath=(~/.zfunc $fpath)
-# For bash:  skyard completion bash > ~/.local/share/bash-completion/completions/skyard
 #
 # Connection sharing: the first call opens an SSH connection that later calls reuse for
 # 10 minutes, so each call (and each Tab for completion) skips the SSH handshake. It only

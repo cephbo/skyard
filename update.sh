@@ -76,7 +76,8 @@ TEMPLATES=(
   "caddy/Caddyfile|<router_dir>/caddy/Caddyfile|merge into the router's Caddyfile, then reload the router"
   "caddy/compose.yml|<router_dir>/compose.yml|merge into the router's compose file, then: docker compose up -d"
   "hermes/compose.yml|Hermes' compose file|merge into Hermes' compose file, then: docker compose up -d"
-  "workstation/skyard|~/bin/skyard on your workstation|copy it to your workstation"
+  "workstation/skyard|the wrapper on your workstation|on your workstation, after git pull: ./workstation/install.sh"
+  "workstation/install.sh|the installer on your workstation|on your workstation, after git pull: ./workstation/install.sh"
 )
 
 # --- State of the last update -------------------------------------------------------------
@@ -276,9 +277,8 @@ for t in "${TEMPLATES[@]}"; do
 done
 old_comp=$(state_get 's.get("completion")')
 if [ -n "$old_comp" ] && [ "$old_comp" != "$(completion_sha)" ]; then
-  notices+=("Shell completion changed (new commands or options). On your workstation, regenerate it:")
-  notices+=("  zsh:  skyard completion zsh > ~/.zfunc/_skyard")
-  notices+=("  bash: skyard completion bash > ~/.local/share/bash-completion/completions/skyard")
+  notices+=("Shell completion changed (new commands or options). On your workstation, refresh it:")
+  notices+=("  ./workstation/install.sh")
 fi
 if ((${#notices[@]})); then
   say "Templates and your workstation (not touched; update by hand)"
