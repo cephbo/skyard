@@ -88,12 +88,14 @@ fi
 # --- 5. systemd units -----------------------------------------------------------
 say "systemd units"
 install -m 644 "$REPO/systemd/skyard-firewall.service" "$REPO/systemd/skyard-autodeploy.service" \
-  "$REPO/systemd/skyard-autodeploy.timer" "$REPO/systemd/host-firewall.service" /etc/systemd/system/
+  "$REPO/systemd/skyard-autodeploy.timer" "$REPO/systemd/host-firewall.service" \
+  "$REPO/systemd/skyard-approvals.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now skyard-firewall.service >/dev/null 2>&1
 systemctl restart skyard-firewall.service
 systemctl enable --now skyard-autodeploy.timer >/dev/null 2>&1
-note "skyard-firewall: active, skyard-autodeploy.timer: enabled"
+systemctl enable --now skyard-approvals.service >/dev/null 2>&1
+note "skyard-firewall: active, skyard-autodeploy.timer and skyard-approvals: enabled"
 
 # --- 6. Host firewall (nftables) ------------------------------------------------------
 say "Host firewall"
