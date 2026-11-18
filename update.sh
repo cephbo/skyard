@@ -11,7 +11,7 @@
 #      `skyard setup` and `skyard router-sync` after a CLI change, restarting Hermes after a skill change
 #   3. runs new one-time steps from migrations/ (see migrations/README.md), each only once
 #   4. tells you about changed templates it never touches itself (host.nft, the Caddy and Hermes
-#      compose files, the workstation wrapper), with the command to see the diff
+#      compose files, the workstation wrapper, the completion there), with the command to see the diff
 #   5. records what it applied in /var/lib/skyard/update-state.json and runs `skyard doctor`
 #
 # It stops at the first error; fix the cause and run it again.
@@ -119,9 +119,12 @@ save_pending()    { PEND="$(printf '%s\n' "$@")" state_patch '{"pending_actions"
 # The end of a successful update: remember the commit and the templates, nothing pending.
 save_done() {
   TPL="$(for t in "${TEMPLATES[@]}"; do r=${t%%|*}; printf '%s\t%s\n' "$r" "$(sha "$REPO/$r")"; done)" \
-  COMMIT="$COMMIT" state_patch '{"commit": env["COMMIT"], "updated": now(), "pending_actions": [],
-                                 "templates": dict(l.split("\t") for l in lines(env["TPL"]))}'
+  COMP="$(completion_sha)" COMMIT="$COMMIT" \
+  state_patch '{"commit": env["COMMIT"], "updated": now(), "pending_actions": [], "completion": env["COMP"],
+                "templates": dict(l.split("\t") for l in lines(env["TPL"]))}'
 }
+# The completion script your workstation got from the server: changes when commands or options do.
+completion_sha() { python3 -I "$REPO/bin/skyard" completion zsh 2>/dev/null | sha256sum | cut -d' ' -f1; }
 
 if ((MARK)); then
   save_migrations "${MIGRATIONS[@]}"
@@ -270,8 +273,14 @@ for t in "${TEMPLATES[@]}"; do
     fi
   fi
 done
+old_comp=$(state_get 's.get("completion")')
+if [ -n "$old_comp" ] && [ "$old_comp" != "$(completion_sha)" ]; then
+  notices+=("Shell completion changed (new commands or options). On your workstation, regenerate it:")
+  notices+=("  zsh:  skyard completion zsh > ~/.zfunc/_skyard")
+  notices+=("  bash: skyard completion bash > ~/.local/share/bash-completion/completions/skyard")
+fi
 if ((${#notices[@]})); then
-  say "Templates (not touched; merge by hand)"
+  say "Templates and your workstation (not touched; update by hand)"
   for n in "${notices[@]}"; do note "$n"; done
 fi
 

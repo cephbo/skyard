@@ -306,7 +306,8 @@ fpath=(~/.zfunc $fpath)
 For bash: `skyard completion bash > ~/.local/share/bash-completion/completions/skyard`.
 
 Values from the server are kept for 30 seconds (`SKYARD_COMPLETION_TTL`), so repeated Tabs don't
-ask the server again. Regenerate the laptop's script after updates that add commands.
+ask the server again. When an update changes the completion, `update.sh` reminds you to regenerate
+it on your workstation.
 
 ## Updating
 
