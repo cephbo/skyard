@@ -3,8 +3,21 @@
 # Put this in your PATH (e.g. ~/bin/skyard). SKYARD_SSH is the ssh host (default: myserver).
 # A terminal is only requested when you are at one, so piping works too:
 #   cat prompt.txt | skyard run myproject -p -
+#
+# Completion: the server generates the script, and it works through this wrapper. For zsh:
+#   mkdir -p ~/.zfunc && skyard completion zsh > ~/.zfunc/_skyard
+#   # in ~/.zshrc, before compinit:  fpath=(~/.zfunc $fpath)
+# For bash:  skyard completion bash > ~/.local/share/bash-completion/completions/skyard
+#
+# Connection sharing: the first call opens an SSH connection that later calls reuse for
+# 10 minutes, so each call (and each Tab for completion) skips the SSH handshake. It only
+# applies to this wrapper, not to your other ssh sessions. Turn it off with SKYARD_SSH_MUX=0.
 host="${SKYARD_SSH:-myserver}"
 args=()
 for a in "$@"; do args+=("$(printf '%q' "$a")"); done
 if [[ -t 0 && -t 1 ]]; then tty=-t; else tty=-T; fi
-exec ssh "$tty" -o LogLevel=ERROR "$host" skyard "${args[@]}"
+mux=()
+if [[ "${SKYARD_SSH_MUX:-1}" != 0 ]]; then
+  mux=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/skyard-%C" -o ControlPersist=10m)
+fi
+exec ssh "$tty" -o LogLevel=ERROR "${mux[@]}" "$host" skyard "${args[@]}"
