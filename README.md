@@ -15,6 +15,137 @@ staging for `main`, and prod after an approval code from your authenticator app.
   fixed set of commands. It cannot change settings, set secrets or approve prod deploys.
 - **Everything is logged.** Every action goes to `/var/log/skyard/audit.jsonl` (append-only).
 
+## How it works
+
+### Components
+
+- **The `skyard` CLI** is the only part with power. It runs as root (it re-runs itself through
+  `sudo`), keeps all state, and is the only thing that talks to Docker, the git repos, GitHub,
+  the router, ntfy and Hermes' webhook. Everything else is either a client of the CLI or a
+  container the CLI starts.
+- **Two clients.** You, over SSH through the VPN; the laptop wrapper just runs `skyard` on the
+  host. And Hermes, a Telegram agent in its own container: its SSH key can only run
+  `skyard-gate`, which passes an allowlisted subset of commands to the CLI.
+- **Projects.** Each project has a bare repo in `/srv/skyard/git`, the source of truth. In
+  GitHub mode, it mirrors a GitHub repo, and the CLI pushes branches and opens and merges pull
+  requests with a token only the CLI can read.
+- **Agent containers**, one per session. Each session has its own clone (a workspace) on its own
+  branch `agent/<session>`. The agent runs as an unprivileged user in a container on
+  `skyard-net`: internet access (for the model API, package registries, docs), but no access to
+  the host, the LAN, other containers or GitHub credentials.
+- **Builds and releases.** A deploy builds the project in a throwaway build container (also on
+  `skyard-net`), following the `deploy.toml` the agent wrote. The result is an immutable release
+  in `/srv/skyard/releases`.
+- **App containers** run a release: read-only, unprivileged, each environment in its own network
+  from the app pool (`10.234.0.0/16`), published only on `127.0.0.1`. Static parts are served
+  straight from the release folder.
+- **The router** is a Caddy container on the host (port 8080). The CLI writes one file per
+  deployed app into its config and reloads it. The edge proxy in front of it (another machine)
+  terminates TLS and forwards your app domains to the router.
+- **Notifications.** The CLI sends signed webhooks to Hermes when a run or deploy ends, and
+  Hermes relays them to Telegram. Prod approval requests go out as a push through ntfy with a
+  token Hermes never sees.
+- **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed.
+  `skyard-firewall.service` keeps the container firewall rules in place, and
+  `host-firewall.service` keeps the host's own inbound policy.
+
+### Architecture
+
+Solid arrows are commands and traffic; dotted ones are notifications.
+
+```mermaid
+flowchart TB
+    laptop["You: laptop<br/>skyard wrapper"]
+    phone["You: phone<br/>Telegram, ntfy, authenticator"]
+    users["App users<br/>browser"]
+    edge["Edge proxy<br/>separate machine, TLS"]
+    openrouter["Model API<br/>OpenRouter"]
+    github["GitHub<br/>repos, pull requests"]
+
+    subgraph host["skyard host"]
+        hermes["Hermes<br/>container"]
+        gate["skyard-gate<br/>allowlist"]
+        cli["skyard CLI<br/>root, all state"]
+        ntfy["ntfy"]
+        store[("repos, workspaces,<br/>releases, state, audit log")]
+        router["Router<br/>Caddy :8080"]
+        subgraph agentnet["skyard-net: internet only"]
+            agent["Agent containers<br/>one per session"]
+            build["Build containers"]
+        end
+        subgraph apppool["App networks 10.234.0.0/16"]
+            apps["App containers<br/>preview, staging, prod"]
+        end
+    end
+
+    laptop -->|"SSH via VPN"| cli
+    phone <-->|"Telegram"| hermes
+    hermes -->|"SSH, forced command"| gate
+    gate -->|"sudo, allowed commands"| cli
+    cli -.->|"webhooks: results"| hermes
+    cli -.->|"approval request"| ntfy
+    phone <-.-|"push"| ntfy
+    cli --- store
+
+    cli -->|"run sessions,<br/>collect bundles"| agent
+    cli -->|"build releases"| build
+    cli -->|"start, health check, switch"| apps
+    cli -->|"site files, reload"| router
+    cli -->|"push branches, PRs, merge"| github
+    agent -->|"prompts"| openrouter
+
+    users -->|"HTTPS"| edge
+    edge -->|"HTTP :8080"| router
+    router -->|"127.0.0.1 ports"| apps
+```
+
+### Data flows
+
+**1. A task becomes a branch.** You (or Hermes) run `skyard run myapp -p "…"`:
+1. The CLI picks or creates a session and its workspace, and starts an agent container with the
+   workspace mounted. The project's house rules (`AGENTS.md`, plus the deploy rules) are copied in.
+2. The agent works, talking to the model API, and commits on `agent/<session>`. If it needs a
+   decision from you, it says so and the run ends as *blocked*.
+3. When the run ends, the CLI packs the new commits into a git bundle, inside a container without
+   network. It checks the bundle and fetches it into the bare repo. Nothing else from the
+   workspace reaches the host's git.
+4. In GitHub mode, the CLI pushes the branch to GitHub. Then it sends the result to Hermes, which
+   tells you in Telegram.
+
+**2. A branch becomes a preview.** After a headless run with new commits, or with
+`skyard deploy myapp <session>`:
+1. The CLI reads `deploy.toml` from the branch and builds each service in a build container, into
+   a new release.
+2. It starts the app containers, waits for their health checks, and only then switches the
+   router file to the new containers. If anything fails, the old version keeps running.
+3. The preview is live at `<session>.myapp.<app_domain>`, behind the staging login.
+
+**3. Merging updates staging.** `skyard merge myapp <session>` merges the branch into `main` (in
+GitHub mode, through a pull request) and removes the preview. The autodeploy timer notices the
+new `main` and deploys `staging.myapp.<app_domain>` the same way.
+
+**4. Prod needs your approval.** `skyard deploy myapp prod` (from you or Hermes):
+1. The CLI creates an approval request and sends a push through ntfy to your phone.
+2. You send the code from your authenticator app to Hermes in Telegram, which runs
+   `skyard approve <request> <code>`. You can also run that yourself on the host.
+3. The CLI checks the code against the secret only it holds. It backs up the app's data volumes,
+   then deploys the release that staging runs, without rebuilding it.
+
+**5. A request reaches an app.** A browser asks for `myapp.<app_domain>`. The edge terminates TLS
+(asking the router first whether that name exists, for on-demand certificates) and forwards to
+the router on port 8080. The router serves static files from the release, or proxies to the app
+container on its `127.0.0.1` port.
+
+### Who can reach what
+
+| From | Can reach | Cannot reach |
+|---|---|---|
+| Agent and build containers | the internet | the host, LAN, VPN, other containers, GitHub credentials |
+| App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
+| Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
+| Edge proxy | the router on port 8080 | anything else on the host |
+| You | everything, through the VPN | |
+
 ## Layout on the host
 
 | Path | What |
