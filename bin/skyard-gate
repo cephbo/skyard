@@ -20,23 +20,23 @@ SKYARD = "/opt/skyard/bin/skyard"
 # Prod deploys and rollbacks only create an approval request: they need a code
 # from the owner's authenticator (skyard approve), which Hermes cannot produce.
 JSON = {"--json"}
-WAIT = {"--wait"}
+WAIT = {"-w", "--wait"}
 FLAGS = {
     "projects":  (set(), set()),
-    "run":       ({"-p", "--prompt", "--session", "--model"},
-                  {"--continue", "--allow-stale"} | JSON),
-    "runs":      (set(), {"--all"} | JSON),
+    "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model"},
+                  {"-c", "--continue", "--allow-stale"} | JSON),
+    "runs":      (set(), {"-a", "--all"} | JSON),
     "status":    (set(), JSON),
     "stop":      (set(), set()),
-    "wait":      ({"--timeout"}, JSON),
+    "wait":      ({"-t", "--timeout"}, JSON),
     "sessions":  (set(), JSON),
     "branches":  (set(), JSON),
     "diff":      (set(), {"--stat"}),
     "merge":     (set(), set()),
-    "rebase":    ({"--model"}, {"--allow-stale"} | JSON),
+    "rebase":    ({"-m", "--model"}, {"--allow-stale"} | JSON),
     "revert":    (set(), set()),
-    "log":       ({"-n", "--session"}, {"--all-commits"} | JSON),
-    "logs":      ({"--tail"}, set()),
+    "log":       ({"-n", "-s", "--session"}, {"-a", "--all-commits"} | JSON),
+    "logs":      ({"-n", "--tail"}, set()),
     "sync":      (set(), set()),
     "audit":     ({"-n"}, JSON),
     "config":    (set(), JSON),
@@ -45,7 +45,7 @@ FLAGS = {
     "rollback":  (set(), WAIT | JSON),
     "undeploy":  (set(), set()),
     "apps":      (set(), JSON),
-    "app-logs":  ({"--service", "--tail"}, set()),
+    "app-logs":  ({"-s", "--service", "-n", "--tail"}, set()),
     "env":       (set(), set()),
     "approve":   (set(), WAIT | JSON),
     "auth":      (set(), set()),

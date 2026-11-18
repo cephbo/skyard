@@ -308,7 +308,7 @@ for example a renamed config key, a new unit to enable, or apps to redeploy, add
 ## Everyday commands
 
 ```
-skyard run <p> [-p task] [--session id]    start or resume a session
+skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest (-c) or a given one (-s)
 skyard runs / status / logs / wait         follow runs
 skyard sessions / branches / diff / log    look at the work
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
@@ -320,7 +320,20 @@ skyard env / auth / config                 variables, logins, settings
 skyard doctor                              check the host
 ```
 
-`skyard <command> --help` shows the details.
+`skyard <command> --help` shows the details. Common short options:
+
+| Short | Long | Commands |
+|---|---|---|
+| `-c` | `--continue` | `run` |
+| `-s` | `--session` | `run`, `log`; `--service` in `app-logs` |
+| `-m` | `--model` | `run`, `rebase` |
+| `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
+| `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
+| `-a` | `--all`, `--all-commits` | `runs`, `log` |
+| `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune` |
+| `-t` | `--timeout` | `wait` |
+
+Options are never abbreviated: `--purge` has to be typed out.
 
 ## Tests
 
