@@ -67,11 +67,14 @@ When the user wants a new project:
    dashes).
 2. `skyard request init <name> --from https://github.com/<owner>/<repo>`, or
    `skyard request init <name> --empty`. Both need the user's approval (see
-   Approvals); tell them a push is on its way.
-3. Once the approval notification reports it done, start the first task with
-   `skyard run <name> -p -`. For an empty project, that's the user's description
-   of what to build.
-4. When the user wants it online, `skyard deploy-setup <name>` (see Deploying).
+   Approvals).
+3. If the user also described what to build, wait for the approval as described
+   under "Steps after an approval", then start that task with
+   `skyard run <name> -p -`. If they want the app online ("and deploy it"), say
+   so in the task: the agent then also writes deploy.toml and .env.example, and
+   when the run ends with commits, a preview deploys by itself.
+4. For an existing project that isn't deployable yet: `skyard deploy-setup <name>`
+   (see Deploying).
 
 ## When a run finishes
 
@@ -198,6 +201,24 @@ The user approves in one of two ways:
   user has to run `skyard otp-unlock` on the host. "expired": request again if
   the user still wants it.
 - If the user changes their mind: `skyard reject <request>`.
+
+### Steps after an approval
+
+You are not told when the user approves. So when something should happen only
+after an approval (e.g. "create the project, then build the app"):
+
+1. Request it, and tell the user: "Please approve in the ntfy app; I'll continue
+   as soon as it's through." While you wait, you can't receive a code in this
+   chat.
+2. `skyard wait <request> --timeout 120`. Exit code 124 means it is still
+   waiting: run it again. Keep going until it returns, which is at most
+   `approval_minutes` after the push, unless other requests are ahead of it.
+3. Exit code 0: it was approved and carried out; now do the next step. Anything
+   else (rejected, expired, failed): stop and tell the user what happened.
+   Never do the next step without exit code 0.
+
+For an approved prod deploy, `skyard wait <request>` returns once the deploy
+has started and prints its ID; `skyard wait <deploy>` then waits for the deploy.
 - Prod is public unless the user added logins: `skyard auth <project> prod list`
   shows the user names. Logins are changed only by the user on the host.
 - Variables and passwords never go through you, approval or not: the user sets
