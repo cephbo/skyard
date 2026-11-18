@@ -182,6 +182,9 @@ if [ -n "$ROUTER_DIR" ]; then
 fi
 
 # --- Done ------------------------------------------------------------------------------
+# A new host has the current layout: later updates start from here (see update.sh).
+"$REPO/update.sh" --mark-current
+
 say "Check"
 /opt/skyard/bin/skyard doctor || true
 cat <<EOF
