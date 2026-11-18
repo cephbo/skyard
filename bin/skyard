@@ -150,6 +150,10 @@ github_env = "/etc/skyard/secrets/github.env"
 # [notify.deploys]             # optional: without it, deploy events go to the runs route
 # url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
 # secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+#
+# [notify.approvals]           # optional: approval results (fields: title, status, request, message)
+# url = "http://127.0.0.1:8644/webhooks/skyard-approvals"
+# secret_file = "/etc/skyard/secrets/hermes-approvals.secret"
 """
 
 PROJECT_TEMPLATE = """\
@@ -944,11 +948,12 @@ def notify_routes(cfg):
     n = cfg.get("notify") or {}
     routes = {}
     for name, old_url, old_secret in (("runs", "url", "secret_file"),
-                                      ("deploys", "deploy_url", "deploy_secret_file")):
+                                      ("deploys", "deploy_url", "deploy_secret_file"),
+                                      ("approvals", None, None)):
         r = n.get(name) if isinstance(n.get(name), dict) else {}
-        url = r.get("url") or n.get(old_url)
+        url = r.get("url") or (n.get(old_url) if old_url else None)
         if url:
-            routes[name] = {"url": url, "secret_file": r.get("secret_file") or n.get(old_secret, ""),
+            routes[name] = {"url": url, "secret_file": r.get("secret_file") or (n.get(old_secret, "") if old_secret else ""),
                             "where": f"notify.{name}" if r.get("url") else "notify (old flat keys)"}
     return routes
 
@@ -956,7 +961,7 @@ def notify_routes(cfg):
 def notify(cfg, payload, kind="run"):
     """POST a signed event to the configured webhook. Returns (ok, info), or (None, None) if off."""
     routes = notify_routes(cfg)
-    route = (routes.get("deploys") if kind == "deploy" else None) or routes.get("runs")
+    route = routes.get({"deploy": "deploys", "approval": "approvals"}.get(kind, "")) or routes.get("runs")
     if not route:
         return None, None
     url = route["url"]
@@ -2034,15 +2039,16 @@ def cmd_notify_test(a):
     failed = False
     if not routes.get("runs"):
         print("runs     (no [notify.runs] in skyard.toml: webhooks off)")
-    for name, kind in (("runs", "run"), ("deploys", "deploy")):
+    for name, kind in (("runs", "run"), ("deploys", "deploy"), ("approvals", "approval")):
         if name not in routes:
             continue
         ok, info = notify(cfg, {**payload, "route": name}, kind)
         audit("notify_test", route=name, ok=ok, info=info)
         print(f"{name:8} {'OK' if ok else 'FAILED'}: {info}")
         failed |= not ok
-    if routes.get("runs") and "deploys" not in routes:
-        print("deploys  (no [notify.deploys]: deploy events use the runs route)")
+    for name in ("deploys", "approvals"):
+        if routes.get("runs") and name not in routes:
+            print(f"{name:8} (no [notify.{name}]: these events use the runs route)")
     # The prod approval push goes straight to your phone via ntfy (not through Hermes).
     if os.path.isfile(cfg["approval_ntfy_env"]):
         where = f"{cfg['approval_ntfy_url'].rstrip('/')}/{cfg['approval_ntfy_topic']}"
@@ -3684,12 +3690,14 @@ def queue_lock():
 
 def request_finished(cfg, req):
     """Tell Hermes how a request ended (webhook), like a run or deploy."""
-    payload = {"event": "approval_finished", "run": req["id"], "project": req.get("project") or "",
-               "session": "", "branch": "", "status": req["status"], "ahead": 0,
-               "task": req.get("title") or "", "message": (req.get("result") or "")[-1500:],
-               "pr_url": "", "warning": "", "request": req["id"], "kind": req.get("kind"),
-               "started": req.get("created"), "ended": now()}
-    ok, info = notify(cfg, payload, "deploy" if req.get("kind") in ("deploy", "rollback") else "run")
+    payload = {"event": "approval_finished", "request": req["id"], "kind": req.get("kind"),
+               "title": req.get("title") or "", "project": req.get("project") or "",
+               "status": req["status"], "message": (req.get("result") or "")[-1500:],
+               "created": req.get("created"), "ended": now(),
+               # the fields of a run notification, for a route that only has that template
+               "run": req["id"], "session": "", "branch": "", "ahead": 0, "task": req.get("title") or "",
+               "pr_url": "", "warning": "", "started": req.get("created")}
+    ok, info = notify(cfg, payload, "approval")
     if ok is not None:
         audit("notify", request=req["id"], ok=ok, info=info)
 
