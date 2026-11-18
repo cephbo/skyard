@@ -58,3 +58,38 @@ print("warnings:", w)
 sh(f"git checkout -q agent/{s} 2>/dev/null; git stash -u -q; git checkout -q agent/{s}", ws)
 w = []
 print("back on branch, nothing new -> ahead:", A.export_branch("app", s, meta, cfg, w), "| warnings:", w)
+
+print("--- notify routes: [notify.runs] and [notify.deploys]")
+import http.server, threading
+paths = []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"])); paths.append(self.path)
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+open(f"{R}/runs.secret", "w").write("a"); open(f"{R}/deploys.secret", "w").write("b")
+base = f"http://127.0.0.1:{srv.server_port}/webhooks"
+cfg2 = {"notify": {"runs": {"url": f"{base}/skyard-runs", "secret_file": f"{R}/runs.secret"},
+                   "deploys": {"url": f"{base}/skyard-deploys", "secret_file": f"{R}/deploys.secret"}}}
+print(A.notify(cfg2, {"event": "x"}, "run")[0], A.notify(cfg2, {"event": "x"}, "deploy")[0], paths)
+paths.clear(); del cfg2["notify"]["deploys"]
+A.notify(cfg2, {"event": "x"}, "deploy"); print("deploy without [notify.deploys] ->", paths)
+
+print("--- notify-test: approval push via ntfy")
+codes = [403, 200]; pushed = []
+class N(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"])); pushed.append((self.path, self.headers["Authorization"]))
+        self.send_response(codes.pop(0)); self.end_headers()
+    def log_message(self, *a): pass
+ns_srv = http.server.HTTPServer(("127.0.0.1", 0), N); threading.Thread(target=ns_srv.serve_forever, daemon=True).start()
+open(f"{A.ETC}/secrets/ntfy.env", "w").write("NTFY_TOKEN=tk_test\n")
+with open(A.GLOBAL_CONFIG, "a") as f:
+    f.write(f'approval_ntfy_url = "http://127.0.0.1:{ns_srv.server_port}"\napproval_ntfy_env = "{A.ETC}/secrets/ntfy.env"\n')
+for _ in range(2):
+    try:
+        A.cmd_notify_test(ns())
+    except SystemExit as e:
+        print("exit", e.code)
+print(pushed)

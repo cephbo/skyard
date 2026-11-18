@@ -30,7 +30,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1877,9 +1877,9 @@ def cmd_notify_test(a):
                "message": "If you can read this in Telegram, notifications work.",
                "started": now(), "ended": now()}
     routes = notify_routes(cfg)
-    if not routes.get("runs"):
-        die(f"no [notify.runs] url configured in {GLOBAL_CONFIG}")
     failed = False
+    if not routes.get("runs"):
+        print("runs     (no [notify.runs] in skyard.toml: webhooks off)")
     for name, kind in (("runs", "run"), ("deploys", "deploy")):
         if name not in routes:
             continue
@@ -1887,8 +1887,18 @@ def cmd_notify_test(a):
         audit("notify_test", route=name, ok=ok, info=info)
         print(f"{name:8} {'OK' if ok else 'FAILED'}: {info}")
         failed |= not ok
-    if "deploys" not in routes:
+    if routes.get("runs") and "deploys" not in routes:
         print("deploys  (no [notify.deploys]: deploy events use the runs route)")
+    # The prod approval push goes straight to your phone via ntfy (not through Hermes).
+    if os.path.isfile(cfg["approval_ntfy_env"]):
+        where = f"{cfg['approval_ntfy_url'].rstrip('/')}/{cfg['approval_ntfy_topic']}"
+        err = ntfy_push(cfg, "skyard test", "If this arrives on your phone, prod approval pushes work.",
+                        priority="default", tags="white_check_mark")
+        audit("notify_test", route="approvals", ok=not err, info=err or where)
+        print(f"approvals {'FAILED: ' + err if err else 'OK: sent to ' + where + ' (check your phone)'}")
+        failed |= bool(err)
+    else:
+        print(f"approvals (no {cfg['approval_ntfy_env']}: prod approval pushes off)")
     sys.exit(1 if failed else 0)
 
 
@@ -3373,6 +3383,9 @@ def ntfy_push(cfg, title, body, click=None, priority="high", tags="rocket"):
         with urllib.request.urlopen(req, timeout=15):
             return None
     except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return (f"ntfy answered HTTP {e.code}: the token's user may not publish to "
+                    f"'{cfg['approval_ntfy_topic']}' (check: ntfy access)")
         return f"ntfy answered HTTP {e.code}"
     except (urllib.error.URLError, OSError) as e:
         return f"ntfy not reachable: {e}"
@@ -3741,10 +3754,11 @@ def main():
     s.add_argument("--fix", action="store_true", help="mark stale runs as failed")
     s.set_defaults(fn=cmd_doctor)
 
-    s = sub.add_parser("notify-test", help="send a test event to each configured webhook route",
+    s = sub.add_parser("notify-test", help="test every notification channel: webhooks and the approval push",
                        description="Sends a test event to [notify.runs] and, if configured, [notify.deploys] "
-                                   "in skyard.toml. Each table has url and secret_file; without "
-                                   "[notify.deploys], deploy events use the runs route.")
+                                   "in skyard.toml (each with url and secret_file; without [notify.deploys], "
+                                   "deploy events use the runs route), and a test push to the ntfy topic for "
+                                   "prod approvals (approval_ntfy_topic).")
     s.set_defaults(fn=cmd_notify_test)
 
     s = sub.add_parser("deploy", help="deploy to staging or a preview; prod asks for approval")
