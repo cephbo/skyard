@@ -11,7 +11,7 @@
 #      `skyard setup` and `skyard router-sync` after a CLI change, restarting Hermes after a skill change
 #   3. runs new one-time steps from migrations/ (see migrations/README.md), each only once
 #   4. tells you about changed templates it never touches itself (host.nft, the Caddy and Hermes
-#      compose files, the laptop wrapper), with the command to see the diff
+#      compose files, the workstation wrapper), with the command to see the diff
 #   5. records what it applied in /var/lib/skyard/update-state.json and runs `skyard doctor`
 #
 # It stops at the first error; fix the cause and run it again.
@@ -75,7 +75,7 @@ TEMPLATES=(
   "caddy/Caddyfile|<router_dir>/caddy/Caddyfile|merge into the router's Caddyfile, then reload the router"
   "caddy/compose.yml|<router_dir>/compose.yml|merge into the router's compose file, then: docker compose up -d"
   "hermes/compose.yml|Hermes' compose file|merge into Hermes' compose file, then: docker compose up -d"
-  "laptop/skyard|~/bin/skyard on your laptop|copy it to your laptop"
+  "workstation/skyard|~/bin/skyard on your workstation|copy it to your workstation"
 )
 
 # --- State of the last update -------------------------------------------------------------
