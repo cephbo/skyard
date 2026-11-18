@@ -30,7 +30,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -138,12 +138,15 @@ github_env = "/etc/skyard/secrets/github.env"
 # build = "python:3.12-slim"
 # run = "python:3.12-slim"
 
-# Notify Hermes when a headless run ends (signed webhook, see `skyard notify-test`)
-# [notify]
+# Tell Hermes when a run or deploy ends: signed webhooks, one route per kind of event.
+# Each route in Hermes has its own secret. Test with `skyard notify-test`.
+# [notify.runs]
 # url = "http://127.0.0.1:8644/webhooks/skyard-runs"
-# secret_file = "/etc/skyard/secrets/hermes-webhook.secret"
-# deploy_url = "http://127.0.0.1:8644/webhooks/skyard-deploys"      # optional, own template
-# deploy_secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+# secret_file = "/etc/skyard/secrets/hermes-runs.secret"
+#
+# [notify.deploys]             # optional: without it, deploy events go to the runs route
+# url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
+# secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
 """
 
 PROJECT_TEMPLATE = """\
@@ -877,18 +880,34 @@ def run_payload(rec):
             "started": rec["started"], "ended": rec["ended"]}
 
 
+def notify_routes(cfg):
+    """Webhook routes from [notify.runs] and [notify.deploys] -> {"runs": {...}, "deploys": {...}}.
+    Deploy events go to the runs route when there is no [notify.deploys].
+    The flat keys of 0.7 and earlier (url, secret_file, deploy_url, deploy_secret_file) still work."""
+    n = cfg.get("notify") or {}
+    routes = {}
+    for name, old_url, old_secret in (("runs", "url", "secret_file"),
+                                      ("deploys", "deploy_url", "deploy_secret_file")):
+        r = n.get(name) if isinstance(n.get(name), dict) else {}
+        url = r.get("url") or n.get(old_url)
+        if url:
+            routes[name] = {"url": url, "secret_file": r.get("secret_file") or n.get(old_secret, ""),
+                            "where": f"notify.{name}" if r.get("url") else "notify (old flat keys)"}
+    return routes
+
+
 def notify(cfg, payload, kind="run"):
     """POST a signed event to the configured webhook. Returns (ok, info), or (None, None) if off."""
-    n = cfg.get("notify") or {}
-    url = (n.get("deploy_url") if kind == "deploy" else None) or n.get("url")
-    if not url:
+    routes = notify_routes(cfg)
+    route = (routes.get("deploys") if kind == "deploy" else None) or routes.get("runs")
+    if not route:
         return None, None
-    key = "deploy_secret_file" if kind == "deploy" and n.get("deploy_url") else "secret_file"
+    url = route["url"]
     try:
-        with open(n[key], encoding="utf-8") as f:
+        with open(route["secret_file"], encoding="utf-8") as f:
             secret = f.read().strip()
-    except (KeyError, OSError) as e:
-        return False, f"cannot read notify.{key}: {e}"
+    except OSError as e:
+        return False, f"cannot read the secret_file of {route['where']}: {e}"
     body = json.dumps(payload, ensure_ascii=False).encode()
     ts = str(int(time.time()))
     sig = hmac.new(secret.encode(), ts.encode() + b"." + body, hashlib.sha256).hexdigest()
@@ -1857,12 +1876,20 @@ def cmd_notify_test(a):
                "task": "Webhook test from `skyard notify-test`",
                "message": "If you can read this in Telegram, notifications work.",
                "started": now(), "ended": now()}
-    ok, info = notify(cfg, payload)
-    if ok is None:
-        die(f"no [notify] url configured in {GLOBAL_CONFIG}")
-    audit("notify_test", ok=ok, info=info)
-    print(f"{'OK' if ok else 'FAILED'}: {info}")
-    sys.exit(0 if ok else 1)
+    routes = notify_routes(cfg)
+    if not routes.get("runs"):
+        die(f"no [notify.runs] url configured in {GLOBAL_CONFIG}")
+    failed = False
+    for name, kind in (("runs", "run"), ("deploys", "deploy")):
+        if name not in routes:
+            continue
+        ok, info = notify(cfg, {**payload, "route": name}, kind)
+        audit("notify_test", route=name, ok=ok, info=info)
+        print(f"{name:8} {'OK' if ok else 'FAILED'}: {info}")
+        failed |= not ok
+    if "deploys" not in routes:
+        print("deploys  (no [notify.deploys]: deploy events use the runs route)")
+    sys.exit(1 if failed else 0)
 
 
 def cmd_doctor(a):
@@ -2004,17 +2031,22 @@ def cmd_doctor(a):
     else:
         warn("deploys off (no app_domain in skyard.toml)")
 
-    n = cfg.get("notify") or {}
-    if n.get("url"):
-        base = n["url"].split("/webhooks/")[0]
+    routes = notify_routes(cfg)
+    if routes.get("runs"):
+        base = routes["runs"]["url"].split("/webhooks/")[0]
         try:
             with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
                 check(r.status == 200, f"webhook receiver {base} healthy")
         except (urllib.error.URLError, OSError) as e:
             check(False, f"webhook receiver {base} reachable", str(e))
-        check(os.path.isfile(n.get("secret_file", "")), "webhook secret file exists")
+        for name, r in routes.items():
+            check(os.path.isfile(r["secret_file"]), f"[notify.{name}] secret file exists",
+                  f"secret_file = {r['secret_file']!r}")
+        if any(r["where"].startswith("notify (old") for r in routes.values()):
+            warn("[notify] uses the old flat keys (still work); new layout: [notify.runs] url + secret_file, "
+                 "optional [notify.deploys] url + secret_file")
     else:
-        warn("notifications off (no [notify] in skyard.toml)")
+        warn("notifications off (no [notify.runs] in skyard.toml)")
 
     print(f"\n{'All good.' if not problems else f'{problems} problem(s).'}")
     sys.exit(1 if problems else 0)
@@ -3709,7 +3741,10 @@ def main():
     s.add_argument("--fix", action="store_true", help="mark stale runs as failed")
     s.set_defaults(fn=cmd_doctor)
 
-    s = sub.add_parser("notify-test", help="send a test event to the configured webhook")
+    s = sub.add_parser("notify-test", help="send a test event to each configured webhook route",
+                       description="Sends a test event to [notify.runs] and, if configured, [notify.deploys] "
+                                   "in skyard.toml. Each table has url and secret_file; without "
+                                   "[notify.deploys], deploy events use the runs route.")
     s.set_defaults(fn=cmd_notify_test)
 
     s = sub.add_parser("deploy", help="deploy to staging or a preview; prod asks for approval")

@@ -123,8 +123,20 @@ sudo SKYARD_HERMES_PUBKEY="$(docker exec hermes cat /opt/data/.ssh/skyard_ed2551
 
 If sshd has an `AllowUsers` line, add `hermes` to it.
 
-For results in Telegram, create a webhook route `skyard-runs` in Hermes, and optionally
-`skyard-deploys`. Then set `[notify]` in `skyard.toml` and run `skyard notify-test`.
+For results in Telegram, create a webhook route `skyard-runs` in Hermes, and optionally a second
+one, `skyard-deploys`, for deploy events. Each route has its own secret. In `skyard.toml`:
+
+```toml
+[notify.runs]
+url = "http://127.0.0.1:8644/webhooks/skyard-runs"
+secret_file = "/etc/skyard/secrets/hermes-runs.secret"
+
+[notify.deploys]             # optional: without it, deploy events go to the runs route
+url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
+secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+```
+
+Then run `skyard notify-test`, which tests each configured route.
 
 ### Laptop
 
@@ -154,7 +166,7 @@ sudo ./migrate-from-agents.sh --apply    # migrate; apps are down for a few minu
 - It stops at the first error. Fix the cause and run it again; finished steps are skipped.
 - **Apps that fail to come back up** are listed at the end, and their old containers are kept.
   `docker start` on those containers brings back the old version.
-- **The ntfy topic** stays `skyard-approvals`, so your phone keeps working. The script pins it in
+- **The ntfy topic** stays `agents-approvals`, so your phone keeps working. The script pins it in
   `skyard.toml`.
 - **Hermes' webhook routes** stay `pi-runs` and `pi-deploys`. Rename them whenever you like.
 
