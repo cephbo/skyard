@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.10.0"
+VERSION = "0.10.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1011,6 +1011,21 @@ def fix_repo_perms(path, gid):
                 os.chmod(p, (os.lstat(p).st_mode | 0o660) & 0o770)
 
 
+def create_empty_repo(gd, branch, cfg):
+    """A new bare repo whose branch has one empty commit, so sessions have a base to start from."""
+    if not BRANCH_RE.match(branch):
+        die(f"invalid branch name {branch!r}")
+    r = subprocess.run(["git", "init", "-q", "--bare", "-b", branch, gd], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"git init failed: {r.stderr.strip()}")
+    env = git_identity_env(cfg)
+    tree = subprocess.run(["git", "--git-dir", gd, "mktree"], input="", capture_output=True, text=True,
+                          env=env, check=True).stdout.strip()
+    commit = subprocess.run(["git", "--git-dir", gd, "commit-tree", tree, "-m", "Start of the project"],
+                            capture_output=True, text=True, env=env, check=True).stdout.strip()
+    git(gd, "update-ref", f"refs/heads/{branch}", commit)
+
+
 def clone_bare(src, dest):
     """Clone as the invoking user (their keys and credentials), then move into place."""
     user = os.environ.get("SUDO_USER")
@@ -1077,12 +1092,16 @@ def cmd_init(a):
     os.chmod(GIT_ROOT, 0o750)
 
     upstream = ""
-    if a.source:
+    if getattr(a, "empty", False):
+        if os.path.exists(gd):
+            die(f"{gd} already exists; drop --empty to adopt it")
+        create_empty_repo(gd, a.branch or "main", load_config())
+    elif a.source:
         if os.path.exists(gd):
             die(f"{gd} already exists; drop --from to adopt it")
         upstream = clone_bare(a.source, gd)
     elif not os.path.isdir(gd):
-        die(f"{gd} does not exist; pass --from <path or URL>")
+        die(f"{gd} does not exist; pass --from <path or URL>, or --empty to start from scratch")
 
     if git(gd, "rev-parse", "--is-bare-repository", check=False).stdout.strip() != "true":
         die(f"{gd} is not a bare git repository")
@@ -3779,9 +3798,13 @@ def validate_command(argv):
             die("project names use lowercase letters, digits and dashes")
         if os.path.isdir(proj_etc(ns.name)):
             die(f"project '{ns.name}' already exists")
-        if not ns.source or not GITHUB_URL_RE.match(ns.source):
-            die("init can only be requested with --from https://github.com/<owner>/<repo>")
-        out = ["init", ns.name, "--from", ns.source]
+        if ns.empty:
+            out = ["init", ns.name, "--empty"]
+        elif ns.source and GITHUB_URL_RE.match(ns.source):
+            out = ["init", ns.name, "--from", ns.source]
+        else:
+            die("init can be requested with --from https://github.com/<owner>/<repo>, or --empty "
+                "for a new project from scratch")
         if ns.branch:
             if not BRANCH_RE.match(ns.branch):
                 die("that doesn't look like a branch name")
@@ -4446,9 +4469,11 @@ def build_parser():
     p.add_argument("--version", action="version", version=f"skyard {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
-    s = sub.add_parser("init", help="register a project")
+    s = sub.add_parser("init", help="register a project: from a repo (--from), or new and empty (--empty)")
     s.add_argument("name")
-    s.add_argument("--from", dest="source", metavar="SRC", help="local path or git URL to clone")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--from", dest="source", metavar="SRC", help="local path or git URL to clone")
+    g.add_argument("--empty", action="store_true", help="start from scratch: a new repo with an empty first commit")
     s.add_argument("--branch", help="base branch (default: the repo's HEAD)")
     s.set_defaults(fn=cmd_init)
 
