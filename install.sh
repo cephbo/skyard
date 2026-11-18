@@ -33,7 +33,7 @@ trap 'die "install.sh stopped at line $LINENO. Fix the problem and run it again;
 command -v pacman >/dev/null || die "this script is for Arch Linux (pacman not found)"
 [ -f "$REPO/bin/skyard" ] || die "run it from the skyard repo (bin/skyard not found next to install.sh)"
 if [ -d /opt/agents ] || [ -d /etc/agents ]; then
-  die "found the old 'agents' setup. Migrate it instead: sudo ./migrate-from-agents.sh"
+  die "found an old 'agents' setup (/opt/agents or /etc/agents); this installer only sets up new hosts"
 fi
 
 # --- 1. Packages ---------------------------------------------------------------

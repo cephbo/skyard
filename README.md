@@ -40,7 +40,6 @@ hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.ym
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 laptop/skyard                    wrapper for your laptop
 install.sh                       set up a host from scratch (Arch Linux)
-migrate-from-agents.sh           move an existing "agents" setup to skyard
 tests/                           scenario scripts with a fake docker (tests/run.sh)
 ```
 
@@ -143,36 +142,6 @@ Then run `skyard notify-test`, which tests each configured route.
 Copy `laptop/skyard` into your `PATH`. It runs `skyard` on the host over SSH (host `skynet`, or
 `SKYARD_SSH`). It requests a terminal only when you're at one, so `cat task.md | skyard run myapp -p -`
 works too.
-
-## Migrating from "agents"
-
-`migrate-from-agents.sh` renames an existing setup in place. It covers:
-- the directories, configs and state files
-- the git group, the sudo rule and Hermes' `authorized_keys`
-- the network, the systemd units and the firewall chains
-- `host.nft`, the router files, the Caddyfile and the router's compose file
-- the apps' data volumes (copied; the old ones are kept)
-- the running apps, started again under the new names
-- Hermes' compose file and SSH key
-
-```zsh
-cd ~/skyard
-sudo ./migrate-from-agents.sh            # dry run: checks, then lists every step
-sudo ./migrate-from-agents.sh --apply    # migrate; apps are down for a few minutes
-```
-
-- Before you start, wait for running runs and deploys to finish; the script refuses otherwise.
-- It backs up configs and state to `/root/skyard-migration-<time>.tar.gz` first.
-- It stops at the first error. Fix the cause and run it again; finished steps are skipped.
-- **Apps that fail to come back up** are listed at the end, and their old containers are kept.
-  `docker start` on those containers brings back the old version.
-- **The ntfy topic** stays `agents-approvals`, so your phone keeps working. The script pins it in
-  `skyard.toml`.
-- **Hermes' webhook routes** stay `pi-runs` and `pi-deploys`. Rename them whenever you like.
-
-Afterwards:
-- Replace your laptop wrapper with `laptop/skyard`.
-- Remove the old data volumes once the apps look right (the script prints the command).
 
 ## Updating
 
