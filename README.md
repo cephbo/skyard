@@ -236,7 +236,17 @@ Keep a console (libvirt or IPMI) at hand the first time. After later edits:
    With `skyard env <project> inherit on`, staging and previews use the prod values, plus their
    own overrides.
 
-The agents learn the `deploy.toml` format from their house rules, which skyard adds to every run.
+Each project needs a `deploy.toml`, which describes its services. The agents know the format from
+their house rules, which skyard adds to every run. To have one written for a project:
+
+```zsh
+skyard deploy-setup myapp         # an agent writes deploy.toml and .env.example, in a new session
+skyard wait <run>                 # when it commits, the preview deploys by itself
+skyard merge myapp <session>      # once the preview works; staging follows
+```
+
+When the project changes later (a new service, a different build), `skyard deploy-setup myapp
+--refresh` lets the agent check the file against the code.
 
 ### Hermes
 
@@ -312,6 +322,7 @@ skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest
 skyard runs / status / logs / wait         follow runs
 skyard sessions / branches / diff / log    look at the work
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
+skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
 skyard approve <request> <code>            approve prod with your authenticator
 skyard apps / app-logs / rollback          deployed apps
@@ -326,7 +337,7 @@ skyard doctor                              check the host
 |---|---|---|
 | `-c` | `--continue` | `run` |
 | `-s` | `--session` | `run`, `log`; `--service` in `app-logs` |
-| `-m` | `--model` | `run`, `rebase` |
+| `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
 | `-a` | `--all`, `--all-commits` | `runs`, `log` |

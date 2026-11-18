@@ -181,6 +181,47 @@ AGENTS_MD_TEMPLATE = """\
   to test it.
 """
 
+DEPLOY_SETUP_PROMPT = """\
+Make this project deployable with skyard.
+
+1. Look at the project: which parts it has (frontend, backend API, workers),
+   their language and framework, how each one is built and started, and which
+   environment variables it reads.
+2. Write deploy.toml in the repository root, following the deploy section of
+   your house rules exactly: one service per part, a runtime from the allowed
+   list, build and start commands, the output folder of static sites, a health
+   path for HTTP services, and the /api convention when a frontend and an API
+   share a domain.
+3. Write .env.example in the repository root, listing every environment variable
+   the app needs at runtime: one NAME= per line with a short comment above it,
+   never with real values. Leave it out if the app reads no variables.
+4. Change the app's code only where deploying requires it, for example listening
+   on $PORT, reading settings from the environment, or building into the output
+   folder. Keep these changes small and list each one in your summary.
+5. Don't add Dockerfiles, CI workflows or other deployment files: skyard only
+   reads deploy.toml.
+6. Commit with a message starting with "Add deploy.toml".
+
+If the code leaves something open that matters for deploying (for example which
+of two apps is the real one, or a service that needs a database skyard cannot
+provide), stop with BLOCKED instead of guessing.
+"""
+
+DEPLOY_REFRESH_PROMPT = """\
+Check that deploy.toml still matches this project, and update it if not.
+
+Compare it with the code: new or removed parts (frontend, API, workers), changed
+build or start commands, ports, output folders and health paths, and runtimes.
+Follow the deploy section of your house rules exactly. Also bring .env.example up
+to date with every environment variable the app reads at runtime (names and a
+short comment, never real values).
+
+Change the app's code only where deploying requires it, and list each such change
+in your summary. If nothing needs to change, say so and make no commit. Otherwise
+commit with a message starting with "Update deploy.toml".
+If the code leaves something open that matters for deploying, stop with BLOCKED.
+"""
+
 REBASE_PROMPT = (
     "Rebase your branch onto upstream/{base}: run `git rebase upstream/{base}`, "
     "resolve all conflicts so that both sides' intentions are kept, run the "
@@ -708,8 +749,9 @@ def pi_container_args(cfg, name, session, run_id, interactive):
     return args + [cfg["image"]]
 
 
-def start_run(name, session_mode, prompt, model_override=None, allow_stale=False):
-    """session_mode: None (new), "continue", or a session ID."""
+def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None):
+    """session_mode: None (new), "continue", or a session ID.
+    purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup")."""
     cfg = load_config(name)
     model = model_override or cfg["model"]
     interactive = prompt is None
@@ -742,9 +784,11 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
            "prompt": prompt, "resumed": resume, "status": "running",
            "started": now(), "ended": None, "exit_code": None,
            "ahead": None, "message": None, "actor": actor()}
+    if purpose:
+        rec["purpose"] = purpose
     write_json(run_path(run_id), rec)
     audit("run_start", project=name, session=session, run=run_id, mode=rec["mode"],
-          model=model, prompt=prompt)
+          model=model, prompt=prompt, purpose=purpose)
 
     refresh_upstream(name, session, meta, cfg)
     prepare_pi_dir(name, session, meta)
@@ -848,6 +892,12 @@ def finish_run(run_id, rc, timed_out, output):
             rec["pr_url"] = pr["url"]
         else:
             warnings.append(f"{err}; publish later with: skyard sync {name} {session}")
+    manifest_problem = None
+    if rec.get("purpose") == "deploy-setup" and ahead is not None:
+        manifest_problem = check_branch_manifest(name, meta["branch"], cfg)
+        if manifest_problem:
+            warnings.append(f"deploy.toml: {manifest_problem} (no preview; ask the agent to fix it: "
+                            f"skyard run {name} -s {session} -p \"...\")")
     rec["warning"] = "; ".join(warnings) or None
     write_json(run_path(run_id), rec)
     meta.update({"last_used": now(), "runs": meta["runs"] + 1, "last_run": run_id})
@@ -860,7 +910,7 @@ def finish_run(run_id, rc, timed_out, output):
             rec["notified"] = ok
             write_json(run_path(run_id), rec)
             audit("notify", project=name, run=run_id, ok=ok, info=info)
-    if ahead and rec["mode"] == "headless":
+    if ahead and rec["mode"] == "headless" and not manifest_problem:
         try:
             maybe_deploy(name, f"preview-{session}")
         except (DeployError, OSError) as e:
@@ -1376,6 +1426,51 @@ def after_merge(name, session):
             print(f"Deploying the new {load_config(name)['branch']} to staging: skyard status {rec['run']}")
     except (DeployError, OSError) as e:
         print(f"skyard: warning: {e}", file=sys.stderr)
+
+
+def check_branch_manifest(name, branch, cfg):
+    """None if the branch has a valid deploy.toml, else what is wrong with it."""
+    r = git(gitdir(name), "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
+    if r.returncode != 0:
+        return f"branch {branch} not found"
+    text = repo_file(name, r.stdout.strip(), "deploy.toml")
+    if text is None:
+        return "the agent did not create one"
+    try:
+        parse_manifest(text, cfg)
+    except DeployError as e:
+        lines = [l.strip(" -") for l in str(e).splitlines()]
+        return "; ".join(l for l in lines if l and l != "deploy.toml has problems:")
+    return None
+
+
+def cmd_deploy_setup(a):
+    """Start an agent run that writes deploy.toml (and .env.example) for the project."""
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    sync_base(a.name, cfg)
+    r = git(gitdir(a.name), "rev-parse", "--verify", "-q", f"refs/heads/{cfg['branch']}", check=False)
+    exists = r.returncode == 0 and repo_file(a.name, r.stdout.strip(), "deploy.toml") is not None
+    if exists and not a.refresh:
+        die(f"{cfg['branch']} already has a deploy.toml. To have the agent check it against the "
+            f"current code: skyard deploy-setup {a.name} --refresh")
+    if not exists and a.refresh:
+        die(f"{cfg['branch']} has no deploy.toml yet; leave out --refresh")
+    prompt = DEPLOY_REFRESH_PROMPT if a.refresh else DEPLOY_SETUP_PROMPT
+    rec = start_run(a.name, None, prompt, a.model, purpose="deploy-setup")
+    if a.json:
+        print(json.dumps({"run": rec["run"], "project": a.name, "session": rec["session"]}))
+        return
+    preview = cfg.get("auto_preview") and cfg.get("app_domain")
+    print(f"Started run {rec['run']} in session {rec['session']}: the agent "
+          f"{'checks' if a.refresh else 'writes'} deploy.toml.")
+    print(f"Follow it with: skyard wait {rec['run']}")
+    if preview:
+        print("When it commits, the preview deploys by itself; that is the real test. Then: "
+              f"skyard merge {a.name} {rec['session']}")
+    else:
+        print(f"Then deploy a preview to test it: skyard deploy {a.name} {rec['session']}")
 
 
 def cmd_rebase(a):
@@ -2737,8 +2832,8 @@ def run_deploy(rec, say, stopped):
         say(f"deploying {ref[11:]} at {commit[:12]} to {inst}")
         text = repo_file(name, commit, "deploy.toml")
         if text is None:
-            raise DeployError("the repo has no deploy.toml; ask the agent to create one "
-                              "(it knows the format from its house rules)")
+            raise DeployError(f"the repo has no deploy.toml; let the agent write one: "
+                              f"skyard deploy-setup {name}")
         services = parse_manifest(text, cfg)
         missing = sorted(required_env(name, commit, services) - set(effective_env(name, envname)))
         if missing:
@@ -3767,6 +3862,17 @@ def main():
     s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_deploy)
+
+    s = sub.add_parser("deploy-setup", help="let an agent write deploy.toml for a project (a headless run)",
+                       description="Starts a headless run in a new session: the agent looks at the project and "
+                                   "writes deploy.toml and .env.example, following the deploy rules. Like any "
+                                   "headless run with commits, it deploys a preview, which tests the result.")
+    s.add_argument("name")
+    s.add_argument("--refresh", action="store_true",
+                   help="the project already has one: let the agent check it against the current code")
+    s.add_argument("-m", "--model", help="override the model for this run")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_deploy_setup)
 
     s = sub.add_parser("setup", help="create directories, group and global config (used by install.sh)")
     s.set_defaults(fn=cmd_setup)
