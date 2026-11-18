@@ -1,0 +1,13 @@
+[Unit]
+Description=skyard: approve requests by replying with a code in the ntfy topic
+Documentation=file:///opt/skyard/bin/skyard
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/skyard/bin/skyard approvals-listen
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
