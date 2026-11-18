@@ -308,6 +308,17 @@ url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
 secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
 ```
 
+Approval results (a command carried out, a request rejected or expired) can get a third route,
+`[notify.approvals]`, with a template that fits them. Otherwise they use the runs route. Its
+payload has `title`, `status`, `request`, `project` and `message` (the command's output), for
+example:
+
+```
+🔐 {title}: {status}
+
+{message}
+```
+
 Then run `skyard notify-test`, which tests each configured route.
 
 ### Workstation

@@ -157,3 +157,20 @@ A.utcnow = lambda: real_now() + dt.timedelta(minutes=20)
 print("expired -> exit", wait(rid))
 A.utcnow = real_now
 print("a run ID still works:", wait("abcdef12"))
+
+print("--- approval results: own fields, own route if configured")
+HOOKS = []
+class W(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        HOOKS.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+ws = http.server.HTTPServer(("127.0.0.1", 0), W); threading.Thread(target=ws.serve_forever, daemon=True).start()
+open(f"{R}/hook.secret", "w").write("s")
+base = f"http://127.0.0.1:{ws.server_port}/webhooks"
+r = {"id": "abc123", "kind": "command", "title": "Run: skyard config app set model x", "project": "app",
+     "status": "done", "result": "app: model = \"x\"", "created": A.now()}
+A.request_finished({"notify": {"runs": {"url": f"{base}/skyard-runs", "secret_file": f"{R}/hook.secret"}}}, r)
+A.request_finished({"notify": {"runs": {"url": f"{base}/skyard-runs", "secret_file": f"{R}/hook.secret"},
+                               "approvals": {"url": f"{base}/skyard-approvals", "secret_file": f"{R}/hook.secret"}}}, r)
+print([h[0] for h in HOOKS], "| fields:", {k: HOOKS[-1][1][k] for k in ("title", "status", "request", "message")})
