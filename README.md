@@ -335,13 +335,13 @@ It does four things:
 2. It checks that the wrapper reaches the server over SSH: host `myserver`, or set `SKYARD_SSH`.
 3. It writes the completion for zsh (`~/.zfunc/_skyard`), and for bash if bash-completion is
    installed.
-4. If your `~/.zshrc` needs a line for the completion, it prints that line and where it goes. It
-   never edits your shell config.
+4. It checks in a fresh zsh, with your real config, that the completion actually works. If it
+   doesn't, it offers to add `fpath=(~/.zfunc $fpath)` to `~/.zshenv`, but only after you answer
+   yes. zsh reads that file before `.zshrc`, so the line comes before `compinit` with any
+   framework. Then it checks again.
 
-The line is `fpath=(~/.zfunc $fpath)`, and it has to come before `compinit` runs. With
-oh-my-zsh, that means above `source $ZSH/oh-my-zsh.sh`. After `git pull`, run the script again:
-it refreshes the wrapper and the completion. `update.sh` on the server reminds you when that's
-needed.
+After `git pull`, run the script again: it refreshes the wrapper and the completion.
+`update.sh` on the server reminds you when that's needed.
 
 How the wrapper behaves:
 - **Commands run on the server.** `skyard` there works as if it were local. It requests a terminal
