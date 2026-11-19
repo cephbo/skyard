@@ -9,7 +9,8 @@
 #   2. checks that it reaches the server over SSH (host: $SKYARD_SSH, default myserver)
 #   3. writes the shell completion: ~/.zfunc/_skyard for zsh, and for bash if bash-completion
 #      is installed; the server generates it, so it matches the installed CLI
-#   4. tells you if your ~/.zshrc needs a line for it; it never edits your shell config
+#   4. checks in a fresh zsh that the completion really works; if not, it offers to add
+#      fpath=(~/.zfunc $fpath) to ~/.zshenv (only with your yes) and checks again
 #
 # Options: SKYARD_BIN=<dir> to choose where the wrapper goes, SKYARD_SSH=<host> for the server.
 set -euo pipefail
@@ -50,8 +51,10 @@ fi
 # --- 3. Completion -----------------------------------------------------------------------
 say "Shell completion"
 done_any=0
+zfunc_new=0
 if command -v zsh >/dev/null; then
   mkdir -p "$HOME/.zfunc"
+  [ -e "$HOME/.zfunc/_skyard" ] || zfunc_new=1
   "$bin/skyard" completion zsh </dev/null >"$HOME/.zfunc/_skyard.tmp"
   mv "$HOME/.zfunc/_skyard.tmp" "$HOME/.zfunc/_skyard"
   note "zsh:  ~/.zfunc/_skyard"
@@ -71,20 +74,52 @@ for d in "${bash_dirs[@]}"; do
 done
 ((done_any)) || note "neither zsh nor bash-completion found; skipped"
 
-# --- 4. zsh setup check ---------------------------------------------------------------------
+# --- 4. Does zsh use it? -----------------------------------------------------------------------
+# Asks a fresh interactive zsh, which reads your real config (framework included), instead of
+# guessing from files. compinit caches what it found (its dump file); a new completion file
+# needs that cache cleared.
+zsh_i() {   # run a command in a fresh interactive zsh, without letting it hang
+  if command -v timeout >/dev/null; then timeout 20 zsh -ic "$1" 2>/dev/null </dev/null
+  else zsh -ic "$1" 2>/dev/null </dev/null; fi
+}
+completion_works() { zsh_i 'print -r -- "${_comps[skyard]-}"' | grep -qx _skyard; }
+clear_cache() {
+  local dump
+  dump=$(zsh_i 'print -r -- "${_comp_dumpfile-}"' | grep '^/' | tail -1 || true)
+  rm -f "${dump:-$HOME/.zcompdump}" "${dump:-$HOME/.zcompdump}.zwc" "$HOME"/.zcompdump*
+}
+
 if command -v zsh >/dev/null; then
-  if zsh -ic 'print -rl -- $fpath' 2>/dev/null </dev/null | grep -qx "$HOME/.zfunc"; then
-    # shellcheck disable=SC2088  # a path shown to the reader, not expanded
-    note "~/.zfunc is in your fpath: open a new shell and try  skyard <Tab>"
-    note "(nothing shows up? remove the completion cache: rm -f ~/.zcompdump* && exec zsh)"
+  zshenv="${ZDOTDIR:-$HOME}/.zshenv"
+  line='fpath=(~/.zfunc $fpath)'
+  ((zfunc_new)) && clear_cache
+  if completion_works; then
+    note "zsh uses it: open a new shell and try  skyard <Tab>"
   else
-    say "One line for your ~/.zshrc"
-    note "fpath=(~/.zfunc \$fpath)"
-    if [ -d "${ZSH:-$HOME/.oh-my-zsh}" ] && grep -qs 'oh-my-zsh.sh' "$HOME/.zshrc"; then
-      note "Put it above the line  source \$ZSH/oh-my-zsh.sh  (oh-my-zsh runs compinit there)."
-    else
-      note "Put it above  autoload -Uz compinit && compinit  (add that line too if it's missing)."
+    if ! grep -qsF '.zfunc' "$zshenv"; then
+      say "zsh doesn't find the completion yet"
+      note "It needs this line in $zshenv (read before .zshrc, so before any compinit):"
+      note "  $line"
+      answer=n
+      if [ -t 0 ] && [ -t 1 ]; then
+        read -r -p "    Add it now? [y/N] " answer || answer=n
+      fi
+      if [[ "$answer" =~ ^[yY] ]]; then
+        printf '\n# skyard shell completion (added by workstation/install.sh)\n%s\n' "$line" >>"$zshenv"
+        note "added to $zshenv"
+      else
+        note "Not changed. To do it yourself:"
+        note "  echo '$line' >> $zshenv && rm -f ~/.zcompdump* && exec zsh"
+        exit 0
+      fi
     fi
-    note "Then open a new shell and try  skyard <Tab>"
+    clear_cache
+    if completion_works; then
+      note "zsh uses it now: open a new shell and try  skyard <Tab>"
+    else
+      warn "zsh still doesn't use the completion. In a new shell, these show why:"
+      warn "  print -l \$fpath | grep zfunc     (should list ~/.zfunc)"
+      warn "  echo \$_comps[skyard]             (should print _skyard)"
+    fi
   fi
 fi
