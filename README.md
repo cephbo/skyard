@@ -35,7 +35,10 @@ staging for `main`, and prod after an approval code from your authenticator app.
 - **Agent containers**, one per session. Each session has its own clone (a workspace) on its own
   branch `agent/<session>`. The agent runs as an unprivileged user in a container on
   `skyard-net`: internet access (for the model API, package registries, docs), but no access to
-  the host, the LAN, other containers or GitHub credentials.
+  the host, the LAN, other containers or GitHub credentials. An interactive session has one
+  session container, which pi and anything else you open in it share, including the dev server
+  (see [Interactive sessions](#interactive-sessions-and-the-dev-server)). A headless run gets a
+  container of its own.
 - **Builds and releases.** A deploy builds the project in a throwaway build container (also on
   `skyard-net`), following the `deploy.toml` the agent wrote. The result is an immutable release
   in `/srv/skyard/releases`.
@@ -170,6 +173,7 @@ container on its `127.0.0.1` port.
 | Agent and build containers | the internet | the host, LAN, VPN, other containers, GitHub credentials |
 | App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
 | Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
+| VPN devices | a session's dev server, while it is shared (`skyard share`) | agent containers otherwise |
 | Edge proxy | the router on port 8080 | anything else on the host |
 | You | everything, through the VPN | |
 
@@ -385,6 +389,9 @@ How the wrapper behaves:
 - **One shared SSH connection** (`ControlMaster`). The first call connects, and the following ones
   reuse that connection for 10 minutes. This applies only to the wrapper, not to your other `ssh`
   sessions. `SKYARD_SSH_MUX=0` turns it off.
+- **Dev servers are forwarded.** While an interactive `run` (or `edit`, `shell`) is open, the
+  wrapper forwards the dev port of every running session container to the same port on your
+  machine, so `http://localhost:<port>` works there. This needs the shared connection.
 - **Tab completion covers more than commands and options:** project names, sessions, run IDs,
   deploy targets and pending approval requests. Values from the server are kept for 30 seconds
   (`SKYARD_COMPLETION_TTL`), so repeated Tabs don't ask it again.
@@ -424,6 +431,7 @@ for example a renamed config key, a new unit to enable, or apps to redeploy, add
 
 ```
 skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest (-c) or a given one (-s)
+skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
 skyard runs / status / logs / wait         follow runs
 skyard sessions / branches / diff / log    look at the work
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
@@ -453,6 +461,43 @@ skyard doctor                              check the host
 | `-t` | `--timeout` | `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
+
+## Interactive sessions and the dev server
+
+An interactive session runs in one session container. Whatever you open in it runs there side
+by side: pi (`skyard run`), and in later versions an editor and shells. The first one starts the
+container, and when the last one closes, skyard stops it, exports new commits to the bare repo,
+and the dev server ends with it. A headless run (`-p`) keeps a container of its own, and while
+anyone is attached to a session, headless runs, `rebase` and `drop` treat it as busy.
+
+**The dev server.** Each session gets a port on the server, picked once from `dev_port_range`
+and then kept, so a session's URL stays the same. skyard shows it when the container starts:
+
+```
+Dev server: http://localhost:30004   (in the container: 0.0.0.0:$PORT)
+```
+
+- In the container, the dev server listens on `0.0.0.0:$PORT` (`dev_port`, default 3000). The
+  agent's house rules say so, so you can just ask pi to start it.
+- The port is published only on the server's `127.0.0.1`. The workstation wrapper forwards it to
+  the same port on your machine while the session is open (see [Your workstation](#your-workstation)).
+- `skyard sessions <p>` lists the URLs of the running ones.
+
+**Sharing it with your VPN.** `skyard run <p> --share`, or `skyard share <p> on` while it runs,
+opens the dev server to every device in your tailnet, at `http://<server's MagicDNS name>:<port>`.
+`skyard share <p> off` closes it again, and so does stopping the container: each start begins
+unshared.
+
+- The port is also published on the Tailscale address, and the container firewall lets traffic
+  in only through `tailscale0` and only for shared ports (chain `SKYARD-SHARE`). Your Tailscale
+  ACLs decide which devices that is.
+- The address and name come from `tailscale status`; set `share_address` and `share_host` in
+  `skyard.toml` to override them. Without a VPN address, sharing is refused and the local URL
+  still works.
+- The house rules tell the agent to allow that host name in the dev server (Vite, for example,
+  refuses unknown host names), through `$SKYARD_SHARE_HOST` rather than committed config.
+- Plain HTTP: browser features that need a secure context (service workers, camera, clipboard)
+  work on `localhost`, but not on the shared URL.
 
 ## Tests
 
