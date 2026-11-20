@@ -26,13 +26,14 @@ JSON = {"--json"}
 WAIT = {"-w", "--wait"}
 FLAGS = {
     "projects":  (set(), set()),
-    "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model"},
+    "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model", "-t", "--title"},
                   {"-c", "--continue", "--allow-stale"} | JSON),
     "runs":      (set(), {"-a", "--all"} | JSON),
     "status":    (set(), JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),
     "sessions":  (set(), JSON),
+    "title":     (set(), set()),
     "branches":  (set(), JSON),
     "diff":      (set(), {"--stat"}),
     "merge":     (set(), set()),

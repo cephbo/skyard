@@ -438,6 +438,7 @@ for example a renamed config key, a new unit to enable, or apps to redeploy, add
 
 ```
 skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest (-c) or a given one (-s)
+skyard title <p> <session> <title>         rename a session (and its pull request)
 skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a session's container
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
@@ -467,9 +468,22 @@ skyard doctor                              check the host
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
 | `-a` | `--all`, `--all-commits` | `runs`, `redeploy`; `log` |
 | `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune` |
-| `-t` | `--timeout` | `wait` |
+| `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
+
+## Session titles
+
+Every session has a title, shown with its start date in `skyard sessions`, the session picker
+and tab completion. In GitHub mode it also names the pull request, and merges use it in the commit
+message.
+
+- **Headless runs** take the first line of the task.
+- **Interactive sessions** start with a placeholder (`interactive session 2026-11-20 17:52`). When
+  the session ends, skyard replaces it with the first line of your first message to pi; a
+  session by hand (`--new`) gets the first line of its first commit instead.
+- **Your own:** `-t "..."` on `run` (or `edit`/`shell --new`) sets it from the start, and then
+  nothing replaces it. `skyard title <p> <session> "..."` renames a session later.
 
 ## Interactive sessions and the dev server
 

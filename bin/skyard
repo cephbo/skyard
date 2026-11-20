@@ -26,6 +26,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -36,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.16.1"
+VERSION = "0.17.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -287,6 +288,14 @@ def die(msg, code=1):
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def local_time(iso):
+    """'2026-11-20 17:52' in the server's time zone, for lists and default titles."""
+    try:
+        return dt.datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return "?"
 
 
 def actor():
@@ -713,6 +722,123 @@ def write_editor_env(edir, cfg, box):
     os.chown(path, AGENT_UID, AGENT_GID)
 
 
+# --- Session titles ----------------------------------------------------------
+# A new interactive session gets a placeholder title with its start time. When it ends, skyard
+# replaces it with the first line of the first message to pi, or of the first commit (sessions
+# by hand), unless the owner gave a title (--title, skyard title).
+
+def clean_title(text):
+    for line in str(text).splitlines():
+        line = " ".join("".join(ch if ch.isprintable() else " " for ch in line).split())
+        if line and not line.startswith("/"):
+            return line if len(line) <= 72 else line[:71].rstrip() + "…"
+    return None
+
+
+def _user_text(obj, depth=0):
+    """The text of the first user message in a pi session record, wherever it sits."""
+    if depth > 8:
+        return None
+    if isinstance(obj, dict):
+        if obj.get("role") == "user":
+            c = obj.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                parts = [x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"]
+                if any(parts):
+                    return " ".join(parts)
+        children = obj.values()
+    elif isinstance(obj, list):
+        children = obj
+    else:
+        return None
+    for v in children:
+        r = _user_text(v, depth + 1)
+        if r:
+            return r
+    return None
+
+
+def first_pi_message(name, session):
+    """The first thing the owner wrote to pi in this session, from pi's session files. The agent
+    can write to those, so: no symlinks, regular files only, at most 1 MB read, text only."""
+    files = []
+    for root, dirs, names in os.walk(f"{sess_dir(name, session)}/pi/sessions"):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        if root.count(os.sep) - sess_dir(name, session).count(os.sep) > 4:
+            dirs[:] = []
+        files += [os.path.join(root, n) for n in names if n.endswith(".jsonl")]
+    for path in sorted(files):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                continue
+            data = f.read(1 << 20)
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                text = _user_text(json.loads(line))
+            except (ValueError, RecursionError):
+                continue
+            title = clean_title(text) if text else None
+            if title:
+                return title
+    return None
+
+
+def first_commit_subject(name, meta):
+    r = git(gitdir(name), "log", "--reverse", "--format=%s",
+            f"refs/heads/{meta['base_branch']}..refs/heads/{meta['branch']}", check=False)
+    return clean_title(r.stdout) if r.returncode == 0 else None
+
+
+def title_is_auto(meta):
+    if "title_auto" in meta:
+        return meta["title_auto"]
+    return meta.get("title") == "interactive session" or str(meta.get("title", "")).startswith("by hand (")
+
+
+def maybe_auto_title(name, session):
+    """Replace a placeholder title. Returns True if it changed."""
+    meta = require_session(name, session)
+    if not title_is_auto(meta):
+        return False
+    title = first_pi_message(name, session) or first_commit_subject(name, meta)
+    if not title:
+        return False
+    set_title(name, session, title, quiet=True)
+    return True
+
+
+def set_title(name, session, title, quiet=False):
+    meta = require_session(name, session)
+    meta.update({"title": title, "title_auto": False})
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("session_title", project=name, session=session, title=title)
+    cfg = load_config(name)
+    repo = gh_repo(cfg)
+    if repo and meta.get("pr"):
+        st, data = gh_api(gh_token(cfg), "PATCH", f"/repos/{repo}/pulls/{meta['pr']['number']}",
+                          {"title": f"{meta['branch']}: {title}"[:120]})
+        if st != 200 and not quiet:
+            print(f"skyard: warning: could not rename pull request #{meta['pr']['number']}: HTTP {st}",
+                  file=sys.stderr)
+
+
+def cmd_title(a):
+    require_root()
+    require_project(a.name)
+    require_session(a.name, a.session)
+    title = clean_title(" ".join(a.title))
+    if not title:
+        die("give a title")
+    set_title(a.name, a.session, title)
+    print(f"Session {a.session}: {title}")
+
+
 # --- Session containers ------------------------------------------------------
 # An interactive session runs in one long-lived container. pi (skyard run), Neovim
 # (skyard edit) and shells (skyard shell) are processes in it, started with docker exec, so
@@ -965,6 +1091,8 @@ def stop_session_container(name, session, report=False):
     audit("session_container_stop", project=name, session=session)
     warnings = []
     ahead = export_branch(name, session, meta, cfg, warnings)
+    if maybe_auto_title(name, session):
+        meta = require_session(name, session)
     print("Stopped the session container (and its dev server).")
     if ahead and report and gh_repo(cfg):
         last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
@@ -994,7 +1122,9 @@ def pick_running_session(name, session=None):
 
 # --- Sessions ----------------------------------------------------------------
 
-def create_session(name, cfg, title):
+def create_session(name, cfg, title, auto_title=False):
+    """auto_title: the title is a placeholder; skyard replaces it later with the first message
+    to pi, or the first commit (maybe_auto_title)."""
     session = secrets.token_hex(4)
     gd, ws, sd = gitdir(name), ws_dir(name, session), sess_dir(name, session)
     base_branch = cfg["branch"]
@@ -1020,7 +1150,7 @@ def create_session(name, cfg, title):
 
     meta = {"session": session, "project": name, "branch": f"agent/{session}",
             "base": base, "base_branch": base_branch, "title": title,
-            "created": now(), "last_used": now(), "runs": 0, "last_run": None}
+            "created": now(), "last_used": now(), "runs": 0, "last_run": None, "title_auto": auto_title}
     write_json(f"{sd}/meta.json", meta)
     audit("session_create", project=name, session=session, base=base)
     return session, meta
@@ -1316,7 +1446,7 @@ def pi_container_args(cfg, name, session, run_id):
 
 
 def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None, share=False,
-              workstation=None):
+              workstation=None, title=None):
     """session_mode: None (new), "continue", or a session ID.
     purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup").
     share: open the session's dev server to the VPN (interactive runs)."""
@@ -1329,8 +1459,10 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
     preflight(name, cfg, allow_stale)
     if session_mode is None:
         text = (prompt or "").strip()
-        title = text.splitlines()[0][:72] if text else "interactive session"
-        session, meta = create_session(name, cfg, title)
+        given = clean_title(title) if title else None
+        auto = given or clean_title(text) if text else given
+        session, meta = create_session(name, cfg, auto or f"interactive session {local_time(now())}",
+                                       auto_title=not auto)
     elif session_mode == "continue":
         meta = latest_session(name)
         if meta is None:
@@ -1340,6 +1472,9 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
         session = session_mode
         meta = require_session(name, session)
 
+    if title and session_mode is not None:
+        set_title(name, session, clean_title(title) or meta["title"])
+        meta = require_session(name, session)
     box = None
     if interactive:
         pi_fd = _flock(f"{sess_dir(name, session)}/pi.lock", fcntl.LOCK_EX)
@@ -1445,6 +1580,8 @@ def finish_run(run_id, rc, timed_out, output):
 
     export_warnings = []
     ahead = export_branch(name, session, meta, cfg, export_warnings)
+    if rec["mode"] == "interactive" and maybe_auto_title(name, session):
+        meta = require_session(name, session)
     stopped = os.path.exists(run_path(run_id, "stop"))
     message = None
     if output is not None:
@@ -1749,7 +1886,8 @@ def cmd_run(a):
     if a.share and a.prompt is not None:
         die("--share is for interactive sessions (their dev server)")
     rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale, share=a.share,
-                    workstation=workstation_name(a) if getattr(a, "workstation", None) else None)
+                    workstation=workstation_name(a) if getattr(a, "workstation", None) else None,
+                    title=getattr(a, "title", None))
     if rec["mode"] == "headless":
         if a.json:
             print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
@@ -1867,9 +2005,9 @@ def cmd_sessions(a):
     if a.json:
         print(json.dumps(metas, indent=2, ensure_ascii=False))
         return
-    rows = [{**m, "last_used": m["last_used"][:16].replace("T", " "),
+    rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
-    print_table(rows, ["session", "last_used", "runs", "ahead", "dev", "title"])
+    print_table(rows, ["session", "started", "last_used", "runs", "ahead", "dev", "title"])
 
 
 def choose_session(a, cfg, purpose):
@@ -1878,11 +2016,14 @@ def choose_session(a, cfg, purpose):
     name = a.name
     if a.new:
         preflight(name, cfg)
-        session, _ = create_session(name, cfg, f"by hand ({purpose})")
+        given = clean_title(a.title) if getattr(a, "title", None) else None
+        session, _ = create_session(name, cfg, given or f"by hand {local_time(now())}", auto_title=not given)
         print(f"New session {session} from {cfg['branch']}, without an agent (branch agent/{session}).")
         return session
     if a.session:
         require_session(name, a.session)
+        if getattr(a, "title", None):
+            set_title(name, a.session, clean_title(a.title) or a.title)
         return a.session
     if a.continue_:
         m = latest_session(name)
@@ -1901,7 +2042,7 @@ def choose_session(a, cfg, purpose):
     print(f"Which session of {name}?" + (" Several are running." if len(boxes) > 1 else ""))
     for i, m in enumerate(metas, 1):
         state = "running" if m["session"] in running else "       "
-        print(f"  {i:>2}) {m['session']}  {state}  {m['last_used'][:16].replace('T', ' ')}  {m['title'][:50]}")
+        print(f"  {i:>2}) {m['session']}  {state}  {local_time(m['created'])}  {m['title'][:50]}")
     print("   n) a new session from the base branch, without an agent")
     try:
         choice = input("> ").strip().lower()
@@ -5134,7 +5275,7 @@ def completion_items(kind, project):
     sessions.sort(key=lambda m: m.get("last_used") or "", reverse=True)
     if kind == "sessions":
         for m in sessions:
-            yield m["session"], m.get("title") or ""
+            yield m["session"], f"{local_time(m.get('created'))}  {m.get('title') or ''}"
     elif kind == "targets":
         yield "staging", "the main branch"
         yield "prod", "asks for an approval code"
@@ -5153,7 +5294,7 @@ def complete_values(args):
     """Hidden `skyard _complete <kind> [project]`: one value:description per line. Quiet on errors."""
     try:
         for value, desc in completion_items(args[0] if args else "", args[1] if len(args) > 1 else ""):
-            desc = " ".join(str(desc).replace(":", " ").split())[:70]
+            desc = " ".join(str(desc).split())[:80]
             print(f"{value}:{desc}")
     except Exception:
         pass
@@ -5407,9 +5548,17 @@ def build_parser():
     s.add_argument("--allow-stale", action="store_true",
                    help="start even if the base branch cannot be fetched from GitHub")
     s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN (interactive)")
+    s.add_argument("-t", "--title", help="the session's title (default: the task, or for interactive "
+                   "sessions your first message to pi)")
     s.add_argument("--workstation", help=argparse.SUPPRESS)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("title", help="give a session a new title (in GitHub mode also its pull request)")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.add_argument("title", nargs="+")
+    s.set_defaults(fn=cmd_title)
 
     for kind, text in (("edit", "your Neovim (with your config) in a session's container"),
                        ("shell", "a shell in a session's container")):
@@ -5420,6 +5569,7 @@ def build_parser():
         g.add_argument("-c", "--continue", dest="continue_", action="store_true", help="the latest session")
         g.add_argument("--new", action="store_true", help="a new session from the base branch, without an agent")
         s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN")
+        s.add_argument("-t", "--title", help="title for a new session (--new) or a new one for -s")
         if kind == "edit":
             s.add_argument("--clean", action="store_true", help="plain Neovim, without your config")
             s.add_argument("--no-sync", action="store_true", help="use the copy of your config already on the server")
