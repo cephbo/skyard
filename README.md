@@ -9,7 +9,8 @@ road. Whatever the agents build can be deployed behind a Caddy router: a preview
 staging for `main`, and prod after an approval code from your authenticator app.
 
 - **Agents never get root on the host.** Containers run as uid 1000 with `--cap-drop=ALL` and
-  `no-new-privileges`. They can reach the internet, but not the host or your private networks.
+  `no-new-privileges`, under gVisor, so even a Linux kernel bug doesn't lead out of them. They
+  can reach the internet, but not the host or your private networks.
   Branches leave a workspace only as git bundles, which are checked before they are imported.
 - **Hermes is limited to an allowlist.** Its SSH key is tied to `skyard-gate`, which allows a
   fixed set of commands. It cannot set secrets or approve anything itself: prod deploys and a
@@ -41,6 +42,10 @@ staging for `main`, and prod after an approval code from your authenticator app.
 - **App containers** run a release: read-only, unprivileged, each environment in its own network
   from the app pool (`10.234.0.0/16`), published only on `127.0.0.1`. Static parts are served
   straight from the release folder.
+- **gVisor.** Agent, build and app containers run under gVisor (`runtime = "runsc"`), which gives
+  each container its own kernel in user space instead of the host's. Escaping a container then
+  takes a bug in gVisor and one in the host kernel. Other containers on the host (Hermes, the
+  router, your own services) keep Docker's default runtime.
 - **The router** is a Caddy container on the host (port 8080). The CLI writes one file per
   deployed app into its config and reloads it. The edge proxy in front of it (another machine)
   terminates TLS and forwards your app domains to the router.
@@ -192,6 +197,7 @@ nftables/host.nft                host inbound policy (template, adjust before en
 hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.yml as an example
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 workstation/                     wrapper and its installer for your workstation (laptop, desktop)
+packaging/gvisor/PKGBUILD        gVisor package (the AUR ones lack its sidecar binaries)
 install.sh                       set up a host from scratch (Arch Linux)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
@@ -208,6 +214,8 @@ sudo SKYARD_ADMIN=cb ./install.sh
 `install.sh` is safe to re-run, and it never overwrites existing configs. It does the following:
 
 - installs missing packages (git, python, docker, docker-compose, nftables, sudo, openssh)
+- builds and installs gVisor from `packaging/gvisor` (`makepkg` runs as the user who called
+  `sudo`) and registers it with Docker; `SKYARD_GVISOR=0` skips it and uses `runc` instead
 - installs the files to `/opt/skyard` and runs `skyard setup` (directories, the `skyard` git
   group, `/etc/skyard/skyard.toml`)
 - creates `skyard-net`, a bridge `br-skyard` with no traffic between containers
@@ -224,6 +232,32 @@ Options are environment variables, listed at the top of the script. Then:
    to start from scratch. Then `skyard run myapp` (interactive) or `skyard run myapp -p "task"`
    (headless).
 3. **Check:** `skyard doctor`.
+
+### gVisor
+
+skyard's containers run under gVisor by default (`runtime = "runsc"` in
+`/etc/skyard/skyard.toml`). There is no gVisor in Arch's repos, and the AUR packages (`gvisor`,
+`gvisor-bin`, `gvisor-git`) install only `runsc`: since late 2026 it also needs its sidecar
+binaries in `/usr/bin/gvisor-bin/`, and without them no container starts. So the repo has its own
+package, `gvisor-local`, built from the official release archive with its checksum.
+
+`install.sh` builds and installs it. By hand (remove an AUR gVisor package first):
+
+```zsh
+cd ~/skyard/packaging/gvisor && makepkg -si     # as your user
+sudo runsc install && sudo systemctl restart docker   # registers runsc; the default stays runc
+sudo runsc --network=none do dmesg | head -3    # "Starting gVisor..."
+```
+
+`skyard doctor` checks that Docker knows `runsc` and that the sidecars are in place.
+
+- **Updates:** a new release means a new `pkgver` and checksum in the PKGBUILD (see its header).
+  `update.sh` tells you when it changed in the repo; rebuild with `makepkg -si`. No Docker
+  restart is needed: new containers get the new version.
+- **If a toolchain doesn't work under gVisor**, set `runtime = "runc"` in that project's
+  `project.toml`. It then runs its agents, builds and apps with Docker's default runtime.
+- **Speed:** work with many small file operations (`npm install`, large git repos) is slower than
+  with `runc`. Most of an agent run is spent waiting on the model, so it rarely matters.
 
 ### Host firewall
 
@@ -373,7 +407,7 @@ sudo ./update.sh
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |
 | `systemd/*` | installs them, `daemon-reload`, restarts the affected unit |
 | `migrations/NNNN-*.sh` | runs each new one once (see `migrations/README.md`) |
-| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*` | never touched: you keep your own copies. It tells you which changed, with the `git diff` to see how |
+| templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*`, `packaging/gvisor/PKGBUILD` | never touched: you keep your own copies (or build the package). It tells you which changed, with the `git diff` to see how |
 
 Configs, secrets and state stay as they are. What it applied goes to
 `/var/lib/skyard/update-state.json`, and it ends with the problems `skyard doctor` finds. If it
