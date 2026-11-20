@@ -32,6 +32,9 @@ Read README.md first: it explains the components, data flows and network limits.
   writable by the container user), never shared between projects: an agent could plant code in
   plugins that then runs in your editor, and it must stay inside that project's sandbox. Neovim
   and lazygit are pinned with checksums in `EDITOR_TOOLS`.
+- **No Docker embedded DNS:** under gVisor, `127.0.0.11` is unreachable, and `--dns` doesn't
+  change resolv.conf on a user-defined network. Every container gets `resolv_conf(cfg)`; app
+  services get `--ip` and `--add-host` for their siblings (`service_addresses`).
 - **The bare repo is the source of truth**: hooks off (`core.hooksPath=/dev/null`), fsck on,
   no non-fast-forward pushes and no deletions.
 - **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and
