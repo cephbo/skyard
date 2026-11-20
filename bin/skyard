@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -2097,6 +2097,11 @@ def cmd_doctor(a):
             sentry = os.path.join(os.path.dirname(path), "gvisor-bin", "gvisor_sentry")
             check(os.path.isfile(sentry), f"gVisor sidecars next to {path}",
                   f"{sentry} is missing (the AUR packages lack it): install packaging/gvisor")
+        stale = [f"{st['project']} {st['instance']} ({actual}, config: {configured})"
+                 for st, actual, configured in app_runtimes(all_instances()) if runtime_outdated(actual, configured)]
+        if stale:
+            warn(f"apps not on their configured runtime: {', '.join(stale)}\n"
+                 "      -> skyard redeploy <project> <target>, or all of them: skyard redeploy --all")
         rc, pulled = out(["docker", "image", "inspect", cfg["image"], "--format", "{{.Metadata.LastTagTime}}"])
         check(rc == 0, f"image {cfg['image']} present", f"sudo docker pull {cfg['image']}")
         m = re.match(r"(\d{4}-\d{2}-\d{2})", pulled or "")
@@ -3341,18 +3346,55 @@ def container_states():
     return dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
 
 
+def container_runtimes(names):
+    """{container name: runtime it was started with}, from docker inspect."""
+    if not names:
+        return {}
+    r = docker("inspect", "--format", "{{.Name}} {{.HostConfig.Runtime}}", *names, check=False)
+    out = {}
+    for line in r.stdout.splitlines():
+        name, _, rt = line.partition(" ")
+        if rt.strip():
+            out[name.lstrip("/")] = rt.strip()
+    return out
+
+
+def app_runtimes(insts):
+    """[(instance state, runtime its containers run with, configured runtime)]. The actual
+    runtime is "-" for static-only apps (no containers), "?" if Docker doesn't know the
+    containers, "mixed" if they differ."""
+    rts = container_runtimes([c for st in insts for c in st.get("containers", {}).values()])
+    cfgs, out = {}, []
+    for st in insts:
+        conts = list(st.get("containers", {}).values())
+        found = {rts[c] for c in conts if c in rts}
+        actual = "-" if not conts else "?" if not found else found.pop() if len(found) == 1 else "mixed"
+        if st["project"] not in cfgs:
+            cfgs[st["project"]] = load_config(st["project"])["runtime"]
+        out.append((st, actual, cfgs[st["project"]]))
+    return out
+
+
+def runtime_outdated(actual, configured):
+    return actual not in ("-", "?", configured)
+
+
 def cmd_apps(a):
     require_root()
     if a.name:
         require_project(a.name)
     states = container_states()
-    rows = []
-    for st in all_instances(a.name):
+    rows, outdated = [], False
+    for st, actual, configured in app_runtimes(all_instances(a.name)):
         cont = st.get("containers", {})
         running = sum(1 for c in cont.values() if states.get(c) == "running")
+        stale = runtime_outdated(actual, configured)
+        outdated = outdated or stale
         rows.append({"project": st["project"], "instance": st["instance"],
                      "url": f"https://{st['domain']}" if st.get("domain") else "-",
                      "commit": st["commit"][:10], "services": f"{running}/{len(cont)} running" if cont else "static",
+                     "runtime": f"{actual} -> {configured}" if stale and not a.json else actual,
+                     "runtime_configured": configured,
                      "updated": st["updated"][:16].replace("T", " ")})
     if a.json:
         print(json.dumps(rows, indent=2))
@@ -3360,7 +3402,10 @@ def cmd_apps(a):
     if not rows:
         print("Nothing deployed.")
         return
-    print_table(rows, ["project", "instance", "url", "commit", "services", "updated"])
+    print_table(rows, ["project", "instance", "url", "commit", "services", "runtime", "updated"])
+    if outdated:
+        print("\nA -> B: the app runs with A, but its config says B. It switches with the next deploy,")
+        print("or now: skyard redeploy <project> <target>   (all apps: skyard redeploy --all)")
 
 
 def cmd_app_logs(a):

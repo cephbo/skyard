@@ -250,6 +250,8 @@ sudo runsc --network=none do dmesg | head -3    # "Starting gVisor..."
 ```
 
 `skyard doctor` checks that Docker knows `runsc` and that the sidecars are in place.
+`skyard apps` shows the runtime each app's containers actually run with. After a config change
+it shows `runsc -> runc` until the app is redeployed, and `skyard doctor` warns about it too.
 
 - **Updates:** a new release means a new `pkgver` and checksum in the PKGBUILD (see its header).
   `update.sh` tells you when it changed in the repo; rebuild with `makepkg -si`. No Docker

@@ -111,6 +111,14 @@ if cmd == "run":
     print(f"id{s['seq']}")
     sys.exit(0)
 
+if cmd == "inspect" and "--format" in args and "HostConfig.Runtime" in args[args.index("--format") + 1]:
+    for name in args[args.index("--format") + 2:]:
+        c = s["containers"].get(name)
+        if c:
+            a = c["args"]
+            print(f"/{name} {a[a.index('--runtime') + 1] if '--runtime' in a else 'runc'}")
+    sys.exit(0)
+
 if cmd == "inspect":
     name = args[-1]
     c = s["containers"].get(name)
