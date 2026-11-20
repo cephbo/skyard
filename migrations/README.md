@@ -28,9 +28,11 @@ existing host goes here, as a script that runs once per host. For example:
 ```bash
 #!/usr/bin/env bash
 # Restart every deployed app, so the new container settings apply
-for f in /var/lib/skyard/*/instances/*.json; do
-  [ -e "$f" ] || continue
-  project=$(basename "$(dirname "$(dirname "$f")")")
-  "$SKYARD" redeploy "$project" "$(basename "$f" .json)" --yes --wait
-done
+"$SKYARD" redeploy --all --yes \
+  || echo "Some apps didn't restart (see above). Fix them, then: skyard redeploy --all"
 ```
+
+`redeploy --all` restarts the running releases one after the other (prod last), keeps going when
+one fails, and exits 1 at the end if any did. With `|| echo …` a failed app doesn't stop the
+update; leave it out if the update must stop. It doesn't rebuild: a change to how releases are
+built (`runtimes`, `build_env`) needs real deploys instead.
