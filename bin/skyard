@@ -22,19 +22,21 @@ import os
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -43,6 +45,7 @@ PROJECTS_ETC = f"{ETC}/projects"
 GIT_ROOT = "/srv/skyard/git"
 WS_ROOT = "/srv/skyard/workspaces"
 STATE = "/var/lib/skyard"
+EDITOR_ROOT = f"{STATE}/editor"   # skyard edit: tools, and per workstation its config and plugins
 RUNS_DIR = f"{STATE}/runs"
 TMP_DIR = f"{STATE}/tmp"
 AUDIT_LOG = "/var/log/skyard/audit.jsonl"
@@ -74,6 +77,9 @@ DEFAULTS = {
     "share_interface": "tailscale0",   # skyard share: the VPN interface (must match sbin/firewall)
     "share_address": "",               # its address; empty: from `tailscale status`
     "share_host": "",                  # host name in shared URLs; empty: the MagicDNS name
+    "editor_tmux": True,               # skyard edit/shell start in tmux (--no-tmux bypasses it)
+    "editor_git_name": "",             # author of your commits there; empty: from your ~/.gitconfig
+    "editor_git_email": "",
     "git_name": "skyard",
     "git_email": "skyard@localhost",
     "branch": "main",
@@ -144,6 +150,9 @@ github_env = "/etc/skyard/secrets/github.env"
 # dev_port_range = [30000, 30999]
 # share_address = ""         # empty: from `tailscale status`
 # share_host = ""            # empty: the MagicDNS name
+# editor_tmux = true         # skyard edit/shell start in tmux; false: never (or --no-tmux once)
+# editor_git_name = ""       # author of commits you make there; empty: from your ~/.gitconfig
+# editor_git_email = ""
 
 # Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
 # app_domain = "app.example.com"
@@ -484,6 +493,208 @@ def sandbox_sh(cfg, workspace, script, mounts=(), timeout=300):
         return subprocess.CompletedProcess(args, 124, "", "helper timed out")
 
 
+# --- Editor tools ------------------------------------------------------------
+# skyard edit runs your own Neovim config in the session container. Neovim and lazygit come
+# from pinned release archives (checksums checked), in EDITOR_ROOT/tools, mounted read-only
+# at /editor-tools. Your config and its plugins live per workstation and project in
+# EDITOR_ROOT/<workstation>/<project>, mounted at /editor: plugins install themselves on the
+# first start and stay. Per project, so an agent can't plant code that runs in your editor
+# in another project's sandbox.
+
+EDITOR_TOOLS = {
+    "nvim": {"version": "0.12.5", "sha256": "bce0f56eda1f1b1db6eee8f4133d7a38813ea07933837dd1777411ca384c6875",
+             "url": "https://github.com/neovim/neovim/releases/download/v0.12.5/nvim-linux-x86_64.tar.gz"},
+    "lazygit": {"version": "0.66.2", "sha256": "158efc9ddfa1241fab5fb3526bb442c8dc6c4b1904d73213b9e4e93e03c52034",
+                "url": "https://github.com/jesseduffield/lazygit/releases/download/v0.66.2/lazygit_0.66.2_linux_x86_64.tar.gz"},
+}
+
+SKYARD_TOOL = """\
+#!/bin/sh
+# skyard-tool: started by `skyard edit` and `skyard shell` in the session container.
+[ -r /editor/env ] && . /editor/env
+export PATH="/editor-tools/bin:$PATH"
+cd /workspace || exit 1
+case "$1" in
+  edit)
+    export XDG_CONFIG_HOME=/editor/config XDG_DATA_HOME=/editor/data
+    export XDG_STATE_HOME=/editor/state XDG_CACHE_HOME=/editor/cache
+    mkdir -p "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+    exec nvim --cmd "luafile /editor-tools/clipboard.lua" ;;
+  edit-clean)
+    exec nvim --clean ;;
+  shell)
+    exec "$(command -v zsh || command -v bash)" -l ;;
+esac
+echo "skyard-tool: unknown mode $1" >&2
+exit 2
+"""
+
+EDITOR_CLIPBOARD = """\
+-- skyard: yanks go to your workstation's clipboard through the terminal (OSC 52).
+-- Pasting uses Neovim's own register, since many terminals refuse OSC 52 reads.
+local ok, osc52 = pcall(require, "vim.ui.clipboard.osc52")
+if ok then
+  local function paste()
+    return { vim.fn.split(vim.fn.getreg(""), "\\n"), vim.fn.getregtype("") }
+  end
+  vim.g.clipboard = {
+    name = "OSC 52 (skyard)",
+    copy = { ["+"] = osc52.copy("+"), ["*"] = osc52.copy("*") },
+    paste = { ["+"] = paste, ["*"] = paste },
+  }
+end
+"""
+
+EDITOR_TMUX_CONF = """\
+# skyard: tmux for skyard edit and skyard shell. Bypass it with --no-tmux, or editor_tmux = false.
+if-shell 'infocmp tmux-256color >/dev/null 2>&1' 'set -g default-terminal tmux-256color' 'set -g default-terminal screen-256color'
+set -as terminal-features ',*:RGB'
+set -sg escape-time 10
+set -g focus-events on
+set -g set-clipboard on
+set -g allow-passthrough on
+set -g mouse on
+set -g history-limit 50000
+"""
+
+
+def tools_dir():
+    return f"{EDITOR_ROOT}/tools"
+
+
+def ensure_editor_tools():
+    """Install Neovim and lazygit (pinned, checksums checked) and skyard's helper files.
+    Returns the tools dir. A new version goes into a fresh dir, so running containers keep
+    the one they mounted."""
+    want = {k: v["version"] for k, v in EDITOR_TOOLS.items()}
+    want["files"] = hashlib.sha256((SKYARD_TOOL + EDITOR_CLIPBOARD + EDITOR_TMUX_CONF).encode()).hexdigest()[:16]
+    cur = tools_dir()
+    if read_json(f"{cur}/tools.json") == want:
+        return cur
+    os.makedirs(EDITOR_ROOT, mode=0o755, exist_ok=True)
+    new = tempfile.mkdtemp(dir=EDITOR_ROOT, prefix="tools.new.")
+    try:
+        os.chmod(new, 0o755)
+        os.makedirs(f"{new}/bin")
+        for tool, spec in EDITOR_TOOLS.items():
+            print(f"Installing {tool} {spec['version']} for skyard edit...")
+            with urllib.request.urlopen(spec["url"], timeout=120) as r:
+                data = r.read()
+            if hashlib.sha256(data).hexdigest() != spec["sha256"]:
+                raise DeployError(f"{tool}: checksum mismatch for {spec['url']}")
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+                tf.extractall(f"{new}/{tool}", **kw)
+        os.symlink("../nvim/nvim-linux-x86_64/bin/nvim", f"{new}/bin/nvim")
+        os.symlink("../lazygit/lazygit", f"{new}/bin/lazygit")
+        for path, text, mode in ((f"{new}/bin/skyard-tool", SKYARD_TOOL, 0o755),
+                                 (f"{new}/clipboard.lua", EDITOR_CLIPBOARD, 0o644),
+                                 (f"{new}/tmux.conf", EDITOR_TMUX_CONF, 0o644)):
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, mode)
+        write_json(f"{new}/tools.json", want)
+        for root, dirs, files in os.walk(new):
+            for d in dirs:
+                os.chmod(os.path.join(root, d), 0o755)
+        old = f"{EDITOR_ROOT}/tools.old"
+        if os.path.lexists(old):
+            remove_path(old)
+        if os.path.lexists(cur):
+            os.rename(cur, old)
+        os.rename(new, cur)
+        if os.path.lexists(old):
+            remove_path(old)
+    except BaseException:
+        if os.path.lexists(new):
+            remove_path(new)
+        raise
+    return cur
+
+
+def workstation_name(a):
+    raw = getattr(a, "workstation", None) or socket.gethostname().split(".")[0]
+    ws = re.sub(r"[^a-z0-9-]", "-", raw.lower()).strip("-")[:40]
+    if not ws:
+        die(f"unusable workstation name '{raw}'")
+    return ws
+
+
+def editor_dir(ws, name):
+    """EDITOR_ROOT/<workstation>/<project>, writable for the container user (uid 1000)."""
+    d = f"{EDITOR_ROOT}/{ws}/{name}"
+    os.makedirs(f"{EDITOR_ROOT}/{ws}", mode=0o755, exist_ok=True)
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o700)
+        os.chown(d, AGENT_UID, AGENT_GID)
+    return d
+
+
+def owner_home():
+    user = os.environ.get("SUDO_USER")
+    if not user:
+        die("run skyard edit as your own user (it reads your Neovim config)")
+    return pwd.getpwnam(user).pw_dir
+
+
+def sync_editor_config(name, ws, from_workstation, no_sync):
+    """Bring your Neovim config into the project's editor dir. From a workstation, the wrapper
+    has just copied it to ~/.cache/skyard/nvim/<workstation> on the server; on the server
+    itself it comes from ~/.config/nvim. --no-sync reuses the last copy."""
+    cache = f"{EDITOR_ROOT}/{ws}/config"
+    if not no_sync:
+        home = owner_home()
+        src = f"{home}/.cache/skyard/nvim/{ws}" if from_workstation else os.path.realpath(f"{home}/.config/nvim")
+        if not os.path.isdir(src) or not os.listdir(src):
+            die(f"no Neovim config found in {src}"
+                + (" (the wrapper copies it there; is rsync installed on both sides?)" if from_workstation else "")
+                + "; or start Neovim without it: --clean")
+        os.makedirs(f"{EDITOR_ROOT}/{ws}", mode=0o755, exist_ok=True)
+        tmp = tempfile.mkdtemp(dir=f"{EDITOR_ROOT}/{ws}", prefix="config.new.")
+        try:
+            shutil.copytree(src, f"{tmp}/nvim", symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            if os.path.lexists(cache):
+                remove_path(cache)
+            os.rename(tmp, cache)
+        except BaseException:
+            if os.path.lexists(tmp):
+                remove_path(tmp)
+            raise
+    if not os.path.isdir(f"{cache}/nvim"):
+        die("there is no copy of your config on the server yet: run once without --no-sync, or use --clean")
+    dest = f"{editor_dir(ws, name)}/config"
+    if os.path.lexists(dest):
+        remove_path(dest)
+    shutil.copytree(cache, dest, symlinks=True)
+    lchown_tree(dest, AGENT_UID, AGENT_GID)
+
+
+def editor_identity(cfg):
+    """(name, email) for commits you make in edit/shell: skyard.toml, else your ~/.gitconfig."""
+    name, email = cfg["editor_git_name"], cfg["editor_git_email"]
+    if not (name and email) and os.environ.get("SUDO_USER"):
+        gc = f"{pwd.getpwnam(os.environ['SUDO_USER']).pw_dir}/.gitconfig"
+        get = lambda k: subprocess.run(["git", "config", "--file", gc, k], capture_output=True, text=True).stdout.strip()
+        if os.path.isfile(gc):
+            name, email = name or get("user.name"), email or get("user.email")
+    return (name, email) if name and email else (None, None)
+
+
+def write_editor_env(edir, cfg, box):
+    name, email = editor_identity(cfg)
+    lines = [f"export SKYARD_DEV_URL={shlex.quote(dev_urls(require_session(box['project'], box['session']))[0] or '')}"]
+    if name:
+        for k in ("AUTHOR", "COMMITTER"):
+            lines.append(f"export GIT_{k}_NAME={shlex.quote(name)} GIT_{k}_EMAIL={shlex.quote(email)}")
+    path = f"{edir}/env"
+    if os.path.lexists(path):
+        remove_path(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chown(path, AGENT_UID, AGENT_GID)
+
+
 # --- Session containers ------------------------------------------------------
 # An interactive session runs in one long-lived container. pi (skyard run), Neovim
 # (skyard edit) and shells (skyard shell) are processes in it, started with docker exec, so
@@ -599,8 +810,14 @@ def share_set(port, on):
             pass
 
 
-def start_session_container(name, session, cfg):
+def start_session_container(name, session, cfg, workstation):
     port = session_dev_port(name, session, cfg)
+    try:
+        tools = ensure_editor_tools()
+    except (OSError, DeployError, urllib.error.URLError) as e:
+        tools = tools_dir() if os.path.isdir(tools_dir()) else None
+        print(f"skyard: warning: could not install the editor tools ({e}); skyard edit may not work "
+              "in this container", file=sys.stderr)
     addr, host = tailscale_info(cfg)
     cname = session_container(name, session)
     subprocess.run(["docker", "rm", "-f", cname], capture_output=True)   # leftover after a crash
@@ -608,6 +825,9 @@ def start_session_container(name, session, cfg):
                        labels={"project": name, "session": session, "sessionbox": "1", "dev_port": port})
     args[2:2] = ["-d", "--init"]
     args += session_volumes(cfg, name, session)
+    args += ["-v", f"{editor_dir(workstation, name)}:/editor"]
+    if tools:
+        args += ["-v", f"{tools}:/editor-tools:ro"]
     args += ["-e", f"PORT={cfg['dev_port']}", "-p", f"127.0.0.1:{port}:{cfg['dev_port']}"]
     if addr:
         args += ["-p", f"{addr}:{port}:{cfg['dev_port']}",
@@ -618,14 +838,16 @@ def start_session_container(name, session, cfg):
     if r.returncode != 0:
         die(f"could not start the session container: {r.stderr.strip()}")
     meta = require_session(name, session)
-    meta.update({"box": {"share_addr": addr, "share_host": host}, "shared": False})
+    meta.update({"box": {"share_addr": addr, "share_host": host, "workstation": workstation}, "shared": False})
     write_json(f"{sess_dir(name, session)}/meta.json", meta)
     audit("session_container_start", project=name, session=session, dev_port=port)
 
 
-def enter_session(name, session, cfg, share=False):
+def enter_session(name, session, cfg, share=False, workstation=None):
     """Attach to the session container, starting it if needed. Returns a handle for
-    exec_in_session and leave_session. Dies while a headless run holds the session."""
+    exec_in_session and leave_session. Dies while a headless run holds the session.
+    workstation: whose editor setup a new container mounts."""
+    workstation = workstation or workstation_name(None)
     with session_gate(name, session):
         fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_SH)
         if fd is None:
@@ -633,7 +855,7 @@ def enter_session(name, session, cfg, share=False):
         try:
             cname = session_container(name, session)
             if not container_running(cname):
-                start_session_container(name, session, cfg)
+                start_session_container(name, session, cfg, workstation)
             if share:
                 set_session_share(name, session, True)
         except BaseException:
@@ -642,6 +864,9 @@ def enter_session(name, session, cfg, share=False):
     meta = require_session(name, session)
     box = {"project": name, "session": session, "container": cname, "fd": fd,
            "dev_port": meta.get("dev_port"), **(meta.get("box") or {})}
+    if box.get("workstation") and box["workstation"] != workstation:
+        print(f"skyard: note: this session container was started from {box['workstation']}; "
+              f"it uses that workstation's editor setup", file=sys.stderr)
     print_dev_urls(name, session)
     return box
 
@@ -726,6 +951,12 @@ def stop_session_container(name, session, report=False):
     warnings = []
     ahead = export_branch(name, session, meta, cfg, warnings)
     print("Stopped the session container (and its dev server).")
+    if ahead and report and gh_repo(cfg):
+        last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
+        rec = last or {"run": "-", "status": "manual", "prompt": meta["title"], "message": ""}
+        pr, err = gh_publish(name, session, meta, rec, cfg)
+        print(f"Pull request: {pr['url']}" if pr else f"skyard: warning: {err}; publish later with: "
+              f"skyard sync {name} {session}")
     if report and ahead is not None:
         print(f"Session {session}: {ahead} commit(s) ahead of {meta['base_branch']} on {meta['branch']}.")
     return ahead
@@ -1069,7 +1300,8 @@ def pi_container_args(cfg, name, session, run_id):
     return args + session_volumes(cfg, name, session) + [cfg["image"]]
 
 
-def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None, share=False):
+def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None, share=False,
+              workstation=None):
     """session_mode: None (new), "continue", or a session ID.
     purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup").
     share: open the session's dev server to the VPN (interactive runs)."""
@@ -1099,7 +1331,7 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
         if pi_fd is None:
             die(f"pi already runs in session {session} (in another terminal)")
         try:
-            box = enter_session(name, session, cfg, share)
+            box = enter_session(name, session, cfg, share, workstation)
         except BaseException:
             os.close(pi_fd)
             raise
@@ -1501,7 +1733,8 @@ def cmd_run(a):
         die("the prompt is empty")
     if a.share and a.prompt is not None:
         die("--share is for interactive sessions (their dev server)")
-    rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale, share=a.share)
+    rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale, share=a.share,
+                    workstation=workstation_name(a) if getattr(a, "workstation", None) else None)
     if rec["mode"] == "headless":
         if a.json:
             print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
@@ -1622,6 +1855,98 @@ def cmd_sessions(a):
     rows = [{**m, "last_used": m["last_used"][:16].replace("T", " "),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
     print_table(rows, ["session", "last_used", "runs", "ahead", "dev", "title"])
+
+
+def choose_session(a, cfg, purpose):
+    """The session for skyard edit/shell: -s, -c, --new, the one running session container,
+    or ask."""
+    name = a.name
+    if a.new:
+        preflight(name, cfg)
+        session, _ = create_session(name, cfg, f"by hand ({purpose})")
+        print(f"New session {session} from {cfg['branch']}, without an agent (branch agent/{session}).")
+        return session
+    if a.session:
+        require_session(name, a.session)
+        return a.session
+    if a.continue_:
+        m = latest_session(name)
+        if not m:
+            die(f"{name} has no sessions yet: start one with skyard run {name}, or without an agent: --new")
+        return m["session"]
+    boxes = running_session_boxes(name)
+    if len(boxes) == 1:
+        return boxes[0]["session"]
+    root = f"{STATE}/{name}/sessions"
+    metas = [read_json(f"{root}/{s}/meta.json") for s in (os.listdir(root) if os.path.isdir(root) else [])]
+    metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
+    if not metas:
+        die(f"{name} has no sessions yet: start one with skyard run {name}, or without an agent: --new")
+    running = {b["session"] for b in boxes}
+    print(f"Which session of {name}?" + (" Several are running." if len(boxes) > 1 else ""))
+    for i, m in enumerate(metas, 1):
+        state = "running" if m["session"] in running else "       "
+        print(f"  {i:>2}) {m['session']}  {state}  {m['last_used'][:16].replace('T', ' ')}  {m['title'][:50]}")
+    print("   n) a new session from the base branch, without an agent")
+    try:
+        choice = input("> ").strip().lower()
+    except EOFError:
+        choice = ""
+    if choice == "n":
+        a.new = True
+        return choose_session(a, cfg, purpose)
+    if choice.isdigit() and 1 <= int(choice) <= len(metas):
+        return metas[int(choice) - 1]["session"]
+    die("no session chosen")
+
+
+def warn_if_merged(name, session):
+    meta = require_session(name, session)
+    last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
+    gone = git(gitdir(name), "rev-parse", "--verify", "-q", f"refs/heads/{meta['branch']}",
+               check=False).returncode != 0
+    if gone and last and last.get("ahead"):
+        print(f"skyard: note: {meta['branch']} is no longer in the repo (merged or dropped). New commits "
+              f"start it again on its old base; for a fresh start from {meta['base_branch']}: --new",
+              file=sys.stderr)
+
+
+def attach_tool(a, kind):
+    """skyard edit / skyard shell: your Neovim or a shell in the session container."""
+    require_root()
+    require_project(a.name)
+    if not sys.stdin.isatty():
+        die(f"skyard {kind} needs a terminal")
+    cfg = load_config(a.name)
+    session = choose_session(a, cfg, kind)
+    warn_if_merged(a.name, session)
+    ws = workstation_name(a)
+    clean = kind == "edit" and a.clean
+    running_ws = None   # a running container keeps the editor setup it was started with
+    if container_running(session_container(a.name, session)):
+        running_ws = (require_session(a.name, session).get("box") or {}).get("workstation")
+    if kind == "edit" and not clean and running_ws in (None, ws):
+        sync_editor_config(a.name, ws, bool(getattr(a, "workstation", None)), a.no_sync)
+    box = enter_session(a.name, session, cfg, a.share, ws)
+    try:
+        write_editor_env(editor_dir(box.get("workstation") or ws, a.name), cfg, box)
+        inner = ["/editor-tools/bin/skyard-tool", "edit-clean" if clean else kind]
+        tmux = cfg["editor_tmux"] and not a.no_tmux
+        argv = ["tmux", "-f", "/editor-tools/tmux.conf", "new-session", "-A", "-s", kind, *inner] if tmux else inner
+        audit(f"session_{kind}", project=a.name, session=session, workstation=ws)
+        rc = exec_in_session(box, argv)
+    finally:
+        leave_session(box, report=True)
+    if rc not in (0, None) and tmux:
+        print(f"skyard: {kind} ended with exit code {rc}; if tmux is the problem, try --no-tmux", file=sys.stderr)
+
+
+def cmd_edit(a):
+    attach_tool(a, "edit")
+
+
+def cmd_shell(a):
+    attach_tool(a, "shell")
 
 
 def cmd_share(a):
@@ -5043,8 +5368,25 @@ def build_parser():
     s.add_argument("--allow-stale", action="store_true",
                    help="start even if the base branch cannot be fetched from GitHub")
     s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN (interactive)")
+    s.add_argument("--workstation", help=argparse.SUPPRESS)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_run)
+
+    for kind, text in (("edit", "your Neovim (with your config) in a session's container"),
+                       ("shell", "a shell in a session's container")):
+        s = sub.add_parser(kind, help=text)
+        s.add_argument("name")
+        g = s.add_mutually_exclusive_group()
+        g.add_argument("-s", "--session", help="this session")
+        g.add_argument("-c", "--continue", dest="continue_", action="store_true", help="the latest session")
+        g.add_argument("--new", action="store_true", help="a new session from the base branch, without an agent")
+        s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN")
+        if kind == "edit":
+            s.add_argument("--clean", action="store_true", help="plain Neovim, without your config")
+            s.add_argument("--no-sync", action="store_true", help="use the copy of your config already on the server")
+        s.add_argument("--no-tmux", action="store_true", help="start without tmux")
+        s.add_argument("--workstation", help=argparse.SUPPRESS)
+        s.set_defaults(fn=cmd_edit if kind == "edit" else cmd_shell)
 
     s = sub.add_parser("share", help="open a running session's dev server to the VPN, or close it")
     s.add_argument("name")

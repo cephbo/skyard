@@ -3,6 +3,9 @@ exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("o
 import fcntl
 A.BACKUPS_ROOT = f"{R}/backups"
 A.ensure_group = lambda: os.getgid()
+A.AGENT_UID, A.AGENT_GID = os.getuid(), os.getgid()
+A.EDITOR_ROOT = f"{R}/editor"
+A.ensure_editor_tools = lambda: None   # tested in test_v16; no downloads here
 A.cmd_setup(ns())
 src = f"{R}/src"; os.makedirs(src)
 sh("git init -q -b main && git config user.name t && git config user.email t@t && echo a > a.txt && git add -A && git commit -qm init", src)
