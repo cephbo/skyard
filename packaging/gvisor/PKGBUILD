@@ -1,0 +1,34 @@
+# gVisor for skyard: the official release archive, packaged with its gvisor-bin/ sidecars.
+#
+# The AUR packages (gvisor, gvisor-bin, gvisor-git) install only runsc and the containerd
+# shim. Since late 2026, runsc needs the sidecar binaries in a gvisor-bin/ directory next to
+# itself, and without them every container fails with:
+#   sidecar "gvisor_sentry" not usable: stat /usr/bin/gvisor-bin/gvisor_sentry: no such file
+#
+# Build and install as your normal user (install.sh does this for you):
+#   cd packaging/gvisor && makepkg -si
+#
+# New gVisor release: check that it exists on https://github.com/google/gvisor/releases, set
+# pkgver, run updpkgsums (package pacman-contrib), then makepkg -si. Containers that already
+# run keep the old version; new ones get the new one. No Docker restart needed.
+pkgname=gvisor-local
+pkgver=20261116.0
+pkgrel=1
+pkgdesc='gVisor runsc with its gvisor-bin sidecars, from the official release archive'
+arch=('x86_64')
+url='https://gvisor.dev'
+license=('Apache-2.0')
+optdepends=('docker: for Docker runtime support')
+provides=('gvisor' 'runsc')
+conflicts=('gvisor' 'gvisor-bin' 'gvisor-git')
+options=('!strip' '!debug')
+source=("gvisor-x86_64-$pkgver.tar.zst::https://github.com/google/gvisor/releases/download/release-$pkgver/gvisor-x86_64.tar.zstd")
+sha512sums=('a34261504066142b6c1cc4d1813bb2d092761675416e350edc98c4cc66469b63b6f41acdeed09681b6c717c00e80e437f5f2f9c8d37705b8a9260632867c2b7d')
+
+package() {
+  install -Dm755 runsc "$pkgdir/usr/bin/runsc"
+  install -Dm755 containerd-shim-runsc-v1 "$pkgdir/usr/bin/containerd-shim-runsc-v1"
+  [[ -f gvisor-bin/gvisor_sentry ]] || { echo "gvisor-bin/gvisor_sentry missing from the archive" >&2; return 1; }
+  install -d "$pkgdir/usr/bin/gvisor-bin"
+  install -m755 gvisor-bin/* "$pkgdir/usr/bin/gvisor-bin/"
+}

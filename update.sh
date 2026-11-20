@@ -11,7 +11,8 @@
 #      `skyard setup` and `skyard router-sync` after a CLI change, restarting Hermes after a skill change
 #   3. runs new one-time steps from migrations/ (see migrations/README.md), each only once
 #   4. tells you about changed templates it never touches itself (host.nft, the Caddy and Hermes
-#      compose files, the workstation wrapper, the completion there), with the command to see the diff
+#      compose files, the workstation wrapper, the completion there, the gVisor package), with the
+#      command to see the diff
 #   5. records what it applied in /var/lib/skyard/update-state.json and runs `skyard doctor`
 #
 # It stops at the first error; fix the cause and run it again.
@@ -78,6 +79,7 @@ TEMPLATES=(
   "hermes/compose.yml|Hermes' compose file|merge into Hermes' compose file, then: docker compose up -d"
   "workstation/skyard|the wrapper on your workstation|on your workstation, after git pull: ./workstation/install.sh"
   "workstation/install.sh|the installer on your workstation|on your workstation, after git pull: ./workstation/install.sh"
+  "packaging/gvisor/PKGBUILD|the installed package gvisor-local|as your user: cd packaging/gvisor && makepkg -si"
 )
 
 # --- State of the last update -------------------------------------------------------------

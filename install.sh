@@ -12,6 +12,7 @@
 #   SKYARD_HERMES_NET=172.31.0.0/24   Hermes' compose network (allowed to SSH in)
 #   SKYARD_AGENT_SUBNET=172.30.0.0/24 subnet of the coding agents' network (skyard-net)
 #   SKYARD_ROUTER_DIR=/var/lib/docker/compose/caddy   compose dir of the router Caddy, if it exists
+#   SKYARD_GVISOR=0              skip gVisor: build nothing, use Docker's default runtime (runc)
 #   SKYARD_HOST_FIREWALL=1       also enable the nftables host firewall (only after you adjusted
 #                                /etc/nftables.d/host.nft; default: install it, don't enable it)
 set -Eeuo pipefail
@@ -22,6 +23,7 @@ HERMES="${SKYARD_HERMES:-1}"
 HERMES_NET="${SKYARD_HERMES_NET:-172.31.0.0/24}"
 AGENT_SUBNET="${SKYARD_AGENT_SUBNET:-172.30.0.0/24}"
 ROUTER_DIR="${SKYARD_ROUTER_DIR:-}"
+GVISOR="${SKYARD_GVISOR:-1}"
 
 say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
@@ -57,6 +59,43 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || di
 systemctl enable --now docker.service >/dev/null
 docker info >/dev/null 2>&1 || die "docker is not running"
 
+# --- 1b. gVisor --------------------------------------------------------------------
+# Agent, build and app containers run under gVisor (runtime = "runsc"). The AUR packages lack
+# its sidecar binaries, so we build our own package from packaging/gvisor (see its PKGBUILD).
+if [ "$GVISOR" = 1 ]; then
+  say "gVisor"
+  want=$(sed -n 's/^pkgver=//p' "$REPO/packaging/gvisor/PKGBUILD")
+  have=$(pacman -Q gvisor-local 2>/dev/null | awk '{print $2}' | cut -d- -f1)
+  if [ "$have" = "$want" ]; then
+    note "gvisor-local $have installed"
+  else
+    for p in gvisor gvisor-bin gvisor-git; do
+      if pacman -Q "$p" >/dev/null 2>&1; then
+        die "remove the AUR package $p first, it lacks gVisor's sidecar binaries: pacman -Rns $p"
+      fi
+    done
+    builder="${SUDO_USER:-}"
+    if [ -z "$builder" ] || [ "$builder" = root ]; then
+      die "makepkg needs a normal user: run install.sh with sudo from your account (or SKYARD_GVISOR=0 to skip gVisor)"
+    fi
+    pacman -S --needed --noconfirm base-devel >/dev/null
+    build=$(mktemp -d)
+    install -m 644 "$REPO/packaging/gvisor/PKGBUILD" "$build/PKGBUILD"
+    chown -R "$builder" "$build"
+    (cd "$build" && sudo -u "$builder" makepkg --noconfirm) | sed 's/^/    /'
+    pacman -U --noconfirm "$build"/gvisor-local-*.pkg.tar.zst >/dev/null
+    rm -rf "$build"
+    note "gvisor-local $want installed"
+  fi
+  if ! docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'; then
+    runsc install >/dev/null 2>&1
+    systemctl restart docker.service
+    note "registered runsc with Docker (the default runtime stays runc)"
+  fi
+  runsc --network=none "do" true >/dev/null 2>&1 || die "gVisor doesn't start: try sudo runsc --network=none do true"
+  note "gVisor starts"
+fi
+
 # --- 2. Files ------------------------------------------------------------------
 say "Files in /opt/skyard"
 install -d -m 755 /opt/skyard/bin /opt/skyard/sbin /opt/skyard/hermes/bin /opt/skyard/hermes/skills/skyard
@@ -73,6 +112,10 @@ note "skyard $(/opt/skyard/bin/skyard --version 2>/dev/null | awk '{print $2}') 
 # --- 3. Layout, group, global config ---------------------------------------------
 say "Directories and config"
 /opt/skyard/bin/skyard setup | sed 's/^/    /'
+if [ "$GVISOR" != 1 ] && grep -qE '^runtime[[:space:]]*=[[:space:]]*"runsc"' /etc/skyard/skyard.toml; then
+  sed -i -E 's|^runtime[[:space:]]*=[[:space:]]*"runsc".*$|runtime = "runc"            # Docker'"'"'s default runtime; "runsc" = gVisor (packaging/gvisor)|' /etc/skyard/skyard.toml
+  note "runtime = \"runc\" in /etc/skyard/skyard.toml (SKYARD_GVISOR=0)"
+fi
 
 # --- 4. Network for the coding agents -------------------------------------------------
 say "Docker network skyard-net"
