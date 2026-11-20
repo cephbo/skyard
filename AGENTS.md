@@ -21,6 +21,13 @@ Read README.md first: it explains the components, data flows and network limits.
 - **Never run git as root inside an agent workspace.** The agent controls its `.git/config`
   (`core.fsmonitor`, `core.pager`, …). Work on workspaces only through `sandbox_sh` (uid 1000,
   no network). Commits leave a workspace only as git bundles, which are checked before import.
+- **Session locks:** a headless run (and rebase, drop, prune) holds the session lock exclusively;
+  each process attached to a session container (pi, editor, shell) holds it shared. Taking and
+  giving back these locks, and starting and stopping the container, happen under `session_gate`,
+  so whoever leaves last stops the container without racing someone who arrives.
+- **Dev servers stay private unless shared:** published on `127.0.0.1` only, plus the VPN address,
+  where `sbin/firewall` drops everything into `br-skyard` except `SKYARD-SHARE` rules from
+  `tailscale0`. A container always starts unshared.
 - **The bare repo is the source of truth**: hooks off (`core.hooksPath=/dev/null`), fsck on,
   no non-fast-forward pushes and no deletions.
 - **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and
