@@ -389,6 +389,9 @@ How the wrapper behaves:
 - **One shared SSH connection** (`ControlMaster`). The first call connects, and the following ones
   reuse that connection for 10 minutes. This applies only to the wrapper, not to your other `ssh`
   sessions. `SKYARD_SSH_MUX=0` turns it off.
+- **`skyard edit` copies your Neovim config** (`SKYARD_NVIM_CONFIG`, default `~/.config/nvim`)
+  to the server with rsync first, so rsync is needed on both sides. Configs and plugins are kept
+  apart per workstation (`SKYARD_WORKSTATION`, default the short hostname).
 - **Dev servers are forwarded.** While an interactive `run` (or `edit`, `shell`) is open, the
   wrapper forwards the dev port of every running session container to the same port on your
   machine, so `http://localhost:<port>` works there. This needs the shared connection.
@@ -431,6 +434,8 @@ for example a renamed config key, a new unit to enable, or apps to redeploy, add
 
 ```
 skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest (-c) or a given one (-s)
+skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a session's container
+skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
 skyard runs / status / logs / wait         follow runs
 skyard sessions / branches / diff / log    look at the work
@@ -451,8 +456,8 @@ skyard doctor                              check the host
 
 | Short | Long | Commands |
 |---|---|---|
-| `-c` | `--continue` | `run` |
-| `-s` | `--session` | `run`, `log`; `--service` in `app-logs` |
+| `-c` | `--continue` | `run`, `edit`, `shell` |
+| `-s` | `--session` | `run`, `edit`, `shell`, `share`, `log`; `--service` in `app-logs` |
 | `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
@@ -465,7 +470,8 @@ Options are never abbreviated: `--purge` has to be typed out.
 ## Interactive sessions and the dev server
 
 An interactive session runs in one session container. Whatever you open in it runs there side
-by side: pi (`skyard run`), and in later versions an editor and shells. The first one starts the
+by side: pi (`skyard run`), your editor (`skyard edit`) and shells (`skyard shell`), each from its
+own terminal and in any order. The first one starts the
 container, and when the last one closes, skyard stops it, exports new commits to the bare repo,
 and the dev server ends with it. A headless run (`-p`) keeps a container of its own, and while
 anyone is attached to a session, headless runs, `rebase` and `drop` treat it as busy.
@@ -498,6 +504,31 @@ unshared.
   refuses unknown host names), through `$SKYARD_SHARE_HOST` rather than committed config.
 - Plain HTTP: browser features that need a secure context (service workers, camera, clipboard)
   work on `localhost`, but not on the shared URL.
+
+**Editing by hand.** `skyard edit <p>` opens Neovim with your own config in the session
+container, next to pi and the dev server. Your edits happen inside the container, so the dev
+server reloads at once.
+
+- **Which session:** with `-s` or `-c` as for `run`. Without them, the one session whose container
+  is running; otherwise skyard asks. `--new` starts a session from the base branch without an
+  agent, to work by hand.
+- **Your config:** the workstation wrapper copies `~/.config/nvim` to the server with rsync before
+  each `skyard edit` (only changes travel), and skyard puts it into the container. Plugins,
+  language servers and parsers install themselves on the first start and stay, per workstation
+  and project (in `/var/lib/skyard/editor`), so the next start is quick. `--no-sync` reuses the
+  last copy (slow connection); `--clean` starts Neovim without your config.
+- **Neovim and lazygit** come from pinned release archives (checksums checked), not from the
+  agent image, so LazyVim's needs are met. Yanks reach your workstation's clipboard through the
+  terminal (OSC 52), if your terminal supports it.
+- **Committing:** lazygit in Neovim (`<leader>gg` in LazyVim), or git in a `skyard shell`. Your
+  commits get your name (`editor_git_name`/`editor_git_email`, or your `~/.gitconfig` on the
+  server). When the container stops, skyard exports them to the bare repo, as after a run (in
+  GitHub mode it also updates the pull request). Uncommitted changes stay in the workspace.
+- **tmux:** `edit` and `shell` run inside tmux in the container, so after a dropped connection the
+  same command brings you back where you were. `--no-tmux` (or `editor_tmux = false`) skips it if
+  it causes trouble with your terminal.
+- `skyard shell <p>` is the same with a shell, for git, lazygit, or starting the dev server
+  yourself in a session without pi.
 
 ## Tests
 
