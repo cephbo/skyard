@@ -37,13 +37,13 @@ def InlinePopen(args, **kw):
         return None
     return real_popen(args, **kw)
 A.subprocess.Popen = InlinePopen
-A.cmd_redeploy(ns(name="app", target="staging", yes=False, wait=False, json=False))
+A.cmd_redeploy(ns(name="app", target="staging", all=False, yes=False, wait=False, json=False))
 A.subprocess.Popen = real_popen
 after = A.instance_state("app", "staging")
 print("same release:", before["release"] == after["release"], "| new containers:", set(before["containers"].values()) != set(after["containers"].values()))
 print("history has no duplicate:", after["history"].count(after["release"]) == 1)
 try:
-    A.cmd_redeploy(ns(name="app", target="prod", yes=True, wait=False, json=False))
+    A.cmd_redeploy(ns(name="app", target="prod", all=False, yes=True, wait=False, json=False))
 except SystemExit:
     print("redeploy prod refused: not deployed")
 
