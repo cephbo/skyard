@@ -28,6 +28,10 @@ Read README.md first: it explains the components, data flows and network limits.
 - **Dev servers stay private unless shared:** published on `127.0.0.1` only, plus the VPN address,
   where `sbin/firewall` drops everything into `br-skyard` except `SKYARD-SHARE` rules from
   `tailscale0`. A container always starts unshared.
+- **Editor data is per workstation and project** (`/var/lib/skyard/editor/<ws>/<project>`,
+  writable by the container user), never shared between projects: an agent could plant code in
+  plugins that then runs in your editor, and it must stay inside that project's sandbox. Neovim
+  and lazygit are pinned with checksums in `EDITOR_TOOLS`.
 - **The bare repo is the source of truth**: hooks off (`core.hooksPath=/dev/null`), fsck on,
   no non-fast-forward pushes and no deletions.
 - **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and
@@ -98,6 +102,8 @@ Read README.md first: it explains the components, data flows and network limits.
   `install.sh`.
 - **Existing hosts need a one-time step** (enable a unit, rename a key, redeploy): add
   `migrations/NNNN-*.sh`. It must be safe to run twice; see `migrations/README.md`.
+- **New Neovim or lazygit release:** version, URL and sha256 in `EDITOR_TOOLS`, checked against
+  the project's published checksums. Hosts install it at the next session container start.
 - **New gVisor release:** new `pkgver` and checksum in `packaging/gvisor/PKGBUILD` (its header
   says how). Hosts rebuild it themselves; `update.sh` points them to it.
 - **Changed Hermes behaviour:** update `hermes/SKILL.md` (`update.sh` restarts Hermes).
