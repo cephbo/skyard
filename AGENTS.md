@@ -73,8 +73,13 @@ Read README.md first: it explains the components, data flows and network limits.
   - It never touches templates (`host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*`;
     the workstation has its own `workstation/install.sh`).
   - Host changes beyond that go into `migrations/`.
-- **Dropped:** gVisor (the AUR packages lack the sidecar; `runtime` stays configurable).
-  `ControlMaster` lives only in the workstation wrapper, not globally.
+- **gVisor:**
+  - The global `runtime` (default `runsc`) applies to agent, build and app containers alike;
+    projects can fall back to `runc` in `project.toml`.
+  - It comes from `packaging/gvisor` (package `gvisor-local`): the AUR packages lack the
+    `gvisor-bin/` sidecars that `runsc` needs. `update.sh` treats the PKGBUILD as a template;
+    `install.sh` builds it. `skyard doctor` checks the runtime and the sidecars.
+- **Dropped:** `ControlMaster` lives only in the workstation wrapper, not globally.
 
 ## Checklists
 
@@ -86,5 +91,7 @@ Read README.md first: it explains the components, data flows and network limits.
   `install.sh`.
 - **Existing hosts need a one-time step** (enable a unit, rename a key, redeploy): add
   `migrations/NNNN-*.sh`. It must be safe to run twice; see `migrations/README.md`.
+- **New gVisor release:** new `pkgver` and checksum in `packaging/gvisor/PKGBUILD` (its header
+  says how). Hosts rebuild it themselves; `update.sh` points them to it.
 - **Changed Hermes behaviour:** update `hermes/SKILL.md` (`update.sh` restarts Hermes).
   Hermes picks skills by their description.

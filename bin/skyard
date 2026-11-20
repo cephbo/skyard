@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -57,7 +57,7 @@ BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 
 DEFAULTS = {
     "image": "ghcr.io/hambn/pi-agent:ubuntu-browser",
-    "runtime": "runc",                 # set to "runsc" once gVisor works
+    "runtime": "runsc",                # gVisor; "runc" = Docker's default runtime
     "network": "skyard-net",
     "dns": ["1.1.1.1", "9.9.9.9"],
     "env_file": f"{ETC}/secrets/openrouter.env",
@@ -110,7 +110,7 @@ GLOBAL_TEMPLATE = """\
 # in /etc/skyard/projects/<name>/project.toml.
 
 image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
-runtime = "runc"            # "runsc" = gVisor, once installed
+runtime = "runsc"           # gVisor (packaging/gvisor); "runc" = Docker's default runtime
 network = "skyard-net"
 dns = ["1.1.1.1", "9.9.9.9"]
 env_file = "/etc/skyard/secrets/openrouter.env"
@@ -166,7 +166,7 @@ upstream = {upstream}       # where the repo was imported from (informational)
 # timeout_minutes = 60
 # memory = "4g"
 # cpus = "2"
-# runtime = "runc"
+# runtime = "runc"          # if a toolchain doesn't work under gVisor
 
 # GitHub mode: main lives on GitHub, agent branches become pull requests.
 {github}
@@ -2087,8 +2087,16 @@ def cmd_doctor(a):
     check(rc == 0, f"docker daemon reachable ({server or 'no'})", "is docker running?")
     if rc == 0:
         rc, runtimes = out(["docker", "info", "--format", "{{json .Runtimes}}"])
-        check(cfg["runtime"] in (json.loads(runtimes) if rc == 0 else {}),
-              f"runtime '{cfg['runtime']}' available", "set runtime = \"runc\" or install it")
+        runtimes = json.loads(runtimes) if rc == 0 else {}
+        check(cfg["runtime"] in runtimes, f"runtime '{cfg['runtime']}' available",
+              "install gVisor (README: gVisor) or set runtime = \"runc\"" if cfg["runtime"] == "runsc"
+              else "install it or set runtime = \"runc\"")
+        if cfg["runtime"] == "runsc" and "runsc" in runtimes:
+            path = runtimes["runsc"].get("path") or "runsc"
+            path = shutil.which(path) or path
+            sentry = os.path.join(os.path.dirname(path), "gvisor-bin", "gvisor_sentry")
+            check(os.path.isfile(sentry), f"gVisor sidecars next to {path}",
+                  f"{sentry} is missing (the AUR packages lack it): install packaging/gvisor")
         rc, pulled = out(["docker", "image", "inspect", cfg["image"], "--format", "{{.Metadata.LastTagTime}}"])
         check(rc == 0, f"image {cfg['image']} present", f"sudo docker pull {cfg['image']}")
         m = re.match(r"(\d{4}-\d{2}-\d{2})", pulled or "")
