@@ -2,7 +2,8 @@
 # /opt/skyard/sbin/firewall - iptables rules for skyard containers.
 # Applied at boot by skyard-firewall.service (after Docker); safe to re-run at any time.
 #
-#   br-skyard  coding agent containers: internet only
+#   br-skyard  coding agent containers: internet only; dev servers of interactive sessions
+#              can be opened to the VPN one by one (SKYARD-SHARE, `skyard share`)
 #   br-hermes  Hermes: internet, plus SSH on the host (for skyard-gate)
 #   APPS       deployed apps (one network per instance, inside this range): internet
 #              only, plus their own network; Docker keeps different app networks apart
@@ -13,6 +14,7 @@ PRIVATE="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
 APPS="${SKYARD_APPS_POOL:-10.234.0.0/16}"   # must match deploy_subnet_pool in /etc/skyard/skyard.toml
 AGENTS_IF="br-skyard"
 HERMES_IF="br-hermes"
+SHARE_IF="tailscale0"   # VPN interface for shared dev servers; must match share_interface in skyard.toml
 
 # Remove the chains of the setup before the rename (agents -> skyard), if still present.
 for OLD in AGENTS-IN:INPUT AGENTS-FWD:DOCKER-USER; do
@@ -29,9 +31,19 @@ iptables -C INPUT -j SKYARD-IN 2>/dev/null || iptables -I INPUT -j SKYARD-IN
 iptables -N DOCKER-USER 2>/dev/null || true
 iptables -C DOCKER-USER -j SKYARD-FWD 2>/dev/null || iptables -I DOCKER-USER -j SKYARD-FWD
 
+# Shared dev servers: one rule per port in SKYARD-SHARE, written by `skyard share`. Unlike the
+# other chains, it is kept when this script runs again.
+iptables -N SKYARD-SHARE 2>/dev/null || true
+
 # Replies to allowed connections always pass.
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+
+# Into the agent containers: nothing from outside, except the dev servers of interactive
+# sessions. They are published on 127.0.0.1 (reached through the host, not forwarded) and on
+# the VPN address, where only shared ones pass.
+iptables -A SKYARD-FWD -i "$SHARE_IF" -o "$AGENTS_IF" -j SKYARD-SHARE
+iptables -A SKYARD-FWD -o "$AGENTS_IF" ! -i "$AGENTS_IF" -j DROP
 
 # Traffic to the host itself
 iptables -A SKYARD-IN -i "$AGENTS_IF" -j DROP

@@ -23,6 +23,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -33,7 +34,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -68,6 +69,11 @@ DEFAULTS = {
     "cpus": "2",
     "pids_limit": 512,
     "shm_size": "1g",
+    "dev_port": 3000,                  # dev servers in session containers listen here ($PORT)
+    "dev_port_range": [30000, 30999],  # host ports for them, one per session (127.0.0.1)
+    "share_interface": "tailscale0",   # skyard share: the VPN interface (must match sbin/firewall)
+    "share_address": "",               # its address; empty: from `tailscale status`
+    "share_host": "",                  # host name in shared URLs; empty: the MagicDNS name
     "git_name": "skyard",
     "git_email": "skyard@localhost",
     "branch": "main",
@@ -131,6 +137,14 @@ git_email = "skyard@localhost"
 # GitHub token for projects with a [github] section (never mounted into containers)
 github_env = "/etc/skyard/secrets/github.env"
 
+# Interactive sessions run in a session container. Its dev server listens on $PORT
+# (dev_port) and is published on 127.0.0.1 with a port from dev_port_range, which the
+# workstation wrapper forwards; `skyard share` also opens it to the VPN.
+# dev_port = 3000
+# dev_port_range = [30000, 30999]
+# share_address = ""         # empty: from `tailscale status`
+# share_host = ""            # empty: the MagicDNS name
+
 # Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
 # app_domain = "app.example.com"
 # router_dir = "/var/lib/docker/compose/router"
@@ -186,6 +200,24 @@ AGENTS_MD_TEMPLATE = """\
   and start your final message with `BLOCKED: ` followed by your question.
 - When you are done, end with a short summary: what you changed, and how
   to test it.
+"""
+
+DEV_RULES = """
+## Dev server (interactive session)
+
+The user can open a dev server you start in this container in their browser.
+- Listen on 0.0.0.0 and port $PORT ({port}), for example:
+  `npm run dev -- --host 0.0.0.0 --port $PORT > /tmp/dev.log 2>&1 &`
+  Keep it running in the background, and read /tmp/dev.log when something breaks.
+- There is only this one port. If the app has a separate backend, run it on another
+  port and let the dev server proxy /api to it.
+- Tell the user when it runs; they open it at the URL skyard showed them.
+"""
+
+DEV_SHARE_RULE = """\
+- Others may open it as {host}. If the dev server only answers requests for
+  localhost, allow that name on the command line or through an environment
+  variable (it is in $SKYARD_SHARE_HOST), not in committed config.
 """
 
 DEPLOY_SETUP_PROMPT = """\
@@ -383,15 +415,35 @@ def require_session(name, session):
     return meta
 
 
-def lock_session(name, session):
-    """Exclusive, non-blocking lock. Returns the fd (kept open) or None if busy."""
-    fd = os.open(f"{sess_dir(name, session)}/lock", os.O_RDWR | os.O_CREAT, 0o600)
+def _flock(path, mode):
+    """Non-blocking flock on path. Returns the fd (kept open) or None if busy."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
         return None
     return fd
+
+
+@contextlib.contextmanager
+def session_gate(name, session):
+    """Serializes taking and giving back session locks, and starting and stopping the session
+    container, so whoever leaves last never races with someone arriving."""
+    fd = os.open(f"{sess_dir(name, session)}/gate", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def lock_session(name, session):
+    """Exclusive, non-blocking lock (headless runs, rebase, drop, prune). Returns the fd (kept
+    open) or None if busy: another run, or anyone attached to the session container (they
+    hold it shared)."""
+    with session_gate(name, session):
+        return _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_EX)
 
 
 # --- Docker ------------------------------------------------------------------
@@ -430,6 +482,268 @@ def sandbox_sh(cfg, workspace, script, mounts=(), timeout=300):
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", "helper timed out")
+
+
+# --- Session containers ------------------------------------------------------
+# An interactive session runs in one long-lived container. pi (skyard run), Neovim
+# (skyard edit) and shells (skyard shell) are processes in it, started with docker exec, so
+# they share the files and the dev server. Whoever arrives first starts it; whoever leaves
+# last stops it. Each attached process holds the session lock shared, so headless runs,
+# rebase and drop see the session as busy.
+
+def session_container(name, session):
+    return f"skyard-sess-{name}-{session}"
+
+
+def container_running(cname):
+    r = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}}", cname],
+                       capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+def running_session_boxes(name=None):
+    """Running session containers: [{project, session, container, dev_port}]."""
+    flt = ["--filter", "label=skyard.sessionbox=1"] + (["--filter", f"label=skyard.project={name}"] if name else [])
+    r = subprocess.run(["docker", "ps", *flt, "--format",
+                        '{{.Names}} {{.Label "skyard.project"}} {{.Label "skyard.session"}} {{.Label "skyard.dev_port"}}'],
+                       capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            out.append({"container": parts[0], "project": parts[1], "session": parts[2],
+                        "dev_port": int(parts[3]) if parts[3].isdigit() else None})
+    return out
+
+
+def session_volumes(cfg, name, session):
+    if not os.path.isfile(cfg["env_file"]):
+        die(f"missing secrets file {cfg['env_file']}")
+    args = []
+    for d in cfg["dns"]:
+        args += ["--dns", d]
+    return args + ["-v", f"{ws_dir(name, session)}:/workspace",
+                   "-v", f"{sess_dir(name, session)}/pi:/pi",
+                   "-w", "/workspace",
+                   "-e", "PI_CODING_AGENT_DIR=/pi",
+                   "--env-file", cfg["env_file"]]
+
+
+def port_free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def session_dev_port(name, session, cfg):
+    """The session's host port for its dev server: picked once, then kept."""
+    meta = require_session(name, session)
+    if meta.get("dev_port"):
+        return meta["dev_port"]
+    used = set()
+    for proj in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else []):
+        root = f"{STATE}/{proj}/sessions"
+        for s in (os.listdir(root) if os.path.isdir(root) else []):
+            m = read_json(f"{root}/{s}/meta.json")
+            if m and m.get("dev_port"):
+                used.add(m["dev_port"])
+    lo, hi = cfg["dev_port_range"]
+    for port in range(int(lo), int(hi) + 1):
+        if port not in used and port_free(port):
+            meta["dev_port"] = port
+            write_json(f"{sess_dir(name, session)}/meta.json", meta)
+            return port
+    die(f"no free port left in dev_port_range ({lo}-{hi}); drop old sessions or widen it")
+
+
+def tailscale_info(cfg):
+    """(address, host name) to share dev servers on, or (None, None) without a VPN."""
+    addr, host = cfg["share_address"], cfg["share_host"]
+    if not addr or not host:
+        try:
+            r = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10)
+            me = json.loads(r.stdout).get("Self", {}) if r.returncode == 0 else {}
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            me = {}
+        addr = addr or next((ip for ip in me.get("TailscaleIPs") or [] if ":" not in ip), "")
+        host = host or (me.get("DNSName") or "").rstrip(".")
+    return (addr or None), (host or addr or None)
+
+
+SHARE_CHAIN = "SKYARD-SHARE"
+
+
+def share_rule(port):
+    return ["-p", "tcp", "-m", "conntrack", "--ctstate", "DNAT", "--ctorigdstport", str(port), "-j", "ACCEPT"]
+
+
+def share_active(port):
+    return subprocess.run(["iptables", "-C", SHARE_CHAIN, *share_rule(port)],
+                          capture_output=True).returncode == 0
+
+
+def share_set(port, on):
+    """Open (or close) a dev port on the VPN address: a rule in SKYARD-SHARE (sbin/firewall)."""
+    if on:
+        if subprocess.run(["iptables", "-n", "-L", SHARE_CHAIN], capture_output=True).returncode != 0:
+            die(f"firewall chain {SHARE_CHAIN} is missing: install the current /opt/skyard/sbin/firewall, "
+                "then: sudo systemctl restart skyard-firewall")
+        if not share_active(port):
+            subprocess.run(["iptables", "-A", SHARE_CHAIN, *share_rule(port)], check=True)
+    else:
+        while subprocess.run(["iptables", "-D", SHARE_CHAIN, *share_rule(port)],
+                             capture_output=True).returncode == 0:
+            pass
+
+
+def start_session_container(name, session, cfg):
+    port = session_dev_port(name, session, cfg)
+    addr, host = tailscale_info(cfg)
+    cname = session_container(name, session)
+    subprocess.run(["docker", "rm", "-f", cname], capture_output=True)   # leftover after a crash
+    args = docker_base(cfg, cfg["network"], name=cname,
+                       labels={"project": name, "session": session, "sessionbox": "1", "dev_port": port})
+    args[2:2] = ["-d", "--init"]
+    args += session_volumes(cfg, name, session)
+    args += ["-e", f"PORT={cfg['dev_port']}", "-p", f"127.0.0.1:{port}:{cfg['dev_port']}"]
+    if addr:
+        args += ["-p", f"{addr}:{port}:{cfg['dev_port']}",
+                 "-e", f"SKYARD_SHARE_HOST={host}", "-e", f"__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS={host}"]
+    args += ["--entrypoint", "sleep", cfg["image"], "infinity"]
+    share_set(port, False)   # a fresh container starts unshared
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"could not start the session container: {r.stderr.strip()}")
+    meta = require_session(name, session)
+    meta.update({"box": {"share_addr": addr, "share_host": host}, "shared": False})
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("session_container_start", project=name, session=session, dev_port=port)
+
+
+def enter_session(name, session, cfg, share=False):
+    """Attach to the session container, starting it if needed. Returns a handle for
+    exec_in_session and leave_session. Dies while a headless run holds the session."""
+    with session_gate(name, session):
+        fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_SH)
+        if fd is None:
+            die(f"session {session} is busy with a headless run (see: skyard runs {name})")
+        try:
+            cname = session_container(name, session)
+            if not container_running(cname):
+                start_session_container(name, session, cfg)
+            if share:
+                set_session_share(name, session, True)
+        except BaseException:
+            os.close(fd)
+            raise
+    meta = require_session(name, session)
+    box = {"project": name, "session": session, "container": cname, "fd": fd,
+           "dev_port": meta.get("dev_port"), **(meta.get("box") or {})}
+    print_dev_urls(name, session)
+    return box
+
+
+def set_session_share(name, session, on):
+    meta = require_session(name, session)
+    box = meta.get("box") or {}
+    if on and not box.get("share_addr"):
+        die("this session container was started without a VPN address (Tailscale not running, "
+            "or share_address unset); close all its terminals, then start it again")
+    share_set(meta["dev_port"], on)
+    meta["shared"] = on
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("share", project=name, session=session, on=on, dev_port=meta["dev_port"])
+
+
+def dev_urls(meta):
+    port = meta.get("dev_port")
+    local = f"http://localhost:{port}" if port else None
+    host = (meta.get("box") or {}).get("share_host")
+    shared = f"http://{host}:{port}" if port and host and meta.get("shared") else None
+    return local, shared
+
+
+def print_dev_urls(name, session):
+    meta = require_session(name, session)
+    local, shared = dev_urls(meta)
+    print(f"Dev server: {local}   (in the container: 0.0.0.0:$PORT)")
+    if shared:
+        print(f"Shared:     {shared}   (VPN; stop with: skyard share {name} -s {session} off)")
+
+
+def exec_in_session(box, argv, env=None):
+    """Run argv in the session container, attached to this terminal. Hangups and Ctrl-C reach
+    only the process in the container, so skyard can still clean up afterwards."""
+    args = ["docker", "exec", "-it"]
+    env = {**({"TERM": os.environ["TERM"]} if os.environ.get("TERM") else {}), **(env or {})}
+    for k, v in env.items():
+        args += ["-e", f"{k}={v}"]
+    args += [box["container"], *argv]
+    hup = []
+    old = {s: signal.signal(s, (lambda *_: hup.append(1)) if s == signal.SIGHUP else (lambda *_: None))
+           for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    try:
+        rc = subprocess.run(args).returncode
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+    if hup:   # the terminal is gone: finish quietly instead of failing on output
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+    return rc
+
+
+def leave_session(box, report=False):
+    """Detach; the last one to leave stops the container (the dev server ends with it) and
+    exports new commits. Returns True if it stopped the container."""
+    name, session = box["project"], box["session"]
+    os.close(box["fd"])
+    with session_gate(name, session):
+        fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_EX)
+        if fd is None:
+            return False   # someone else is still attached
+        try:
+            stop_session_container(name, session, report)
+        finally:
+            os.close(fd)
+    return True
+
+
+def stop_session_container(name, session, report=False):
+    meta = require_session(name, session)
+    cfg = load_config(name)
+    if meta.get("dev_port"):
+        share_set(meta["dev_port"], False)
+    subprocess.run(["docker", "stop", "-t", "3", session_container(name, session)], capture_output=True)
+    meta.pop("box", None)
+    meta["shared"] = False
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    audit("session_container_stop", project=name, session=session)
+    warnings = []
+    ahead = export_branch(name, session, meta, cfg, warnings)
+    print("Stopped the session container (and its dev server).")
+    if report and ahead is not None:
+        print(f"Session {session}: {ahead} commit(s) ahead of {meta['base_branch']} on {meta['branch']}.")
+    return ahead
+
+
+def pick_running_session(name, session=None):
+    boxes = running_session_boxes(name)
+    if session:
+        require_session(name, session)
+        if not any(b["session"] == session for b in boxes):
+            die(f"session {session} has no running session container")
+        return session
+    if not boxes:
+        die(f"no session container of {name} is running")
+    if len(boxes) > 1:
+        die(f"several sessions of {name} are running; pick one with -s: "
+            + ", ".join(b["session"] for b in boxes))
+    return boxes[0]["session"]
 
 
 # --- Sessions ----------------------------------------------------------------
@@ -473,8 +787,9 @@ def latest_session(name):
     return max(metas, key=lambda m: m["last_used"]) if metas else None
 
 
-def prepare_pi_dir(name, session, meta):
-    """Reset pi's config dir to a clean state, keeping only its conversation history."""
+def prepare_pi_dir(name, session, meta, box=None):
+    """Reset pi's config dir to a clean state, keeping only its conversation history.
+    box: the session container (interactive runs), for the dev server rules."""
     pi = f"{sess_dir(name, session)}/pi"
     for entry in os.scandir(pi):
         if entry.name != "sessions":
@@ -486,6 +801,10 @@ def prepare_pi_dir(name, session, meta):
         cfg = load_config(name)
         text += DEPLOY_RULES.replace("{runtimes}", ", ".join(sorted(cfg["runtimes"]))).replace(
             "{prefixes}", ", ".join(cfg["public_build_prefixes"]))
+        if box:
+            text += DEV_RULES.replace("{port}", str(cfg["dev_port"]))
+            if box.get("share_host"):
+                text += DEV_SHARE_RULE.replace("{host}", box["share_host"])
         fd = os.open(f"{pi}/AGENTS.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
@@ -743,26 +1062,17 @@ def load_run(run_id):
     return rec
 
 
-def pi_container_args(cfg, name, session, run_id, interactive):
-    if not os.path.isfile(cfg["env_file"]):
-        die(f"missing secrets file {cfg['env_file']}")
+def pi_container_args(cfg, name, session, run_id):
+    """A headless run's own container (interactive runs use the session container)."""
     args = docker_base(cfg, cfg["network"], name=f"skyard-{run_id}",
                        labels={"project": name, "session": session, "run": run_id})
-    for d in cfg["dns"]:
-        args += ["--dns", d]
-    args += ["-v", f"{ws_dir(name, session)}:/workspace",
-             "-v", f"{sess_dir(name, session)}/pi:/pi",
-             "-w", "/workspace",
-             "-e", "PI_CODING_AGENT_DIR=/pi",
-             "--env-file", cfg["env_file"]]
-    if interactive:
-        args += ["-it"]
-    return args + [cfg["image"]]
+    return args + session_volumes(cfg, name, session) + [cfg["image"]]
 
 
-def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None):
+def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None, share=False):
     """session_mode: None (new), "continue", or a session ID.
-    purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup")."""
+    purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup").
+    share: open the session's dev server to the VPN (interactive runs)."""
     cfg = load_config(name)
     model = model_override or cfg["model"]
     interactive = prompt is None
@@ -783,9 +1093,20 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
         session = session_mode
         meta = require_session(name, session)
 
-    lock_fd = lock_session(name, session)
-    if lock_fd is None:
-        die(f"session {session} is busy with another run")
+    box = None
+    if interactive:
+        pi_fd = _flock(f"{sess_dir(name, session)}/pi.lock", fcntl.LOCK_EX)
+        if pi_fd is None:
+            die(f"pi already runs in session {session} (in another terminal)")
+        try:
+            box = enter_session(name, session, cfg, share)
+        except BaseException:
+            os.close(pi_fd)
+            raise
+    else:
+        lock_fd = lock_session(name, session)
+        if lock_fd is None:
+            die(f"session {session} is busy (another run, or someone attached to it)")
 
     os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
     run_id = secrets.token_hex(4)
@@ -797,18 +1118,25 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
            "ahead": None, "message": None, "actor": actor()}
     if purpose:
         rec["purpose"] = purpose
+    if box:
+        rec["container"] = box["container"]
     write_json(run_path(run_id), rec)
     audit("run_start", project=name, session=session, run=run_id, mode=rec["mode"],
           model=model, prompt=prompt, purpose=purpose)
 
     refresh_upstream(name, session, meta, cfg)
-    prepare_pi_dir(name, session, meta)
+    prepare_pi_dir(name, session, meta, box)
     pi_args = ["--provider", cfg["provider"], "--model", model] + (["-c"] if resume else [])
 
     if interactive:
-        args = pi_container_args(cfg, name, session, run_id, True) + pi_args
-        rc = subprocess.run(args).returncode
-        rec = finish_run(run_id, rc, timed_out=False, output=None)
+        try:
+            rc = exec_in_session(box, ["pi", *pi_args])
+        finally:
+            leave_session(box)
+        try:
+            rec = finish_run(run_id, rc, timed_out=False, output=None)
+        finally:
+            os.close(pi_fd)
         print(f"\nSession {session}: {rec['ahead'] or 0} commit(s) ahead of "
               f"{meta['base_branch']} on {meta['branch']}.")
         if rec.get("warning"):
@@ -847,7 +1175,7 @@ def _run_worker(run_id):
     cfg = load_config(name)
     resume = rec["resumed"]
     pi_args = ["--provider", cfg["provider"], "--model", rec["model"]] + (["-c"] if resume else [])
-    args = pi_container_args(cfg, name, session, run_id, False) + pi_args + ["-p", rec["prompt"]]
+    args = pi_container_args(cfg, name, session, run_id) + pi_args + ["-p", rec["prompt"]]
     timed_out, rc = False, None
     with open(run_path(run_id, "out"), "w") as out, open(run_path(run_id, "log"), "w") as err:
         try:
@@ -1171,7 +1499,9 @@ def cmd_run(a):
     mode = "continue" if a.continue_ else a.session
     if a.prompt is not None and not a.prompt.strip():
         die("the prompt is empty")
-    rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale)
+    if a.share and a.prompt is not None:
+        die("--share is for interactive sessions (their dev server)")
+    rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale, share=a.share)
     if rec["mode"] == "headless":
         if a.json:
             print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
@@ -1259,6 +1589,9 @@ def cmd_stop(a):
                            capture_output=True, text=True)
         if r.stdout.split():
             subprocess.run(["docker", "kill", *r.stdout.split()], stdout=subprocess.DEVNULL)
+    elif rec.get("container"):   # interactive: pi runs in the session container
+        subprocess.run(["docker", "stop", "-t", "3", rec["container"]], stdout=subprocess.DEVNULL)
+        print("Stopping the session container (pi, the dev server and anything else attached).")
     else:
         subprocess.run(["docker", "kill", f"skyard-{a.run}"], stdout=subprocess.DEVNULL)
     audit("run_stop", project=rec["project"], session=rec.get("session"), run=a.run)
@@ -1272,16 +1605,35 @@ def cmd_sessions(a):
     metas = [read_json(f"{root}/{s}/meta.json") for s in sorted(os.listdir(root))]
     metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
     gd = gitdir(a.name)
+    running = {b["session"] for b in running_session_boxes(a.name)}
     for m in metas:
         r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..refs/heads/{m['branch']}",
                 check=False)
         m["ahead"] = int(r.stdout.strip()) if r.returncode == 0 else None
+        m["container_running"] = m["session"] in running
+        if not m["container_running"]:
+            m["shared"] = False
+        local, shared = dev_urls(m)
+        m["dev"] = (local.replace("http://", "") + (" + shared" if shared else "")) if m["container_running"] else "-"
+        m["dev_url"], m["shared_url"] = (local, shared) if m["container_running"] else (None, None)
     if a.json:
         print(json.dumps(metas, indent=2, ensure_ascii=False))
         return
     rows = [{**m, "last_used": m["last_used"][:16].replace("T", " "),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
-    print_table(rows, ["session", "last_used", "runs", "ahead", "title"])
+    print_table(rows, ["session", "last_used", "runs", "ahead", "dev", "title"])
+
+
+def cmd_share(a):
+    """Open a running session's dev server to the VPN, or close it again."""
+    require_root()
+    require_project(a.name)
+    session = pick_running_session(a.name, a.session)
+    set_session_share(a.name, session, a.state == "on")
+    if a.state == "on":
+        print(f"Shared on the VPN: {dev_urls(require_session(a.name, session))[1]}")
+    else:
+        print(f"The dev server of session {session} is no longer shared.")
 
 
 # --- Commands: branches ------------------------------------------------------
@@ -1554,7 +1906,8 @@ def cmd_drop(a):
     require_session(a.name, a.session)
     fd = lock_session(a.name, a.session)
     if fd is None:
-        die(f"session {a.session} is busy with a run; stop it first")
+        die(f"session {a.session} is busy (a run, or someone attached to it); stop it first")
+    subprocess.run(["docker", "rm", "-f", session_container(a.name, a.session)], capture_output=True)
     gd = gitdir(a.name)
     try:
         drop_preview(a.name, a.session)
@@ -1879,6 +2232,7 @@ def cmd_audit(a):
 CONFIG_KEYS = {
     "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
     "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
+    "dev_port": int,
 }
 
 
@@ -2120,6 +2474,20 @@ def cmd_doctor(a):
                 fw = fw and ipt("SKYARD-FWD", "-i", bridge, "-d", net, "-j", "DROP")
             check(fw, f"firewall rules for {bridge} active",
                   "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            check(ipt("SKYARD-FWD", "-i", cfg["share_interface"], "-o", bridge, "-j", SHARE_CHAIN)
+                  and ipt("SKYARD-FWD", "-o", bridge, "!", "-i", bridge, "-j", "DROP"),
+                  f"firewall: dev servers reachable only shared, through {cfg['share_interface']}",
+                  "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            idle = []
+            for b in running_session_boxes():
+                if os.path.isdir(sess_dir(b["project"], b["session"])):
+                    fd = lock_session(b["project"], b["session"])
+                    if fd is not None:
+                        os.close(fd)
+                        idle.append(b["container"])
+            if idle:
+                warn(f"session containers nobody is attached to (left over after a crash): {', '.join(idle)}\n"
+                     f"      -> sudo docker stop {' '.join(idle)}")
             if ipt("SKYARD-IN", "-i", "br-hermes", "-j", "DROP"):
                 print("ok    firewall rules for br-hermes active")
             else:
@@ -4621,7 +4989,7 @@ def main():
     first = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.geteuid() != 0 and first not in ("-h", "--help", "--version", "completion"):
         # Completion must never stop to ask for a password: -n fails quietly instead.
-        quiet = ["-n"] if first == "_complete" else []
+        quiet = ["-n"] if first in ("_complete", "_devports") else []
         try:
             os.execv("/usr/bin/sudo", ["sudo", *quiet, os.path.realpath(__file__), *sys.argv[1:]])
         except OSError as e:
@@ -4636,6 +5004,12 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "_deploy":
         require_root()
         deploy_worker(sys.argv[2])
+        return
+    if first == "_devports":   # for the workstation wrapper: dev ports to forward
+        require_root()
+        for b in running_session_boxes():
+            if b["dev_port"]:
+                print(b["dev_port"])
         return
 
     p, sub = build_parser()
@@ -4668,8 +5042,15 @@ def build_parser():
     s.add_argument("-m", "--model", help="override the model for this run")
     s.add_argument("--allow-stale", action="store_true",
                    help="start even if the base branch cannot be fetched from GitHub")
+    s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN (interactive)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_run)
+
+    s = sub.add_parser("share", help="open a running session's dev server to the VPN, or close it")
+    s.add_argument("name")
+    s.add_argument("state", choices=["on", "off"])
+    s.add_argument("-s", "--session", help="the session (needed when several are running)")
+    s.set_defaults(fn=cmd_share)
 
     s = sub.add_parser("runs", help="list recent runs")
     s.add_argument("name", nargs="?")

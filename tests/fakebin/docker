@@ -74,7 +74,12 @@ if cmd == "ps":
     for name, c in s["containers"].items():
         if not match(c, filters(args)):
             continue
-        if fmt == "{{.Names}}":
+        if ".Label " in fmt and "{{.Names}}" in fmt:
+            import re as _re
+            line = fmt.replace("{{.Names}}", name)
+            line = _re.sub(r'\{\{\.Label "([^"]+)"\}\}', lambda m: c["labels"].get(m.group(1), ""), line)
+            print(line)
+        elif fmt == "{{.Names}}":
             print(name)
         elif "skyard.port" in fmt:
             print(c["labels"].get("skyard.port", ""))
@@ -89,6 +94,15 @@ if cmd == "ps":
 if cmd == "run":
     name = args[args.index("--name") + 1] if "--name" in args else None
     lab = labels_of(args)
+    if "-d" in args:
+        if name in s["containers"]:
+            print(f"Conflict. The container name {name} is already in use", file=sys.stderr)
+            sys.exit(125)
+        s["seq"] += 1
+        s["containers"][name] = {"name": name, "labels": lab, "state": "running", "args": args}
+        save(s)
+        print(f"id{s['seq']}")
+        sys.exit(0)
     if "--rm" in args:
         if lab.get("skyard.build") == "1":
             mounts = {}
@@ -117,6 +131,27 @@ if cmd == "inspect" and "--format" in args and "HostConfig.Runtime" in args[args
         if c:
             a = c["args"]
             print(f"/{name} {a[a.index('--runtime') + 1] if '--runtime' in a else 'runc'}")
+    sys.exit(0)
+
+if cmd == "inspect" and "--format" in args and args[args.index("--format") + 1] == "{{.State.Running}}":
+    c = s["containers"].get(args[-1])
+    if not c:
+        sys.exit(1)
+    print("true" if c["state"] == "running" else "false")
+    sys.exit(0)
+
+if cmd == "exec":
+    name = next(a for a in args[1:] if not a.startswith("-") and a in s["containers"])
+    sys.exit(0 if s["containers"][name]["state"] == "running" else 1)
+
+if cmd == "stop":
+    name = args[-1]
+    c = s["containers"].get(name)
+    if c and "--rm" in c["args"]:
+        s["containers"].pop(name)
+    elif c:
+        c["state"] = "exited"
+    save(s)
     sys.exit(0)
 
 if cmd == "inspect":
