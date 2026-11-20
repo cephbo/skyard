@@ -13,6 +13,11 @@
 # forwards the dev port of every running session container from the server's 127.0.0.1 to the
 # same port on yours, so http://localhost:<port> (as skyard shows it) works here. It needs the
 # shared connection; with SKYARD_SSH_MUX=0, forward by hand: ssh -L <port>:127.0.0.1:<port>.
+#
+# skyard edit: first copies your Neovim config (SKYARD_NVIM_CONFIG, default ~/.config/nvim)
+# with rsync to ~/.cache/skyard/nvim/<workstation> on the server; only changes travel, and
+# --no-sync or --clean skip it. The workstation name (SKYARD_WORKSTATION, default the short
+# hostname) keeps the configs and plugins of several workstations apart.
 host="${SKYARD_SSH:-skynet}"
 args=()
 for a in "$@"; do args+=("$(printf '%q' "$a")"); done
@@ -23,7 +28,7 @@ if [[ "${SKYARD_SSH_MUX:-1}" != 0 ]]; then
 fi
 
 interactive_session() {   # run/edit/shell at a terminal, without -p (headless)
-  [[ $tty == -t && ${#mux[@]} -gt 0 ]] || return 1
+  [[ $tty == -t ]] || return 1
   case "${1:-}" in run|edit|shell) ;; *) return 1 ;; esac
   local a
   for a in "$@"; do case "$a" in -p|--prompt|--prompt=*) return 1 ;; esac; done
@@ -42,12 +47,37 @@ forward_dev_ports() {   # every 2 s: forward dev ports that are new since the la
   done
 }
 
+sync_nvim_config() {   # skyard edit: copy the Neovim config to the server, unless told not to
+  local a src="${SKYARD_NVIM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/nvim}"
+  [[ ${1:-} == edit ]] || return 0
+  for a in "$@"; do case "$a" in --no-sync|--clean) return 0 ;; esac; done
+  if [[ ! -d $src ]]; then
+    echo "skyard: no Neovim config in $src (set SKYARD_NVIM_CONFIG, or use --clean)" >&2
+    return 0
+  fi
+  if ! command -v rsync >/dev/null; then
+    echo "skyard: rsync is missing here, so your config wasn't copied (install it, or use --no-sync)" >&2
+    return 0
+  fi
+  rsync -aL --delete --mkpath --exclude .git -e "ssh -o LogLevel=ERROR ${mux[*]}" \
+    "$src/" "$host:.cache/skyard/nvim/$ws/" \
+    || echo "skyard: copying your Neovim config failed; skyard edit uses the last copy, if any" >&2
+}
+
 if interactive_session "$@"; then
-  ssh -o LogLevel=ERROR "${mux[@]}" -O check "$host" 2>/dev/null \
-    || ssh -o LogLevel=ERROR "${mux[@]}" -fN "$host" || exit
-  forward_dev_ports >/dev/null 2>&1 &
-  fwd=$!
-  trap 'kill "$fwd" 2>/dev/null' EXIT
+  ws="${SKYARD_WORKSTATION:-$(hostname -s 2>/dev/null || hostname)}"
+  ws=$(printf '%s' "$ws" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9-' '-')
+  args+=(--workstation "$ws")
+  if ((${#mux[@]})); then
+    ssh -o LogLevel=ERROR "${mux[@]}" -O check "$host" 2>/dev/null \
+      || ssh -o LogLevel=ERROR "${mux[@]}" -fN "$host" || exit
+  fi
+  sync_nvim_config "$@"
+  if ((${#mux[@]})); then
+    forward_dev_ports >/dev/null 2>&1 &
+    fwd=$!
+    trap 'kill "$fwd" 2>/dev/null' EXIT
+  fi
   ssh "$tty" -o LogLevel=ERROR "${mux[@]}" "$host" skyard "${args[@]}"
   exit
 fi
