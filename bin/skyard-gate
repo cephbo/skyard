@@ -16,7 +16,8 @@ SKYARD = "/opt/skyard/bin/skyard"
 # flags without one). Anything else starting with "-" is refused, so new or abbreviated
 # flags never slip through. Left out on purpose: undeploy --purge/--yes, env --yes.
 # Not here at all: setup, init, rm, rename, drop, prune, notify-test, staging-login,
-# router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen.
+# router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen,
+# share (interactive sessions are the owner's, from a terminal).
 # Prod deploys, rollbacks and `request <command>` only queue an approval request: they
 # need a code from the owner's authenticator, which Hermes cannot produce. `request`
 # passes its command through unchanged: the CLI checks it against its own short list
