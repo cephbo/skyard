@@ -33,7 +33,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -3212,24 +3212,98 @@ def report_job(rec, a):
         print(f"Check it with: skyard status {rec['run']}")
 
 
+def redeploy_release(name, inst):
+    """(release, None) if redeploy can start the running release of an instance again,
+    else (None, why not)."""
+    st = instance_state(name, inst)
+    if not st:
+        return None, f"{name} {inst} is not deployed"
+    release = st["release"]
+    marker = release_marker(f"{RELEASES}/{name}/{release}")
+    if not marker or not marker.get("ok"):
+        return None, f"release {release} is no longer on disk; deploy again instead"
+    return release, None
+
+
 def cmd_redeploy(a):
-    """Start the running release again: picks up changed variables, recreates the containers.
-    Host only (not allowed through the gate); for prod it needs no approval, since the
-    release stays the same and only root on the host can run it."""
+    """Start the running release again: picks up changed variables and settings, recreates the
+    containers. Host only (not allowed through the gate); for prod it needs no approval, since
+    the release stays the same and only root on the host can run it."""
     require_root()
+    if a.all:
+        return redeploy_all(a)
+    if not a.name or not a.target:
+        die("give a project and a target (staging, prod or a session ID), or --all")
     require_project(a.name)
     inst = parse_target(a.target)
-    st = instance_state(a.name, inst)
-    if not st:
-        die(f"{a.name} {inst} is not deployed")
-    release = st["release"]
-    marker = release_marker(f"{RELEASES}/{a.name}/{release}")
-    if not marker or not marker.get("ok"):
-        die(f"release {release} is no longer on disk; deploy again instead")
+    release, why = redeploy_release(a.name, inst)
+    if not release:
+        die(why)
     if inst == "prod" and not a.yes:
         confirm(f"Restart prod of {a.name} with release {release} (no approval needed)? Type 'yes': ", "yes", False)
     rec = start_deploy(a.name, inst, release=release, kind="redeploy")
     report_job(rec, a)
+
+
+def redeploy_all(a):
+    """Redeploy every deployed app (of one project, or of all), one after the other. Previews
+    first, then staging, prod last, so a problem shows up before prod restarts. Keeps going when
+    one fails; exits 1 at the end if any failed. Apps whose release is gone are skipped."""
+    if a.target:
+        die("--all redeploys every target of the project; leave out the target")
+    if a.name:
+        require_project(a.name)
+    order = {"staging": 1, "prod": 2}
+    insts = sorted(all_instances(a.name), key=lambda s: (order.get(s["instance"], 0), s["project"], s["instance"]))
+    todo, results = [], []
+    for st in insts:
+        name, inst = st["project"], st["instance"]
+        release, why = redeploy_release(name, inst)
+        if release:
+            todo.append((name, inst, release))
+        else:
+            results.append({"project": name, "instance": inst, "status": "skipped", "message": why})
+    if not todo and not results:
+        if a.json:
+            print("[]")
+        else:
+            print("Nothing deployed.")
+        return
+    if not a.json:
+        print(f"Redeploying {len(todo)} app(s), one after the other:")
+        for name, inst, release in todo:
+            print(f"  {name} {inst} ({release})")
+    if any(inst == "prod" for _, inst, _ in todo) and not a.yes:
+        confirm("This restarts prod too (no approval needed). Type 'yes': ", "yes", False)
+    audit("redeploy_all", project=a.name or "*", count=len(todo))
+    for name, inst, release in todo:
+        if not a.json:
+            print(f"{name} {inst}: ", end="", flush=True)
+        rec = start_deploy(name, inst, release=release, kind="redeploy", quiet=True)
+        if rec is None:
+            res = {"project": name, "instance": inst, "status": "skipped",
+                   "message": "a deploy of it is already running"}
+        else:
+            rec = follow_job(rec["run"])
+            res = {"project": name, "instance": inst, "status": rec["status"], "run": rec["run"],
+                   "message": rec.get("message") or ""}
+        results.append(res)
+        if not a.json:
+            print(res["status"] + (f" ({res['run']})" if res.get("run") else "")
+                  + ("" if res["status"] == "done" else f": {res['message'].splitlines()[0] if res['message'] else ''}"))
+    failed = [r for r in results if r["status"] not in ("done", "skipped")]
+    if a.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        done = sum(1 for r in results if r["status"] == "done")
+        skipped = [r for r in results if r["status"] == "skipped"]
+        print(f"\n{done} redeployed, {len(failed)} failed, {len(skipped)} skipped.")
+        for r in skipped:
+            print(f"  skipped {r['project']} {r['instance']}: {r['message']}")
+        for r in failed:
+            print(f"  failed  {r['project']} {r['instance']}: see skyard status {r.get('run', '?')}")
+    if failed:
+        sys.exit(1)
 
 
 def cmd_rollback(a):
@@ -3842,6 +3916,8 @@ def validate_command(argv):
     p, sub = build_parser()
     ns = sub.choices[argv[0]].parse_args(argv[1:])
     cmd = argv[0]
+    if cmd == "redeploy" and (ns.all or not ns.name):
+        die("request redeploy <project> <target>; redeploy --all runs only on the host")
     if cmd == "init":
         if not NAME_RE.match(ns.name):
             die("project names use lowercase letters, digits and dashes")
@@ -3869,6 +3945,8 @@ def validate_command(argv):
         require_session(ns.name, ns.session)
         return ["drop", ns.name, ns.session], f"drop {ns.name} {ns.session}", ns.name
     if cmd in ("undeploy", "redeploy"):
+        if not ns.target:
+            die(f"request {cmd} <project> <target>")
         inst = parse_target(ns.target)
         if not instance_state(ns.name, inst):
             die(f"{ns.name} {inst} is not deployed")
@@ -4695,10 +4773,12 @@ def build_parser():
     s.set_defaults(fn=cmd_setup)
 
     s = sub.add_parser("redeploy", help="start the running release again (new variables, new containers)")
-    s.add_argument("name")
-    s.add_argument("target")
+    s.add_argument("name", nargs="?")
+    s.add_argument("target", nargs="?")
+    s.add_argument("-a", "--all", action="store_true",
+                   help="every deployed app (of the project, or of all), one after the other; prod last")
     s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt (prod)")
-    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done")
+    s.add_argument("-w", "--wait", action="store_true", help="wait until the deploy is done (--all always waits)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_redeploy)
 

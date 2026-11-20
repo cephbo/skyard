@@ -432,6 +432,7 @@ skyard requests / reject <request>         the approval queue
 skyard request <command>                   queue a host command for approval (what Hermes uses)
 skyard apps / app-logs / rollback          deployed apps
 skyard redeploy <p> <target>               restart the running release (host only, picks up new variables)
+skyard redeploy [<p>] --all                restart every deployed app, one after the other, prod last
 skyard env / auth / config                 variables, logins, settings
 skyard doctor                              check the host
 ```
@@ -445,7 +446,7 @@ skyard doctor                              check the host
 | `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
-| `-a` | `--all`, `--all-commits` | `runs`, `log` |
+| `-a` | `--all`, `--all-commits` | `runs`, `redeploy`; `log` |
 | `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune` |
 | `-t` | `--timeout` | `wait` |
 
