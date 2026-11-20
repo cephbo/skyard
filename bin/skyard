@@ -36,7 +36,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -476,6 +476,24 @@ def docker_base(cfg, network, name=None, labels=None):
     return args
 
 
+def resolv_conf(cfg):
+    """-v args that give a container a resolv.conf with the configured DNS servers.
+
+    On a user-defined network Docker points /etc/resolv.conf at its embedded DNS server
+    (127.0.0.11), which gVisor's network stack can't reach, so no name resolves at all; --dns
+    alone doesn't change that. Mounting our own file works with gVisor and runc alike."""
+    text = "".join(f"nameserver {d}\n" for d in cfg["dns"]) + "options edns0 trust-ad\n"
+    path = f"{STATE}/resolv-{hashlib.sha256(text.encode()).hexdigest()[:12]}.conf"
+    if not os.path.isfile(path):
+        os.makedirs(STATE, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    return ["-v", f"{path}:/etc/resolv.conf:ro"]
+
+
 def sandbox_sh(cfg, workspace, script, mounts=(), timeout=300):
     """Run a shell script inside a throwaway container without network.
 
@@ -730,10 +748,7 @@ def running_session_boxes(name=None):
 def session_volumes(cfg, name, session):
     if not os.path.isfile(cfg["env_file"]):
         die(f"missing secrets file {cfg['env_file']}")
-    args = []
-    for d in cfg["dns"]:
-        args += ["--dns", d]
-    return args + ["-v", f"{ws_dir(name, session)}:/workspace",
+    return resolv_conf(cfg) + ["-v", f"{ws_dir(name, session)}:/workspace",
                    "-v", f"{sess_dir(name, session)}/pi:/pi",
                    "-w", "/workspace",
                    "-e", "PI_CODING_AGENT_DIR=/pi",
@@ -3327,6 +3342,27 @@ def ensure_network(cfg, name, inst):
     return net
 
 
+def service_addresses(net, services):
+    """A free IP in the instance network for each container this release starts. The old
+    release's containers keep theirs until the switch, so both can run side by side."""
+    r = docker("network", "inspect", "--format",
+               "{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}|{{json .Containers}}", net)
+    head, _, conts = r.stdout.strip().partition("|")
+    parts = head.split()
+    subnet = ipaddress.ip_network(parts[0], strict=False)
+    used = {str(subnet.network_address + 1)} | ({parts[1]} if len(parts) > 1 else set())
+    try:
+        for c in (json.loads(conts or "{}") or {}).values():
+            used.add(c.get("IPv4Address", "").split("/")[0])
+    except ValueError:
+        pass
+    free = (str(ip) for ip in subnet.hosts() if str(ip) not in used)
+    try:
+        return {svc: next(free) for svc in services}
+    except StopIteration:
+        raise DeployError(f"no free addresses left in {net} ({subnet})")
+
+
 def free_port(cfg, taken=()):
     lo, hi = cfg["port_range"]
     r = docker("ps", "-a", "--filter", "label=skyard.deploy=1", "--format", '{{.Label "skyard.port"}}',
@@ -3445,8 +3481,7 @@ def build_release(cfg, name, commit, envname, services, job_id, say, stopped):
                 "-e", "PIP_CACHE_DIR=/cache/pip", "-e", "npm_config_cache=/cache/npm",
                 "-e", "GOPATH=/cache/go", "-e", "GOCACHE=/cache/go-build", "-e", "GOFLAGS=-buildvcs=false",
                 "--label", "skyard.build=1", "--label", f"skyard.project={name}"]
-        for d in cfg["dns"]:
-            args += ["--dns", d]
+        args += resolv_conf(cfg)
         for var in spec["build_env"]:
             if var in env_values:
                 args += ["-e", f"{var}={env_values[var]}"]
@@ -3589,7 +3624,9 @@ def router_remove(cfg, domain):
 
 # --- Deploy: containers -----------------------------------------------------------
 
-def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken):
+def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken, addrs):
+    """addrs: {service: IP} of this release's containers; each one gets its own IP and the
+    others' names in /etc/hosts (Docker's name resolution doesn't work under gVisor)."""
     rt = cfg["runtimes"][spec["runtime"]]
     cname = f"skyard-{name}-{inst}-{svc}-{secrets.token_hex(2)}"
     args = ["run", "-d", "--name", cname, "--restart", "unless-stopped",
@@ -3603,8 +3640,9 @@ def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, take
             "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
             "--label", f"skyard.instance={inst}", "--label", f"skyard.service={svc}",
             "--label", f"skyard.release={release}"]
-    for d in cfg["dns"]:
-        args += ["--dns", d]
+    args += resolv_conf(cfg) + ["--ip", addrs[svc]]
+    for other, ip in sorted(addrs.items()):
+        args += ["--add-host", f"{other}:{ip}"]
     if os.path.isfile(env_file):
         args += ["--env-file", env_file]
     port = None
@@ -3705,12 +3743,13 @@ def run_deploy(rec, say, stopped):
     started, ports = {}, {}
     env_file = write_runtime_env(name, inst)
     try:
+        addrs = service_addresses(net, [s for s, spec in services.items() if spec["type"] != "static"])
         for svc, spec in services.items():
             if spec["type"] == "static":
                 continue
             say(f"starting {svc}")
             started[svc], port = start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file,
-                                               ports.values())
+                                               ports.values(), addrs)
             if port:
                 ports[svc] = port
         for svc, spec in services.items():

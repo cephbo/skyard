@@ -262,6 +262,10 @@ it shows `runsc -> runc` until the app is redeployed, and `skyard doctor` warns 
   restart is needed: new containers get the new version.
 - **If a toolchain doesn't work under gVisor**, set `runtime = "runc"` in that project's
   `project.toml`. It then runs its agents, builds and apps with Docker's default runtime.
+- **Name resolution:** on a user-defined Docker network, containers normally ask Docker's
+  embedded DNS server at `127.0.0.11`, which gVisor can't reach. So skyard mounts its own
+  `resolv.conf` with the `dns` servers into every container, and gives the services of an app
+  fixed addresses with each other's names in `/etc/hosts` (`http://api:8000` keeps working).
 - **Speed:** work with many small file operations (`npm install`, large git repos) is slower than
   with `runc`. Most of an agent run is spent waiting on the model, so it rarely matters.
 

@@ -178,6 +178,16 @@ if cmd == "kill":
 if cmd == "network":
     sub = args[1]
     if sub == "inspect":
+        if "--format" in args and "json .Containers" in args[args.index("--format") + 1]:
+            net = args[-1]
+            subnet = s["networks"].get(net, {}).get("subnet", "")
+            conts = {}
+            for c in s["containers"].values():
+                a = c["args"]
+                if "--network" in a and a[a.index("--network") + 1] == net and "--ip" in a:
+                    conts[c["name"]] = {"IPv4Address": a[a.index("--ip") + 1] + "/24"}
+            print(f"{subnet} |{json.dumps(conts)}")
+            sys.exit(0)
         if "--format" in args:
             ids = args[args.index("--format") + 2:]
             for i in ids:
