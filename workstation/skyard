@@ -8,6 +8,11 @@
 # Connection sharing: the first call opens an SSH connection that later calls reuse for
 # 10 minutes, so each call (and each Tab for completion) skips the SSH handshake. It only
 # applies to this wrapper, not to your other ssh sessions. Turn it off with SKYARD_SSH_MUX=0.
+#
+# Dev servers: while an interactive `skyard run`, `edit` or `shell` is open, the wrapper
+# forwards the dev port of every running session container from the server's 127.0.0.1 to the
+# same port on yours, so http://localhost:<port> (as skyard shows it) works here. It needs the
+# shared connection; with SKYARD_SSH_MUX=0, forward by hand: ssh -L <port>:127.0.0.1:<port>.
 host="${SKYARD_SSH:-myserver}"
 args=()
 for a in "$@"; do args+=("$(printf '%q' "$a")"); done
@@ -15,5 +20,35 @@ if [[ -t 0 && -t 1 ]]; then tty=-t; else tty=-T; fi
 mux=()
 if [[ "${SKYARD_SSH_MUX:-1}" != 0 ]]; then
   mux=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/skyard-%C" -o ControlPersist=10m)
+fi
+
+interactive_session() {   # run/edit/shell at a terminal, without -p (headless)
+  [[ $tty == -t && ${#mux[@]} -gt 0 ]] || return 1
+  case "${1:-}" in run|edit|shell) ;; *) return 1 ;; esac
+  local a
+  for a in "$@"; do case "$a" in -p|--prompt|--prompt=*) return 1 ;; esac; done
+  return 0
+}
+
+forward_dev_ports() {   # every 2 s: forward dev ports that are new since the last look
+  local seen=" " p
+  while :; do
+    for p in $(ssh -o LogLevel=ERROR "${mux[@]}" "$host" skyard _devports 2>/dev/null); do
+      [[ $p =~ ^[0-9]+$ && $seen != *" $p "* ]] || continue
+      ssh -o LogLevel=ERROR "${mux[@]}" -O forward -L "127.0.0.1:$p:127.0.0.1:$p" "$host" 2>/dev/null
+      seen+="$p "
+    done
+    sleep 2
+  done
+}
+
+if interactive_session "$@"; then
+  ssh -o LogLevel=ERROR "${mux[@]}" -O check "$host" 2>/dev/null \
+    || ssh -o LogLevel=ERROR "${mux[@]}" -fN "$host" || exit
+  forward_dev_ports >/dev/null 2>&1 &
+  fwd=$!
+  trap 'kill "$fwd" 2>/dev/null' EXIT
+  ssh "$tty" -o LogLevel=ERROR "${mux[@]}" "$host" skyard "${args[@]}"
+  exit
 fi
 exec ssh "$tty" -o LogLevel=ERROR "${mux[@]}" "$host" skyard "${args[@]}"
