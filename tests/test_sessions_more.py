@@ -41,8 +41,9 @@ A.cmd_config(ns(name="beta", json=False, action=None, key=None, value=None))
 # prune: make sessions old
 for x in (s,s2):
     mp=f"{A.sess_dir('beta',x)}/meta.json"; m=A.read_json(mp); m["last_used"]="2020-01-01T00:00:00+00:00"; A.write_json(mp,m)
-A.cmd_prune(ns(name="beta", days=30, dry_run=True))
-A.cmd_prune(ns(name="beta", days=30, dry_run=False))
+A.cmd_prune(ns(name="beta", days=30, dry_run=True, all=False))
+A.cmd_prune(ns(name="beta", days=30, dry_run=True, all=True))
+A.cmd_prune(ns(name="beta", days=30, dry_run=False, all=True))
 A.cmd_audit(ns(name="beta", n=6, json=False))
 A.cmd_rm(ns(name="beta", backup=f"{R}/backup.git", yes=True))
 print("left:", [p for p in [A.gitdir('beta'), A.proj_etc('beta'), A.WS_ROOT+'/beta', A.STATE+'/beta'] if os.path.exists(p)], "backup branches:", sh(f"git --git-dir={R}/backup.git branch").split())

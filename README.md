@@ -33,7 +33,7 @@ staging for `main`, and prod after an approval code from your authenticator app.
   GitHub mode, it mirrors a GitHub repo, and the CLI pushes branches and opens and merges pull
   requests with a token only the CLI can read.
 - **Agent containers**, one per session. Each session has its own clone (a workspace) on its own
-  branch `agent/<session>`. The agent runs as an unprivileged user in a container on
+  branch `skyard/<session>`. The agent runs as an unprivileged user in a container on
   `skyard-net`: internet access (for the model API, package registries, docs), but no access to
   the host, the LAN, other containers or GitHub credentials. An interactive session has one
   session container, which pi and anything else you open in it share, including the dev server
@@ -59,8 +59,9 @@ staging for `main`, and prod after an approval code from your authenticator app.
   requests wait in a queue, and only the oldest one is active and gets a push. You approve it by
   replying with the code in the ntfy topic, or through Hermes or the host
   (`skyard approve`). `skyard-approvals.service` reads the replies.
-- **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed and stops
-  session containers left alone too long (`skyard tidy`).
+- **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed and cleans
+  up what is finished (`skyard prune`: session containers left alone too long, merged sessions,
+  old run records and releases).
   `skyard-firewall.service` keeps the container firewall rules in place, and
   `host-firewall.service` keeps the host's own inbound policy.
 
@@ -120,7 +121,7 @@ flowchart TB
 **1. A task becomes a branch.** You (or Hermes) run `skyard run myapp -p "…"`:
 1. The CLI picks or creates a session and its workspace, and starts an agent container with the
    workspace mounted. The project's house rules (`AGENTS.md`, plus the deploy rules) are copied in.
-2. The agent works, talking to the model API, and commits on `agent/<session>`. If it needs a
+2. The agent works, talking to the model API, and commits on `skyard/<session>`. If it needs a
    decision from you, it says so and the run ends as *blocked*.
 3. When the run ends, the CLI packs the new commits into a git bundle, inside a container without
    network. It checks the bundle and fetches it into the bare repo. Nothing else from the
@@ -444,9 +445,10 @@ skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a sessio
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
 skyard close <p> [-s id]                   stop a session container left running in tmux
-skyard ui  (or just: skyard)               terminal UI: projects, sessions, runs, apps
-skyard runs / status / logs / wait         follow runs (current ones; -a: all)
-skyard sessions / branches / diff / log    look at the work (sessions: current ones; -a: all)
+skyard ui  (or just: skyard)               terminal UI: projects, sessions, runs, deploys
+skyard runs / status / logs / wait         follow runs (unfinished sessions' runs; -a: all)
+skyard sessions / branches / diff / log    look at the work (sessions: unfinished ones; -a: all)
+skyard prune [<p>] [-a] [-n]               remove what is finished (sessions prune, runs prune: one part)
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
@@ -469,40 +471,77 @@ skyard doctor                              check the host
 | `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
-| `-a` | `--all`, `--all-commits` | `runs`, `sessions`, `redeploy`; `log` |
-| `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune` |
+| `-a` | `--all`, `--all-commits` | `runs`, `sessions`, `prune`, `redeploy`; `log` |
+| `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune`, `sessions prune`, `runs prune` |
 | `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
 
+### Sessions, runs and their IDs
+
+The session is what you work with: one task, one branch (`skyard/<session>`; sessions from before
+0.20 keep their `agent/<session>`), one workspace, maybe a preview (`preview-<session>`). Runs are
+the times pi worked in it, numbered per session: `d0dc62df-1`, `d0dc62df-2`, …
+
+- **Like git, a unique start of a session ID is enough** everywhere: `skyard diff myapp d0d`,
+  `skyard run myapp -s d0d`, `skyard deploy myapp d0d`.
+- **`logs`, `status`, `wait` and `stop`** take a session for its latest run (`skyard logs d0d`),
+  `<session>-<n>` for its n-th run (`skyard logs d0d-2`), or a project and a deploy target for its
+  latest deploy (`skyard status myapp staging`, `skyard logs myapp preview-d0d`). Older random run
+  IDs still work, and so do the 6-character approval request IDs for `wait`.
+
+### Cleaning up
+
+`skyard sessions` and `skyard runs` show what is unfinished, like `docker ps`; `-a` shows all.
+`skyard prune` removes what is finished, like `docker system prune`, and the timer runs it too:
+
+- session containers nobody has been attached to for `detached_timeout_minutes`;
+- merged sessions a day after their last use, with their runs and preview;
+- finished run records older than 30 days, and unused releases older than 30 days.
+
+`-a` also removes sessions without a single commit that nobody used for `--days` (default 30).
+Sessions with unmerged commits are never pruned: merge or drop them. `-n` only shows what would
+go. `skyard sessions prune [<p>]` and `skyard runs prune [<p>]` do just their part.
+
 ## The terminal UI
 
-`skyard ui`, or just `skyard` at a terminal, opens a lazygit-style overview: projects and their
-apps on the left, the selected project's sessions, runs and details on the right. It refreshes
-every few seconds, and every key runs the matching skyard command, so it does nothing the CLI
-can't.
+`skyard ui`, or just `skyard` at a terminal, works like lazygit and lazydocker. On the left,
+numbered panels: `[1]` Projects, `[2]` Sessions (unfinished ones), `[3]` Runs of the selected
+session, `[4]` Deploys. On the right, the selected thing with tabs (`[` and `]` switch):
 
-| Pane | Keys |
+| Selected | Tabs |
 |---|---|
-| Projects | `enter` to the sessions, `n` new session with pi, `N` new session by hand (editor) |
-| Sessions | `enter` pi, `e` edit, `s` shell, `d` shell with the dev server, `n` new, `S` share on/off, `c` close, `m` merge, `P` deploy a preview, `t` rename, `x` drop, `l` log of the last run |
-| Runs | `enter` log, `i` status, `K` stop |
-| Apps | `enter` app logs, `R` redeploy |
-| Everywhere | `tab`/arrows switch panes, `j`/`k` move, `a` show old and merged ones too, `r` refresh, `?` all keys, `q` quit |
+| Project | Overview |
+| Session | Overview (branch, container, commits, last run), Diff, Log |
+| Run | Log (follows the end while it runs) |
+| Deploy | Logs (the app's output, live), Deploy (its last deploy job), Info |
 
-pi, the editor and shells take over the terminal and return to the UI when you leave them.
-Destructive keys ask first. Through the workstation wrapper, the UI forwards dev ports and syncs
-your Neovim config like `skyard edit` does.
+Below that, the command log: actions run in the background, one at a time, with their output,
+a spinner while they run and ✓ or ✗ at the end. pi, the editor and shells take over the terminal
+and return to the UI when you leave them. Every action is the matching skyard command, so the
+UI does nothing the CLI can't.
+
+| Where | Keys |
+|---|---|
+| Everywhere | `1`-`4` or `h`/`l` panels, `j`/`k` move, `enter` into the main view (`j`/`k` scroll there), `esc` back, `+` maximise, `/` filter, `a` all or unfinished, `R` refresh, `?` menu, `q` quit |
+| Sessions | `space`/`p` pi, `e` edit, `s` shell, `w` shell with the dev server, `n` new, `m` merge, `P` preview, `S` share on/off, `c` close, `t` title, `d` drop |
+| Projects | `n` new session with pi, `N` new session by hand |
+| Runs | `s` stop |
+| Deploys | `r` redeploy |
+
+`?` opens a menu of the panel's actions, each with the exact command it runs; `enter` runs the
+highlighted one. Merge, drop, close, stop and redeploy ask first. The mouse works too: click a
+row or a panel, scroll with the wheel. Through the workstation wrapper, the UI forwards dev ports
+and syncs your Neovim config like `skyard edit` does.
 
 ## Session titles
 
 Every session has a title, shown with its start date in `skyard sessions`, the session picker
 and tab completion.
 
-`skyard sessions` and `skyard runs` list only the current ones, like `docker ps`: sessions with a
-running container, with unmerged commits, or used in the last three days and not merged; runs
-that are running or started in the last 24 hours. `-a` shows all of them, and a note says how
-many were left out. The picker of `edit` and `shell` lists the same ones (`a` shows all), and
+`skyard sessions` and `skyard runs` list only the unfinished ones, like `docker ps`: sessions
+that aren't merged yet (whatever their age), and their runs, plus what is running and deploys of
+the last 24 hours. `-a` shows all of them, and a note says how many were left out. The picker of `edit` and `shell` lists the same ones (`a` shows all), and
 Enter there starts a new session. In GitHub mode it also names the pull request, and merges use it in the commit
 message.
 

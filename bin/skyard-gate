@@ -17,6 +17,7 @@ SKYARD = "/opt/skyard/bin/skyard"
 # flags never slip through. Left out on purpose: undeploy --purge/--yes, env --yes.
 # Not here at all: setup, init, rm, rename, drop, prune, notify-test, staging-login,
 # router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen,
+# sessions prune, runs prune,
 # share, edit, shell, close, tidy (interactive sessions are the owner's, from a terminal).
 # Prod deploys, rollbacks and `request <command>` only queue an approval request: they
 # need a code from the owner's authenticator, which Hermes cannot produce. `request`
@@ -103,7 +104,9 @@ def main():
         else:
             pos.append(a)
         i += 1
-    if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{8}", pos[1])):
+    if args[0] in ("sessions", "runs") and pos[:1] == ["prune"]:
+        refuse("pruning is done on the host")
+    if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{1,8}", pos[1])):
         refuse("over this connection, undeploy only removes previews")
     if args[0] == "config" and len(pos) > 1:
         refuse("over this connection, config is read-only; settings are changed on the host")

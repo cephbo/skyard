@@ -71,23 +71,45 @@ print("nonsense:", pick("zz"))
 print("--- the UI's model and keys")
 ui = A.SkyardUI("laptop")
 ui.refresh()
-print("projects:", ui.data["projects"], "| sessions:", len(ui.data["sessions"]), "hidden", ui.hidden["sessions"])
+print("projects:", ui.data("projects"), "| sessions:", len(ui.data("sessions")), "hidden", ui.hidden["sessions"])
 calls = []
-ui.interactive = lambda *a: calls.append(("interactive",) + a)
-ui.quiet = lambda *a, title=None: calls.append(("quiet",) + a)
-ui.pager = lambda lines, title: calls.append(("pager", title))
-ui.ask = lambda prompt, single=False: "y" if single else "Better title"
-ui.handle("\t"); print("focus:", ui.pane())
+ui.interactive = lambda *a: calls.append(("tty",) + a)
+ui.run_bg = lambda *a: calls.append(("bg",) + a)
+ui.confirm = lambda q: True
+ui.ask = lambda prompt, value="": "Better title"
+ui.handle("2"); print("focus:", ui.pane())
 sel = ui.selected()["session"]
-for k in ("\n", "e", "s", "d", "n", "c", "m", "P", "t", "x"):
+print("runs follow the session:", [r["run"] for r in ui.data("runs")] == [r["run"] for r in reversed(A.session_runs("app", sel))])
+for k in (" ", "e", "s", "w", "n", "m", "P", "t", "d", "x"):
     ui.handle(k)
 for c in calls:
     print(" ", c[0], " ".join(c[1:]).replace(sel, "<sel>"))
+print("menu:"); [print("  ", k, "|", d, "|", c.replace(sel, "<sel>")) for k, d, c in ui.menu_lines()]
 calls.clear()
-ui.handle("\t"); print("focus:", ui.pane()); ui.handle("\n"); ui.handle("K")
-ui.handle("\t"); print("focus:", ui.pane()); print("apps empty, keys do nothing:", ui.handle("R"), calls[-1][0])
-ui.handle("a"); print("all:", ui.show_all, len(ui.data["sessions"]))
-ui.focus = 0; ui.handle("?"); print("help:", calls[-1])
-print("details:", ui.details()[0])
-ui.focus = 1; print("session details:", ui.details()[0].split()[0], "| row:", ui.row_text("sessions", ui.selected())[:8] == ui.selected()["session"])
+ui.handle("j"); print("moved, runs of:", ui.selected("sessions")["session"] != sel)
+ui.handle("3"); print("focus:", ui.pane(), "| keys:", [k for k, *_ in ui.actions()])
+ui.handle("4"); print("focus:", ui.pane(), "| no deploys:", ui.actions(), ui.handle("r"), calls)
+ui.handle("h"); print("h:", ui.pane()); ui.handle("l"); print("l:", ui.pane())
+ui.handle("\n"); print("enter -> main:", ui.in_main); ui.handle("\x1b"); print("esc:", ui.in_main)
+ui.handle("2"); ui.handle("]"); print("tab:", ui.view_key()[2], "| cmd:", ui.view_cmd(ui.view_key())[0][0]); ui.handle("["); print("tab:", ui.view_key()[2])
+print("overview:", ui.main_lines()[0].split()[0])
+ui.handle("+"); print("max:", ui.maximised); ui.handle("\x1b"); print("max:", ui.maximised)
+ui.ask = lambda prompt, value="": "unmerged"
+ui.handle("/"); print("filter:", [r["title"] for r in ui.data("sessions")])
+ui.handle("\x1b"); print("cleared:", len(ui.data("sessions")))
+ui.handle("a"); print("all:", ui.show_all, len(ui.data("sessions")))
+ui.handle("1"); print("project overview:", ui.main_lines()[0])
+print("row:", ui.row_text("sessions", ui.rows["sessions"][0])[2:10] == ui.rows["sessions"][0]["session"])
 print("quit:", ui.handle("q"))
+
+print("--- background commands go to the command log, one at a time")
+ui2 = A.SkyardUI()
+A_self = A.self_cmd
+A.self_cmd = lambda *a: ["sh", "-c", f"echo running {a[0]}; [ {a[0]} = fail ] && exit 3; exit 0"]
+ui2.run_bg("merge", "app", "x"); ui2.run_bg("fail")
+import time as T
+for _ in range(50):
+    if not ui2.busy(): break
+    T.sleep(0.1)
+for e in ui2.cmdlog: print(" ", e["state"], e["cmd"], e["lines"])
+A.self_cmd = A_self
