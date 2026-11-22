@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -74,6 +74,8 @@ DEFAULTS = {
     "pids_limit": 512,
     "shm_size": "1g",
     "dev_port": 3000,                  # dev servers in session containers listen here ($PORT)
+    "dev_command": "",                 # starts the dev server (--dev-server); set by deploy-setup or you
+    "detached_timeout_minutes": 30,    # a session container left in tmux stops after this (0: never)
     "dev_port_range": [30000, 30999],  # host ports for them, one per session (127.0.0.1)
     "share_interface": "tailscale0",   # skyard share: the VPN interface (must match sbin/firewall)
     "share_address": "",               # its address; empty: from `tailscale status`
@@ -149,6 +151,8 @@ github_env = "/etc/skyard/secrets/github.env"
 # workstation wrapper forwards; `skyard share` also opens it to the VPN.
 # dev_port = 3000
 # dev_port_range = [30000, 30999]
+# dev_command = ""           # per project: started by --dev-server, listens on 0.0.0.0:$PORT
+# detached_timeout_minutes = 30   # left in tmux (Ctrl-b d) and nobody back: stop it (0: never)
 # share_address = ""         # empty: from `tailscale status`
 # share_host = ""            # empty: the MagicDNS name
 # editor_tmux = true         # skyard edit/shell start in tmux; false: never (or --no-tmux once)
@@ -215,13 +219,27 @@ AGENTS_MD_TEMPLATE = """\
 DEV_RULES = """
 ## Dev server (interactive session)
 
-The user can open a dev server you start in this container in their browser.
-- Listen on 0.0.0.0 and port $PORT ({port}), for example:
-  `npm run dev -- --host 0.0.0.0 --port $PORT > /tmp/dev.log 2>&1 &`
-  Keep it running in the background, and read /tmp/dev.log when something breaks.
-- There is only this one port. If the app has a separate backend, run it on another
-  port and let the dev server proxy /api to it.
+The user opens the dev server of this container in their browser. It must listen on
+0.0.0.0 and port $PORT ({port}). There is only this one port; a separate backend runs
+on another port, and the dev server proxies /api to it.
+{state}
+- Run it only in the tmux session `dev`, never with `&` from your shell (your tool calls
+  would wait for it or end it): `tmux new-session -d -s dev '<command> 2>&1 | tee /tmp/dev.log'`.
+  Read /tmp/dev.log when something breaks; restart it with `tmux respawn-pane -k -t dev`.
 - Tell the user when it runs; they open it at the URL skyard showed them.
+"""
+
+DEV_STATE_RUNNING = "- It is running now, started by skyard: `{command}`. Don't start a second one."
+DEV_STATE_KNOWN = "- It is not running. When the user wants it: `{command}`."
+DEV_STATE_NONE = "- It is not running, and the project has no dev command yet; find the usual one for its stack."
+
+DEV_COMMAND_PROMPT = """
+
+Finally, find the command that starts this app's dev server for live testing: the usual
+one for its stack, installing dependencies on the way if needed (for example
+`uv run ...`, or `npm install && npm run dev -- ...`). It must listen on 0.0.0.0 and on
+port $PORT, and fit on one line. End your final message with exactly this line:
+DEV_COMMAND: <the command>
 """
 
 DEV_SHARE_RULE = """\
@@ -461,7 +479,11 @@ def lock_session(name, session):
     open) or None if busy: another run, or anyone attached to the session container (they
     hold it shared)."""
     with session_gate(name, session):
-        return _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_EX)
+        fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_EX)
+        if fd is not None and container_running(session_container(name, session)):
+            os.close(fd)   # left in tmux: nobody attached, but the session is in use
+            return None
+        return fd
 
 
 # --- Docker ------------------------------------------------------------------
@@ -984,11 +1006,43 @@ def start_session_container(name, session, cfg, workstation):
     audit("session_container_start", project=name, session=session, dev_port=port)
 
 
-def enter_session(name, session, cfg, share=False, workstation=None):
+def tmux_sessions(cname):
+    """Names of the tmux sessions in a session container ([] without a tmux server)."""
+    r = subprocess.run(["docker", "exec", cname, "tmux", "list-sessions", "-F", "#{session_name}"],
+                       capture_output=True, text=True)
+    return r.stdout.split() if r.returncode == 0 else []
+
+
+def start_dev_server(name, session, cfg, cname):
+    """Start dev_command in the tmux session `dev` of the session container, unless it runs."""
+    cmd = cfg["dev_command"].strip()
+    if not cmd:
+        die(f"{name} has no dev_command yet. Let the agent find it: skyard deploy-setup {name} "
+            f"(--refresh if deploy.toml exists), or set it: skyard config {name} set dev_command "
+            "'<command listening on 0.0.0.0:$PORT>'")
+    if "dev" in tmux_sessions(cname):
+        print("The dev server is already running (tmux session dev).")
+        return
+    conf = ["-f", "/editor-tools/tmux.conf"] if subprocess.run(
+        ["docker", "exec", cname, "test", "-f", "/editor-tools/tmux.conf"], capture_output=True).returncode == 0 else []
+    line = (f"{cmd} 2>&1 | tee /tmp/dev.log; echo; "
+            "echo '[the dev server stopped; restart it: tmux respawn-pane -k -t dev]'; exec sleep infinity")
+    r = subprocess.run(["docker", "exec", "-d", "-w", "/workspace", cname, "tmux", *conf, "new-session", "-d",
+                        "-s", "dev", "-x", "200", "-y", "50", line], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"could not start the dev server: {r.stderr.strip()}")
+    audit("dev_server_start", project=name, session=session, command=cmd)
+    print(f"Started the dev server: {cmd}")
+    print("Its output: skyard shell, then tmux attach -t dev (or /tmp/dev.log in the container).")
+
+
+def enter_session(name, session, cfg, share=False, workstation=None, dev_server=False):
     """Attach to the session container, starting it if needed. Returns a handle for
     exec_in_session and leave_session. Dies while a headless run holds the session.
     workstation: whose editor setup a new container mounts."""
-    workstation = workstation or workstation_name(None)
+    asked_ws, workstation = workstation, workstation or workstation_name(None)
+    if dev_server and not cfg["dev_command"].strip():   # before anything starts
+        start_dev_server(name, session, cfg, None)
     with session_gate(name, session):
         fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_SH)
         if fd is None:
@@ -999,16 +1053,23 @@ def enter_session(name, session, cfg, share=False, workstation=None):
                 start_session_container(name, session, cfg, workstation)
             if share:
                 set_session_share(name, session, True)
+            if dev_server:
+                start_dev_server(name, session, cfg, cname)
+            meta = require_session(name, session)
+            if meta.pop("detached_since", None):
+                write_json(f"{sess_dir(name, session)}/meta.json", meta)
         except BaseException:
             os.close(fd)
             raise
     meta = require_session(name, session)
     box = {"project": name, "session": session, "container": cname, "fd": fd,
            "dev_port": meta.get("dev_port"), **(meta.get("box") or {})}
-    if box.get("workstation") and box["workstation"] != workstation:
+    box["dev_running"] = "dev" in tmux_sessions(cname)
+    if asked_ws and box.get("workstation") and box["workstation"] != asked_ws:
         print(f"skyard: note: this session container was started from {box['workstation']}; "
               f"it uses that workstation's editor setup", file=sys.stderr)
-    print_dev_urls(name, session)
+    if box["dev_running"]:
+        print_dev_urls(name, session)
     return box
 
 
@@ -1073,6 +1134,16 @@ def leave_session(box, report=False):
         if fd is None:
             return False   # someone else is still attached
         try:
+            left = [s for s in tmux_sessions(box["container"]) if s != "dev"]
+            if left:
+                meta = require_session(name, session)
+                meta["detached_since"] = now()
+                write_json(f"{sess_dir(name, session)}/meta.json", meta)
+                mins = int(load_config(name)["detached_timeout_minutes"])
+                print(f"The session container keeps running (tmux: {', '.join(left)}). Back with the same "
+                      f"command; " + (f"it stops after {mins} minutes nobody is attached, " if mins else "")
+                      + f"or now: skyard close {name} -s {session}")
+                return False
             stop_session_container(name, session, report)
         finally:
             os.close(fd)
@@ -1086,6 +1157,7 @@ def stop_session_container(name, session, report=False):
         share_set(meta["dev_port"], False)
     subprocess.run(["docker", "stop", "-t", "3", session_container(name, session)], capture_output=True)
     meta.pop("box", None)
+    meta.pop("detached_since", None)
     meta["shared"] = False
     write_json(f"{sess_dir(name, session)}/meta.json", meta)
     audit("session_container_stop", project=name, session=session)
@@ -1178,7 +1250,10 @@ def prepare_pi_dir(name, session, meta, box=None):
         text += DEPLOY_RULES.replace("{runtimes}", ", ".join(sorted(cfg["runtimes"]))).replace(
             "{prefixes}", ", ".join(cfg["public_build_prefixes"]))
         if box:
-            text += DEV_RULES.replace("{port}", str(cfg["dev_port"]))
+            cmd = cfg["dev_command"]
+            state = (DEV_STATE_RUNNING if box.get("dev_running") else DEV_STATE_KNOWN if cmd else DEV_STATE_NONE)
+            text += DEV_RULES.replace("{port}", str(cfg["dev_port"])).replace(
+                "{state}", state.replace("{command}", cmd))
             if box.get("share_host"):
                 text += DEV_SHARE_RULE.replace("{host}", box["share_host"])
         fd = os.open(f"{pi}/AGENTS.md", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -1446,7 +1521,7 @@ def pi_container_args(cfg, name, session, run_id):
 
 
 def start_run(name, session_mode, prompt, model_override=None, allow_stale=False, purpose=None, share=False,
-              workstation=None, title=None):
+              workstation=None, title=None, dev_server=False):
     """session_mode: None (new), "continue", or a session ID.
     purpose: what the run is for, when the CLI checks its result (e.g. "deploy-setup").
     share: open the session's dev server to the VPN (interactive runs)."""
@@ -1481,14 +1556,15 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
         if pi_fd is None:
             die(f"pi already runs in session {session} (in another terminal)")
         try:
-            box = enter_session(name, session, cfg, share, workstation)
+            box = enter_session(name, session, cfg, share, workstation, dev_server)
         except BaseException:
             os.close(pi_fd)
             raise
     else:
         lock_fd = lock_session(name, session)
         if lock_fd is None:
-            die(f"session {session} is busy (another run, or someone attached to it)")
+            die(f"session {session} is busy: another run, a terminal attached to it, or its session "
+                f"container still runs (skyard close {name} -s {session})")
 
     os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
     run_id = secrets.token_hex(4)
@@ -1615,6 +1691,10 @@ def finish_run(run_id, rc, timed_out, output):
             rec["pr_url"] = pr["url"]
         else:
             warnings.append(f"{err}; publish later with: skyard sync {name} {session}")
+    if rec.get("purpose") == "deploy-setup" and output:
+        adopted = adopt_dev_command(name, output)
+        if adopted:
+            rec["dev_command"] = adopted
     manifest_problem = None
     if rec.get("purpose") == "deploy-setup" and ahead is not None:
         manifest_problem = check_branch_manifest(name, meta["branch"], cfg)
@@ -1883,11 +1963,13 @@ def cmd_run(a):
     mode = "continue" if a.continue_ else a.session
     if a.prompt is not None and not a.prompt.strip():
         die("the prompt is empty")
-    if a.share and a.prompt is not None:
-        die("--share is for interactive sessions (their dev server)")
+    if (a.share or getattr(a, "dev_server", False)) and a.prompt is not None:
+        die("--share and --dev-server are for interactive sessions")
+    if getattr(a, "dev_server", False) and not load_config(a.name)["dev_command"].strip():
+        start_dev_server(a.name, None, load_config(a.name), None)   # says what to set
     rec = start_run(a.name, mode, a.prompt, a.model, a.allow_stale, share=a.share,
                     workstation=workstation_name(a) if getattr(a, "workstation", None) else None,
-                    title=getattr(a, "title", None))
+                    title=getattr(a, "title", None), dev_server=getattr(a, "dev_server", False))
     if rec["mode"] == "headless":
         if a.json:
             print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
@@ -1997,6 +2079,7 @@ def cmd_sessions(a):
                 check=False)
         m["ahead"] = int(r.stdout.strip()) if r.returncode == 0 else None
         m["container_running"] = m["session"] in running
+        m["state"] = ("detached" if m.get("detached_since") else "open") if m["container_running"] else "-"
         if not m["container_running"]:
             m["shared"] = False
         local, shared = dev_urls(m)
@@ -2007,7 +2090,7 @@ def cmd_sessions(a):
         return
     rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
-    print_table(rows, ["session", "started", "last_used", "runs", "ahead", "dev", "title"])
+    print_table(rows, ["session", "started", "last_used", "runs", "ahead", "state", "dev", "title"])
 
 
 def choose_session(a, cfg, purpose):
@@ -2074,6 +2157,8 @@ def attach_tool(a, kind):
     if not sys.stdin.isatty():
         die(f"skyard {kind} needs a terminal")
     cfg = load_config(a.name)
+    if getattr(a, "dev_server", False) and not cfg["dev_command"].strip():
+        start_dev_server(a.name, None, cfg, None)   # says what to set, before a session is made
     session = choose_session(a, cfg, kind)
     warn_if_merged(a.name, session)
     ws = workstation_name(a)
@@ -2083,7 +2168,7 @@ def attach_tool(a, kind):
         running_ws = (require_session(a.name, session).get("box") or {}).get("workstation")
     if kind == "edit" and not clean and running_ws in (None, ws):
         sync_editor_config(a.name, ws, bool(getattr(a, "workstation", None)), a.no_sync)
-    box = enter_session(a.name, session, cfg, a.share, ws)
+    box = enter_session(a.name, session, cfg, a.share, ws, getattr(a, "dev_server", False))
     try:
         write_editor_env(editor_dir(box.get("workstation") or ws, a.name), cfg, box)
         inner = ["/editor-tools/bin/skyard-tool", "edit-clean" if clean else kind]
@@ -2103,6 +2188,51 @@ def cmd_edit(a):
 
 def cmd_shell(a):
     attach_tool(a, "shell")
+
+
+def cmd_close(a):
+    """Stop a session container that was left running in tmux (or one nobody uses)."""
+    require_root()
+    require_project(a.name)
+    session = pick_running_session(a.name, a.session)
+    with session_gate(a.name, session):
+        fd = _flock(f"{sess_dir(a.name, session)}/lock", fcntl.LOCK_EX)
+        if fd is None:
+            die(f"session {session} is still open in a terminal; close that first")
+        try:
+            stop_session_container(a.name, session, report=True)
+        finally:
+            os.close(fd)
+
+
+def cmd_tidy(a):
+    """For the timer: stop session containers nobody has been attached to for
+    detached_timeout_minutes (left in tmux, or left over after a crash)."""
+    require_root()
+    for b in running_session_boxes():
+        name, session = b["project"], b["session"]
+        if not os.path.isdir(sess_dir(name, session)):
+            subprocess.run(["docker", "rm", "-f", b["container"]], capture_output=True)
+            continue
+        mins = int(load_config(name)["detached_timeout_minutes"])
+        with session_gate(name, session):
+            fd = _flock(f"{sess_dir(name, session)}/lock", fcntl.LOCK_EX)
+            if fd is None:
+                continue   # someone is attached
+            try:
+                meta = require_session(name, session)
+                since = meta.get("detached_since")
+                if not since:   # e.g. after a crash: start the clock now
+                    meta["detached_since"] = now()
+                    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+                    continue
+                idle = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(since)).total_seconds()
+                if mins and idle >= mins * 60:
+                    print(f"{name} {session}: nobody attached for {int(idle // 60)} minutes, stopping it")
+                    audit("session_container_expired", project=name, session=session, minutes=int(idle // 60))
+                    stop_session_container(name, session)
+            finally:
+                os.close(fd)
 
 
 def cmd_share(a):
@@ -2308,6 +2438,29 @@ def check_branch_manifest(name, branch, cfg):
     return None
 
 
+def adopt_dev_command(name, output):
+    """Take the DEV_COMMAND line from deploy-setup's final message into project.toml, unless the
+    owner set a different one there. Returns what was set, or None."""
+    lines = re.findall(r"^\s*DEV_COMMAND:\s*(.+?)\s*$", output, re.MULTILINE)
+    cmd = lines[-1].strip("`").strip() if lines else ""
+    if not cmd or len(cmd) > 2000 or "PORT" not in cmd:
+        return None
+    try:
+        with open(f"{proj_etc(name)}/project.toml", "rb") as f:
+            current = tomllib.load(f).get("dev_command")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    state = f"{STATE}/{name}/dev-command.json"
+    previous = (read_json(state) or {}).get("value")
+    if current and current != previous:
+        audit("dev_command_kept", project=name, suggested=cmd)
+        return None   # the owner's own value wins
+    set_project_key(name, "dev_command", cmd)
+    write_json(state, {"value": cmd, "set": now()})
+    audit("dev_command_set", project=name, command=cmd)
+    return cmd
+
+
 def cmd_deploy_setup(a):
     """Start an agent run that writes deploy.toml (and .env.example) for the project."""
     require_root()
@@ -2321,7 +2474,7 @@ def cmd_deploy_setup(a):
             f"current code: skyard deploy-setup {a.name} --refresh")
     if not exists and a.refresh:
         die(f"{cfg['branch']} has no deploy.toml yet; leave out --refresh")
-    prompt = DEPLOY_REFRESH_PROMPT if a.refresh else DEPLOY_SETUP_PROMPT
+    prompt = (DEPLOY_REFRESH_PROMPT if a.refresh else DEPLOY_SETUP_PROMPT) + DEV_COMMAND_PROMPT
     rec = start_run(a.name, None, prompt, a.model, purpose="deploy-setup")
     if a.json:
         print(json.dumps({"run": rec["run"], "project": a.name, "session": rec["session"]}))
@@ -2387,7 +2540,8 @@ def cmd_drop(a):
     require_session(a.name, a.session)
     fd = lock_session(a.name, a.session)
     if fd is None:
-        die(f"session {a.session} is busy (a run, or someone attached to it); stop it first")
+        die(f"session {a.session} is busy: a run, a terminal attached to it, or its session container "
+            f"still runs (stop it with: skyard close {a.name} -s {a.session})")
     subprocess.run(["docker", "rm", "-f", session_container(a.name, a.session)], capture_output=True)
     gd = gitdir(a.name)
     try:
@@ -2713,7 +2867,7 @@ def cmd_audit(a):
 CONFIG_KEYS = {
     "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
     "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
-    "dev_port": int,
+    "dev_port": int, "dev_command": str, "detached_timeout_minutes": int,
 }
 
 
@@ -2726,7 +2880,7 @@ def config_value(key, raw):
             return False
         die(f"{key} is true or false")
     if kind is int:
-        if not re.fullmatch(r"\d{1,6}", raw) or int(raw) < 1:
+        if not re.fullmatch(r"\d{1,6}", raw) or (int(raw) < 1 and key != "detached_timeout_minutes"):
             die(f"{key} is a positive number")
         return int(raw)
     if key == "memory" and not re.fullmatch(r"\d+[mg]", raw):
@@ -2735,6 +2889,8 @@ def config_value(key, raw):
         die("cpus is a number, e.g. 2 or 1.5")
     if key == "model" and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
         die("that doesn't look like a model ID")
+    if key == "dev_command" and ("\n" in raw or len(raw) > 2000):
+        die("dev_command is one line")
     return raw
 
 
@@ -2959,16 +3115,6 @@ def cmd_doctor(a):
                   and ipt("SKYARD-FWD", "-o", bridge, "!", "-i", bridge, "-j", "DROP"),
                   f"firewall: dev servers reachable only shared, through {cfg['share_interface']}",
                   "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
-            idle = []
-            for b in running_session_boxes():
-                if os.path.isdir(sess_dir(b["project"], b["session"])):
-                    fd = lock_session(b["project"], b["session"])
-                    if fd is not None:
-                        os.close(fd)
-                        idle.append(b["container"])
-            if idle:
-                warn(f"session containers nobody is attached to (left over after a crash): {', '.join(idle)}\n"
-                     f"      -> sudo docker stop {' '.join(idle)}")
             if ipt("SKYARD-IN", "-i", "br-hermes", "-j", "DROP"):
                 print("ok    firewall rules for br-hermes active")
             else:
@@ -5550,6 +5696,7 @@ def build_parser():
     s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN (interactive)")
     s.add_argument("-t", "--title", help="the session's title (default: the task, or for interactive "
                    "sessions your first message to pi)")
+    s.add_argument("--dev-server", action="store_true", help="start the project's dev_command (interactive)")
     s.add_argument("--workstation", help=argparse.SUPPRESS)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_run)
@@ -5570,12 +5717,21 @@ def build_parser():
         g.add_argument("--new", action="store_true", help="a new session from the base branch, without an agent")
         s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN")
         s.add_argument("-t", "--title", help="title for a new session (--new) or a new one for -s")
+        s.add_argument("--dev-server", action="store_true", help="start the project's dev_command")
         if kind == "edit":
             s.add_argument("--clean", action="store_true", help="plain Neovim, without your config")
             s.add_argument("--no-sync", action="store_true", help="use the copy of your config already on the server")
         s.add_argument("--no-tmux", action="store_true", help="start without tmux")
         s.add_argument("--workstation", help=argparse.SUPPRESS)
         s.set_defaults(fn=cmd_edit if kind == "edit" else cmd_shell)
+
+    s = sub.add_parser("close", help="stop a session container left running in tmux")
+    s.add_argument("name")
+    s.add_argument("-s", "--session", help="the session (needed when several are running)")
+    s.set_defaults(fn=cmd_close)
+
+    s = sub.add_parser("tidy", help="stop session containers left alone too long (for the timer)")
+    s.set_defaults(fn=cmd_tidy)
 
     s = sub.add_parser("share", help="open a running session's dev server to the VPN, or close it")
     s.add_argument("name")
