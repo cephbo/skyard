@@ -55,7 +55,7 @@ sh("git checkout -q -b elsewhere && echo y > y.txt && git add y.txt && git -c us
 w = []
 print("ahead:", A.export_branch("app", s, meta, cfg, w))
 print("warnings:", w)
-sh(f"git checkout -q agent/{s} 2>/dev/null; git stash -u -q; git checkout -q agent/{s}", ws)
+sh(f"git checkout -q skyard/{s} 2>/dev/null; git stash -u -q; git checkout -q skyard/{s}", ws)
 w = []
 print("back on branch, nothing new -> ahead:", A.export_branch("app", s, meta, cfg, w), "| warnings:", w)
 
