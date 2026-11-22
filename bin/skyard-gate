@@ -32,7 +32,7 @@ FLAGS = {
     "status":    (set(), JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),
-    "sessions":  (set(), JSON),
+    "sessions":  (set(), {"-a", "--all"} | JSON),
     "title":     (set(), set()),
     "branches":  (set(), JSON),
     "diff":      (set(), {"--stat"}),
