@@ -1,8 +1,9 @@
 [Unit]
-Description=skyard: deploy staging when the main branch changed
+Description=skyard: deploy staging when the main branch changed, stop forgotten session containers
 After=docker.service skyard-firewall.service
 Requires=docker.service
 
 [Service]
 Type=oneshot
+ExecStart=-/opt/skyard/bin/skyard tidy
 ExecStart=/opt/skyard/bin/skyard autodeploy

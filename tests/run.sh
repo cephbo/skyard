@@ -8,7 +8,7 @@ export PATH="$PWD/fakebin:$PATH"
 tmp=$(mktemp -d)
 mkdir -p out
 names=("$@")
-[ ${#names[@]} -eq 0 ] && names=(test_sessions test_sessions_more test_sessions_github test_deploy test_hooks test_prod test_inherit test_v07 test_v08 test_v09 test_v13 test_v14 test_v15 test_v16 test_dns test_titles)
+[ ${#names[@]} -eq 0 ] && names=(test_sessions test_sessions_more test_sessions_github test_deploy test_hooks test_prod test_inherit test_v07 test_v08 test_v09 test_v13 test_v14 test_v15 test_v16 test_dns test_titles test_devserver)
 fail=0
 for n in "${names[@]}"; do
   export FAKE_DOCKER_STATE="$tmp/$n-docker.json"
