@@ -9,16 +9,17 @@
 # 10 minutes, so each call (and each Tab for completion) skips the SSH handshake. It only
 # applies to this wrapper, not to your other ssh sessions. Turn it off with SKYARD_SSH_MUX=0.
 #
-# Dev servers: while an interactive `skyard run`, `edit` or `shell` is open, the wrapper
+# Dev servers: while an interactive `skyard run`, `edit`, `shell` or `ui` is open, the wrapper
 # forwards the dev port of every running session container from the server's 127.0.0.1 to the
 # same port on yours, so http://localhost:<port> (as skyard shows it) works here. It needs the
 # shared connection; with SKYARD_SSH_MUX=0, forward by hand: ssh -L <port>:127.0.0.1:<port>.
 #
-# skyard edit: first copies your Neovim config (SKYARD_NVIM_CONFIG, default ~/.config/nvim)
+# skyard edit (and skyard ui, which can open it): first copies your Neovim config (SKYARD_NVIM_CONFIG, default ~/.config/nvim)
 # with rsync to ~/.cache/skyard/nvim/<workstation> on the server; only changes travel, and
 # --no-sync or --clean skip it. The workstation name (SKYARD_WORKSTATION, default the short
 # hostname) keeps the configs and plugins of several workstations apart.
 host="${SKYARD_SSH:-skynet}"
+[[ $# -eq 0 && -t 0 && -t 1 ]] && set -- ui   # skyard alone: the terminal UI
 args=()
 for a in "$@"; do args+=("$(printf '%q' "$a")"); done
 if [[ -t 0 && -t 1 ]]; then tty=-t; else tty=-T; fi
@@ -29,7 +30,7 @@ fi
 
 interactive_session() {   # run/edit/shell at a terminal, without -p (headless)
   [[ $tty == -t ]] || return 1
-  case "${1:-}" in run|edit|shell) ;; *) return 1 ;; esac
+  case "${1:-}" in run|edit|shell|ui) ;; *) return 1 ;; esac
   local a
   for a in "$@"; do case "$a" in -p|--prompt|--prompt=*) return 1 ;; esac; done
   return 0
@@ -49,7 +50,7 @@ forward_dev_ports() {   # every 2 s: forward dev ports that are new since the la
 
 sync_nvim_config() {   # skyard edit: copy the Neovim config to the server, unless told not to
   local a src="${SKYARD_NVIM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/nvim}"
-  [[ ${1:-} == edit ]] || return 0
+  [[ ${1:-} == edit || ${1:-} == ui ]] || return 0
   for a in "$@"; do case "$a" in --no-sync|--clean) return 0 ;; esac; done
   if [[ ! -d $src ]]; then
     echo "skyard: no Neovim config in $src (set SKYARD_NVIM_CONFIG, or use --clean)" >&2
