@@ -27,7 +27,7 @@ Read README.md first: it explains the components, data flows and network limits.
   so whoever leaves last stops the container without racing someone who arrives.
 - **A session container left in tmux counts as in use:** `lock_session` refuses while it runs,
   even with nobody attached. `leave_session` keeps it while tmux sessions other than `dev` exist;
-  `skyard tidy` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
+  `skyard prune` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
 - **The dev server is the project's `dev_command`** (owner's `project.toml`, or adopted from
   deploy-setup's `DEV_COMMAND:` line unless the owner set another), started only with
   `--dev-server`, in the tmux session `dev`. skyard knows no stacks.
@@ -41,6 +41,13 @@ Read README.md first: it explains the components, data flows and network limits.
 - **No Docker embedded DNS:** under gVisor, `127.0.0.11` is unreachable, and `--dns` doesn't
   change resolv.conf on a user-defined network. Every container gets `resolv_conf(cfg)`; app
   services get `--ip` and `--add-host` for their siblings (`service_addresses`).
+- **Sessions are the unit:** branch `skyard/<id>` (old sessions: `agent/<id>`; always go through
+  `branch_ref`/`agent_branches`, never hard-code a prefix), runs `<id>-<n>` (`next_run_id`), preview
+  `preview-<id>`. Session prefixes are resolved by `normalize_refs` after parsing (`-s`, `session`,
+  `target`) and `resolve_run_ref`/`resolve_run_args` for logs/status/wait/stop.
+- **Unfinished means not merged** (`session_merged`: `meta["merged"]` from merge, an ancestor of the
+  base branch, or a branch removed after commits). Lists show unfinished by default; `prune`
+  never removes a session with unmerged commits.
 - **The bare repo is the source of truth**: hooks off (`core.hooksPath=/dev/null`), fsck on,
   no non-fast-forward pushes and no deletions.
 - **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and

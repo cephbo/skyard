@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1210,7 +1210,7 @@ def create_session(name, cfg, title, auto_title=False):
         subprocess.run(["git", "-C", ws, "-c", "core.hooksPath=/dev/null", *a], check=True)
 
     wsgit("remote", "remove", "origin")
-    wsgit("checkout", "-q", "-b", f"agent/{session}")
+    wsgit("checkout", "-q", "-b", f"skyard/{session}")
     wsgit("update-ref", f"refs/remotes/upstream/{base_branch}", base)
     wsgit("config", "user.name", f"pi agent {session}")
     wsgit("config", "user.email", f"agent-{session}@skyard.local")
@@ -1220,7 +1220,7 @@ def create_session(name, cfg, title, auto_title=False):
     os.makedirs(pi)
     os.chown(pi, AGENT_UID, AGENT_GID)
 
-    meta = {"session": session, "project": name, "branch": f"agent/{session}",
+    meta = {"session": session, "project": name, "branch": f"skyard/{session}",
             "base": base, "base_branch": base_branch, "title": title,
             "created": now(), "last_used": now(), "runs": 0, "last_run": None, "title_auto": auto_title}
     write_json(f"{sd}/meta.json", meta)
@@ -1504,9 +1504,115 @@ def run_path(run_id, ext="json"):
     return f"{RUNS_DIR}/{run_id}.{ext}"
 
 
+RUN_RE = re.compile(r"^[0-9a-f]{8}(-[0-9]{1,6})?$")
+
+
+def next_run_id(name, session):
+    """Runs are numbered per session: <session>-1, -2, ... (the caller holds the session)."""
+    meta = require_session(name, session)
+    n = max(int(meta.get("run_seq") or 0), int(meta.get("runs") or 0)) + 1
+    while os.path.exists(run_path(f"{session}-{n}")):
+        n += 1
+    meta["run_seq"] = n
+    write_json(f"{sess_dir(name, session)}/meta.json", meta)
+    return f"{session}-{n}"
+
+
+def all_session_ids(name=None):
+    """{session ID: project} of all sessions (of one project)."""
+    out = {}
+    for proj in ([name] if name else (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])):
+        root = f"{STATE}/{proj}/sessions"
+        for s in (os.listdir(root) if os.path.isdir(root) else []):
+            if ID_RE.match(s):
+                out[s] = proj
+    return out
+
+
+def resolve_session_ref(name, ref, previews=False):
+    """A session ID from a unique prefix, like git: `d0d` for d0dc62df. With previews, a
+    deployed preview counts too (its session may be gone)."""
+    if not ref or not re.fullmatch(r"[0-9a-f]{1,8}", ref):
+        return ref
+    ids = set(all_session_ids(name))
+    if ref in ids:
+        return ref
+    if previews:
+        ids |= {s["instance"][8:] for s in all_instances(name) if s["instance"].startswith("preview-")}
+    hits = sorted(s for s in ids if s.startswith(ref))
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        die(f"'{ref}' fits several sessions: {', '.join(hits)}; give more characters")
+    return ref
+
+
+def session_runs(project, session, deploys=False):
+    """A session's runs (pi), oldest first; with deploys, also its preview deploys."""
+    runs = [r for r in project_runs(project) if r.get("session") == session
+            and (r.get("kind") != "deploy" or deploys)]
+    return sorted(runs, key=lambda r: r["started"])
+
+
+def resolve_run_ref(ref, project=None):
+    """The run ID behind what the user typed: a run ID, <session>-<n> (n-th run of a session, any
+    session prefix), or a session (prefix): its latest run. Session prefixes win over the
+    random run IDs of older runs."""
+    if RUN_RE.match(ref) and os.path.exists(run_path(ref)):
+        return ref
+    m = re.fullmatch(r"([0-9a-f]{1,8})(?:-([0-9]{1,6}))?", ref or "")
+    if not m:
+        die(f"'{ref}' is not a run or session (see: skyard runs)")
+    sessions = all_session_ids(project)
+    hits = sorted(s for s in sessions if s.startswith(m.group(1)))
+    if len(hits) > 1:
+        die(f"'{m.group(1)}' fits several sessions: {', '.join(hits)}; give more characters")
+    if hits:
+        s = hits[0]
+        if m.group(2):
+            if os.path.exists(run_path(f"{s}-{m.group(2)}")):
+                return f"{s}-{m.group(2)}"
+            runs = session_runs(sessions[s], s)
+            n = int(m.group(2))
+            if 1 <= n <= len(runs):
+                return runs[n - 1]["run"]
+            die(f"session {s} has {len(runs)} run(s), not {n}")
+        runs = session_runs(sessions[s], s)
+        if not runs:
+            die(f"session {s} has no runs yet")
+        return runs[-1]["run"]
+    if not m.group(2):
+        ids = [f[:-5] for f in (os.listdir(RUNS_DIR) if os.path.isdir(RUNS_DIR) else []) if f.endswith(".json")]
+        rid = sorted(i for i in ids if i.startswith(ref))
+        if len(rid) == 1:
+            return rid[0]
+        if len(rid) > 1:
+            die(f"'{ref}' fits several runs: {', '.join(rid[:5])}; give more characters")
+    die(f"unknown run or session '{ref}' (see: skyard runs)")
+
+
+def resolve_run_args(args):
+    """status/logs/wait/stop: [<project>] <ref>. With a project, the ref may also be a deploy
+    target: staging, prod or preview-<session> means its latest deploy."""
+    if len(args) == 1:
+        return resolve_run_ref(args[0])
+    if len(args) != 2:
+        die("give a run, a session, or a project and a session or deploy target")
+    project, ref = args
+    require_project(project)
+    if ref in ("staging", "prod") or ref.startswith("preview-"):
+        inst = ref if ref in ("staging", "prod") else "preview-" + resolve_session_ref(project, ref[8:], True)
+        deploys = sorted((r for r in project_runs(project) if r.get("kind") == "deploy" and r.get("instance") == inst),
+                         key=lambda r: r["started"])
+        if not deploys:
+            die(f"no deploys of {project} {inst} yet")
+        return deploys[-1]["run"]
+    return resolve_run_ref(ref, project)
+
+
 def load_run(run_id):
-    if not ID_RE.match(run_id):
-        die("run IDs are 8 hex characters")
+    if not (RUN_RE.match(run_id) and os.path.exists(run_path(run_id))):
+        run_id = resolve_run_ref(run_id)
     rec = read_json(run_path(run_id))
     if rec is None:
         die(f"unknown run '{run_id}' (see: skyard runs)")
@@ -1567,7 +1673,8 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
                 f"container still runs (skyard close {name} -s {session})")
 
     os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
-    run_id = secrets.token_hex(4)
+    run_id = next_run_id(name, session)
+    meta = require_session(name, session)
     resume = meta["runs"] > 0
     rec = {"run": run_id, "project": name, "session": session, "branch": meta["branch"],
            "mode": "interactive" if interactive else "headless", "model": model,
@@ -1871,6 +1978,8 @@ def cmd_init(a):
     require_root()
     name = a.name
     check_name(name)
+    if name == "prune":
+        die("'prune' is a reserved word (skyard sessions prune); choose another project name")
     gd = gitdir(name)
     if os.path.exists(proj_etc(name)):
         die(f"project '{name}' already exists")
@@ -1987,8 +2096,8 @@ def print_table(rows, cols):
 
 
 def run_rows(name=None, show_all=False):
-    """Runs and deploys, newest first, and how many were left out: by default the running ones
-    and those started in the last RUN_RECENT_HOURS hours (at most 20)."""
+    """Runs and deploys, newest first, and how many were left out: by default what is running,
+    the runs of unfinished sessions, and deploys of the last RUN_RECENT_HOURS hours."""
     recs = []
     if os.path.isdir(RUNS_DIR):
         for f in os.listdir(RUNS_DIR):
@@ -2002,19 +2111,34 @@ def run_rows(name=None, show_all=False):
     recs.sort(key=lambda r: r["started"], reverse=True)
     if show_all:
         return recs, 0
-    shown = [r for r in recs if r["status"] == "running" or age_seconds(r["started"]) < RUN_RECENT_HOURS * 3600][:20]
+    open_sessions = set()
+    for proj in ({r["project"] for r in recs}):
+        if os.path.isdir(proj_etc(proj)):
+            open_sessions |= {m["session"] for m in session_rows(proj)[0]}
+    def keep(r):
+        if r["status"] == "running":
+            return True
+        if r.get("kind") == "deploy":
+            return age_seconds(r["started"]) < RUN_RECENT_HOURS * 3600
+        return r.get("session") in open_sessions
+    shown = [r for r in recs if keep(r)]
     return shown, len(recs) - len(shown)
 
 
 def cmd_runs(a):
     require_root()
+    if a.name == "prune":
+        dry = getattr(a, "dry_run", False)
+        n = prune_runs(prune_names(getattr(a, "project", None)), dry)
+        print(f"{'Would remove' if dry else 'Removed'} {n} run record(s).")
+        return
     if a.name:
         require_project(a.name)
     recs, hidden = run_rows(a.name, a.all)
     if not a.json:
         if not recs:
-            print("No recent runs." if hidden else "No runs yet.")
-        hidden_note(hidden, "runs")
+            print("No current runs." if hidden else "No runs yet.")
+        hidden_note(hidden, "runs (of merged sessions, or older deploys)", older=False)
     if a.json:
         print(json.dumps(recs, indent=2, ensure_ascii=False))
         return
@@ -2025,7 +2149,7 @@ def cmd_runs(a):
 
 def cmd_status(a):
     require_root()
-    rec = load_run(a.run)
+    rec = load_run(resolve_run_args(a.run) if isinstance(a.run, list) else a.run)
     if run_is_stale(rec):
         rec["status"] = "stale"
     if a.json:
@@ -2061,7 +2185,10 @@ def cmd_status(a):
 
 def cmd_stop(a):
     require_root()
+    if isinstance(a.run, list):
+        a.run = resolve_run_args(a.run)
     rec = load_run(a.run)
+    a.run = rec["run"]
     if rec["status"] != "running":
         die(f"run {a.run} is not running ({rec['status']})")
     open(run_path(a.run, "stop"), "w").close()
@@ -2079,8 +2206,10 @@ def cmd_stop(a):
     print(f"Stopping run {a.run}.")
 
 
-SESSION_FRESH_DAYS = 3   # sessions without unmerged work stay listed this long after their last use
-RUN_RECENT_HOURS = 24    # finished runs stay listed this long
+RUN_RECENT_HOURS = 24    # deploys stay listed this long
+MERGED_KEEP_DAYS = 1     # prune: merged sessions go after this long
+IDLE_EMPTY_DAYS = 30     # prune -a: sessions without any commit go after this long unused
+RUNS_KEEP_DAYS = 30      # prune: finished run records go after this long
 
 
 def age_seconds(iso):
@@ -2090,10 +2219,24 @@ def age_seconds(iso):
         return float("inf")
 
 
+def session_merged(gd, m, base_branch):
+    """True if the session's work is in the base branch: merged by skyard (or on GitHub, where
+    the branch stays until the next sync), or its branch was removed after commits."""
+    if m.get("merged"):
+        return True
+    ref = branch_ref(gd, m["session"])
+    if ref is None:
+        last = read_json(run_path(m["last_run"])) if m.get("last_run") else None
+        return bool(last and last.get("ahead"))
+    tip = git(gd, "rev-parse", ref).stdout.strip()
+    return tip != m.get("base") and git(gd, "merge-base", "--is-ancestor", tip, f"refs/heads/{base_branch}",
+                                        check=False).returncode == 0
+
+
 def session_rows(name, show_all=False):
     """A project's sessions, most recently used first, and how many were left out. Like docker
-    ps, only the relevant ones by default: a running session container, unmerged commits, or
-    used in the last SESSION_FRESH_DAYS days without having been merged."""
+    ps, only the unfinished ones by default: everything not merged yet (and anything with a
+    running session container)."""
     root = f"{STATE}/{name}/sessions"
     metas = [read_json(f"{root}/{s}/meta.json") for s in (sorted(os.listdir(root)) if os.path.isdir(root) else [])]
     metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
@@ -2101,9 +2244,9 @@ def session_rows(name, show_all=False):
     running = {b["session"] for b in running_session_boxes(name)}
     rows, hidden = [], 0
     for m in metas:
-        r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..refs/heads/{m['branch']}",
-                check=False)
-        m["ahead"] = int(r.stdout.strip()) if r.returncode == 0 else None
+        ref = branch_ref(gd, m["session"])
+        r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..{ref}", check=False) if ref else None
+        m["ahead"] = int(r.stdout.strip()) if r is not None and r.returncode == 0 else None
         m["container_running"] = m["session"] in running
         m["state"] = ("detached" if m.get("detached_since") else "open") if m["container_running"] else "-"
         if not m["container_running"]:
@@ -2111,10 +2254,8 @@ def session_rows(name, show_all=False):
         local, shared = dev_urls(m)
         m["dev"] = (local.replace("http://", "") + (" + shared" if shared else "")) if m["container_running"] else "-"
         m["dev_url"], m["shared_url"] = (local, shared) if m["container_running"] else (None, None)
-        last = read_json(run_path(m["last_run"])) if m.get("last_run") else None
-        m["merged"] = m["ahead"] is None and bool(last and last.get("ahead"))
-        m["relevant"] = (m["container_running"] or (m["ahead"] or 0) > 0
-                         or (age_seconds(m["last_used"]) < SESSION_FRESH_DAYS * 86400 and not m["merged"]))
+        m["is_merged"] = session_merged(gd, m, m["base_branch"])
+        m["relevant"] = m["container_running"] or not m["is_merged"]
         if m["relevant"] or show_all:
             rows.append(m)
         else:
@@ -2122,13 +2263,20 @@ def session_rows(name, show_all=False):
     return rows, hidden
 
 
-def hidden_note(hidden, what):
+def hidden_note(hidden, what, older=True):
     if hidden:
-        print(f"({hidden} older {what} hidden; -a shows all)", file=sys.stderr)
+        print(f"({hidden} {'older ' if older else ''}{what} hidden; -a shows all)", file=sys.stderr)
 
 
 def cmd_sessions(a):
     require_root()
+    if a.name == "prune":
+        names = prune_names(getattr(a, "project", None))
+        report_sessions(*prune_sessions(names, a.all, getattr(a, "dry_run", False),
+                                        getattr(a, "days", IDLE_EMPTY_DAYS)), getattr(a, "dry_run", False))
+        return
+    if getattr(a, "project", None):
+        die("skyard sessions <project> takes no second project")
     require_project(a.name)
     metas, hidden = session_rows(a.name, getattr(a, "all", False))
     if a.json:
@@ -2140,7 +2288,7 @@ def cmd_sessions(a):
         print_table(rows, ["session", "started", "last_used", "runs", "ahead", "state", "dev", "title"])
     else:
         print("No current sessions." if hidden else "No sessions yet.")
-    hidden_note(hidden, "or merged sessions")
+    hidden_note(hidden, "merged session(s)", older=False)
 
 
 def choose_session(a, cfg, purpose):
@@ -2151,7 +2299,7 @@ def choose_session(a, cfg, purpose):
         preflight(name, cfg)
         given = clean_title(a.title) if getattr(a, "title", None) else None
         session, _ = create_session(name, cfg, given or f"by hand {local_time(now())}", auto_title=not given)
-        print(f"New session {session} from {cfg['branch']}, without an agent (branch agent/{session}).")
+        print(f"New session {session} from {cfg['branch']}, without an agent (branch skyard/{session}).")
         return session
     if a.session:
         require_session(name, a.session)
@@ -2175,7 +2323,7 @@ def choose_session(a, cfg, purpose):
             print(f"  {i:>2}) {m['session']}  {state:8}  {local_time(m['created'])}  {m['title'][:50]}")
         print("   n) a new session from the base branch, without an agent (Enter)")
         if hidden:
-            print(f"   a) show all ({hidden} older or merged hidden)")
+            print(f"   a) show all ({hidden} merged hidden)")
         try:
             choice = input("> ").strip().lower()
         except EOFError:
@@ -2258,9 +2406,14 @@ def cmd_close(a):
 
 
 def cmd_tidy(a):
-    """For the timer: stop session containers nobody has been attached to for
-    detached_timeout_minutes (left in tmux, or left over after a crash)."""
+    """Older name of the timer's job (before 0.20): only the container part of skyard prune."""
     require_root()
+    stop_expired_containers()
+
+
+def stop_expired_containers():
+    """Stop session containers nobody has been attached to for detached_timeout_minutes (left
+    in tmux, or left over after a crash)."""
     for b in running_session_boxes():
         name, session = b["project"], b["session"]
         if not os.path.isdir(sess_dir(name, session)):
@@ -2288,59 +2441,130 @@ def cmd_tidy(a):
 
 
 # --- Terminal UI ---------------------------------------------------------------
-# skyard ui (or just `skyard` at a terminal): projects, sessions, runs and apps at a glance,
-# lazygit style. Every action runs the matching skyard command, so the UI adds no behaviour
-# of its own: interactive ones (pi, edit, shell) take over the terminal, the rest show their
-# output.
+# skyard ui (or just `skyard` at a terminal), in the style of lazygit, lazydocker and btop:
+# numbered panels on the left (projects, sessions, the selected session's runs, deploys), the
+# selected thing on the right (with tabs), and a command log below it. Every action runs the
+# matching skyard command, so the UI adds no behaviour of its own: interactive ones (pi, edit,
+# shell) take over the terminal; the others run in the background, one at a time, with their
+# output in the command log.
 
-UI_PANES = ("projects", "sessions", "runs", "apps")
-UI_KEYS = {
-    "projects": [("enter", "sessions"), ("n", "new session (pi)"), ("N", "new by hand")],
-    "sessions": [("enter", "pi"), ("e", "edit"), ("s", "shell"), ("d", "+dev server"), ("n", "new"),
-                 ("S", "share"), ("c", "close"), ("m", "merge"), ("P", "preview"), ("t", "title"),
-                 ("x", "drop"), ("l", "last log")],
-    "runs": [("enter", "log"), ("i", "status"), ("K", "stop")],
-    "apps": [("enter", "logs"), ("R", "redeploy")],
-}
-UI_GLOBAL = [("tab", "pane"), ("a", "all"), ("r", "refresh"), ("q", "quit")]
+UI_PANES = ("projects", "sessions", "runs", "deploys")
+UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Log"),
+           "runs": ("Log",), "deploys": ("Logs", "Deploy", "Info")}
+UI_GLOBAL = [("1-4", "panel"), ("h/l", "panel"), ("j/k", "move"), ("enter", "main view"), ("esc", "back"),
+             ("[ ]", "tab"), ("+", "maximise"), ("/", "filter"), ("a", "all/unfinished"), ("R", "refresh"),
+             ("?", "menu"), ("q", "quit")]
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 def self_cmd(*args):
     return [sys.executable, "-I", os.path.realpath(__file__), *args]
 
 
+def ui_actions(ui, pane, r):
+    """The actions of a panel for its selected row: (key, description, skyard args, how, confirm).
+    how: "tty" takes over the terminal, "bg" runs in the command log, "title" asks for a title."""
+    p, ws = ui.project, ui.ws_args()
+    if not p:
+        return []
+    if pane == "projects":
+        return [("n", "new session with pi", ["run", p, *ws], "tty", None),
+                ("N", "new session, edit by hand", ["edit", p, "--new", *ws], "tty", None)]
+    if pane == "sessions":
+        out = [("n", "new session with pi", ["run", p, *ws], "tty", None)]
+        if r is None:
+            return out
+        s = r["session"]
+        out = [("space", "pi in this session", ["run", p, "-s", s, *ws], "tty", None),
+               ("e", "edit (Neovim)", ["edit", p, "-s", s, *ws], "tty", None),
+               ("s", "shell", ["shell", p, "-s", s, *ws], "tty", None),
+               ("w", "shell with the dev server", ["shell", p, "-s", s, "--dev-server", *ws], "tty", None),
+               *out,
+               ("m", "merge into " + r["base_branch"], ["merge", p, s], "bg", f"Merge {r['branch']} into {r['base_branch']}?"),
+               ("P", "deploy a preview", ["deploy", p, s], "bg", None)]
+        if r["container_running"]:
+            out.append(("S", "stop sharing on the VPN" if r.get("shared") else "share the dev server on the VPN",
+                        ["share", p, "off" if r.get("shared") else "on", "-s", s], "bg", None))
+            out.append(("c", "close the session container", ["close", p, "-s", s], "bg",
+                        f"Stop the session container of {s}?"))
+        out += [("t", "new title", ["title", p, s], "title", None),
+                ("d", "drop: delete workspace and branch", ["drop", p, s], "bg",
+                 f"Drop session {s} ({r['title'][:40]})? Its workspace and branch are deleted.")]
+        return out
+    if pane == "runs" and r is not None and r["status"] == "running" and r.get("kind") != "deploy":
+        return [("s", "stop this run", ["stop", r["run"]], "bg", f"Stop run {r['run']}?")]
+    if pane == "deploys" and r is not None:
+        return [("r", "redeploy (same release, new containers)", ["redeploy", p, r["instance"], "--yes"], "bg",
+                 f"Redeploy {p} {r['instance']}?")]
+    return []
+
+
 class SkyardUI:
     def __init__(self, workstation=None):
+        import threading
         self.ws = workstation
         self.focus = 0
+        self.in_main = False
+        self.maximised = False
         self.cur = {p: 0 for p in UI_PANES}
-        self.data = {p: [] for p in UI_PANES}
+        self.rows = {p: [] for p in UI_PANES}
+        self.filter = {p: "" for p in UI_PANES}
+        self.tab = {p: 0 for p in UI_PANES}
         self.hidden = {"sessions": 0, "runs": 0}
         self.show_all = False
         self.project = None
-        self.status = "Tab switches panes, ? shows all keys."
         self.loaded = 0.0
         self.scr = None
+        self.rects = {}          # panel -> (y, x, h, w), for the mouse
+        self.scroll = {}         # main view key -> first line (None: follow the end)
+        self.views = {}          # main view key -> (time loaded, lines)
+        self.view_wanted = None
+        self.cmdlog = []         # {"cmd", "lines", "state": queued|running|ok|failed}
+        self.jobs = []
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.dirty = False
+        self.tick = 0
+        threading.Thread(target=self.job_worker, daemon=True).start()
+        threading.Thread(target=self.view_worker, daemon=True).start()
 
     # -- data ------------------------------------------------------------------------
     def refresh(self):
         projs = sorted(p for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
                        if os.path.isdir(f"{PROJECTS_ETC}/{p}"))
-        self.data["projects"] = projs
+        self.rows["projects"] = projs
         self.clamp("projects")
-        self.project = projs[self.cur["projects"]] if projs else None
+        self.project = self.data("projects")[self.cur["projects"]] if self.data("projects") else None
         if self.project:
-            self.data["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all)
-            self.data["runs"], self.hidden["runs"] = run_rows(self.project, self.show_all)
-            self.data["apps"] = app_rows(self.project)[0]
+            self.rows["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all)
+            self.clamp("sessions")
+            self.rows["deploys"] = app_rows(self.project)[0]
+            self.load_runs()
         else:
-            self.data.update(sessions=[], runs=[], apps=[])
+            self.rows.update(sessions=[], runs=[], deploys=[])
         for p in UI_PANES:
             self.clamp(p)
         self.loaded = time.monotonic()
+        self.dirty = False
+
+    def load_runs(self):
+        s = self.selected("sessions")
+        if s:
+            runs = session_runs(self.project, s["session"])
+            self.rows["runs"], self.hidden["runs"] = list(reversed(runs)), 0
+            for i, r in enumerate(self.rows["runs"]):
+                r["n"] = len(runs) - i
+        else:
+            self.rows["runs"], self.hidden["runs"] = run_rows(self.project, self.show_all)
+        self.clamp("runs")
+
+    def data(self, pane):
+        f = self.filter[pane].lower()
+        rows = self.rows[pane]
+        return [r for r in rows if f in self.row_text(pane, r).lower()] if f else rows
 
     def clamp(self, pane):
-        n = len(self.data[pane])
+        n = len(self.data(pane))
         self.cur[pane] = max(0, min(self.cur[pane], n - 1)) if n else 0
 
     def pane(self):
@@ -2348,59 +2572,166 @@ class SkyardUI:
 
     def selected(self, pane=None):
         pane = pane or self.pane()
-        rows = self.data[pane]
+        rows = self.data(pane)
         return rows[self.cur[pane]] if rows else None
+
+    def moved(self, pane):
+        """The selection changed: what depends on it follows."""
+        if pane == "projects":
+            for p in ("sessions", "runs", "deploys"):
+                self.cur[p] = 0
+            self.refresh()
+        elif pane == "sessions" and self.project:
+            self.cur["runs"] = 0
+            self.load_runs()
 
     def row_text(self, pane, r):
         if pane == "projects":
             return r
         if pane == "sessions":
-            state = {"open": "open", "detached": "detached"}.get(r["state"], "")
+            state = {"open": "●", "detached": "◐"}.get(r["state"], " ")
             ahead = "" if r["ahead"] is None else f"+{r['ahead']}"
-            return f"{r['session']}  {state:8} {ahead:>4}  {local_time(r['created'])}  {r['title']}"
+            done = " merged" if r.get("is_merged") else ""
+            return f"{state} {r['session']} {ahead:>4}  {r['title']}{done}"
         if pane == "runs":
-            task = (r.get("task") or r.get("prompt") or "(interactive)").splitlines()[0]
-            return f"{r['run']}  {r['status']:8} {local_time(r['started'])}  {task}"
-        return f"{r['instance']:18} {r['services']:12} {r['runtime']}"
+            text = r.get("task") or r.get("prompt") or (
+                f"deploy {r.get('instance', '')}" if r.get("kind") == "deploy" else "(interactive)")
+            task = (text.splitlines() or [""])[0]
+            label = f"#{r['n']}" if r.get("n") else r["run"]
+            return f"{label:>4} {r['status']:8} {local_time(r['started'])[5:]}  {task}"
+        return f"{r['instance']:20} {r['services']}"
 
-    def details(self):
+    def state_attr(self, pane, r):
+        import curses
+        state = r.get("state") if pane == "sessions" else r.get("status")
+        if pane == "sessions" and r.get("is_merged"):
+            return curses.A_DIM
+        if state in ("open", "running", "done"):
+            return curses.color_pair(2)
+        if state in ("failed", "stale", "timeout", "blocked", "stopped"):
+            return curses.color_pair(3)
+        if state == "detached":
+            return curses.color_pair(4)
+        return 0
+
+    # -- main view ------------------------------------------------------------------
+    def view_key(self):
         pane, r = self.pane(), self.selected()
+        tab = UI_TABS[pane][self.tab[pane] % len(UI_TABS[pane])]
         if r is None:
-            return ["(nothing here)"] if self.project else ["No projects yet: skyard init <name> --from <repo>"]
+            return (pane, None, tab)
+        rid = {"projects": lambda: r, "sessions": lambda: r["session"], "runs": lambda: r["run"],
+               "deploys": lambda: r["instance"]}[pane]()
+        return (pane, rid, tab)
+
+    def view_cmd(self, key):
+        """The skyard command whose output is this view, and how often to reload it (seconds)."""
+        pane, rid, tab = key
+        p, r = self.project, self.selected()
+        if rid is None or r is None:
+            return None, 0
+        if pane == "sessions" and tab == "Diff":
+            return ["diff", p, rid], 5
+        if pane == "sessions" and tab == "Log":
+            return ["log", p, "-s", rid, "-n", "100"], 10
+        if pane == "runs":
+            return ["logs", rid, "-n", "2000"], (2 if r["status"] == "running" else 0)
+        if pane == "deploys" and tab == "Logs":
+            return ["app-logs", p, rid, "-n", "500"], 3
+        if pane == "deploys" and tab == "Deploy":
+            return ["logs", p, rid, "-n", "1000"], 3
+        return None, 0
+
+    def main_lines(self):
+        key = self.view_key()
+        pane, rid, tab = key
+        r = self.selected()
+        if r is None:
+            if not self.project:
+                return ["No projects yet: skyard init <name> --from <repo>"]
+            return ["(nothing selected)"] + (["", "n starts a new session."] if pane == "sessions" else [])
+        argv, every = self.view_cmd(key)
+        if argv is None:
+            return self.details(pane, r)
+        with self.lock:
+            got = self.views.get(key)
+            if got is None or (every and time.monotonic() - got[0] > every):
+                self.view_wanted = (key, argv)
+                self.wake.set()
+        return got[1] if got else ["loading…"]
+
+    def view_worker(self):
+        while True:
+            self.wake.wait(1)
+            self.wake.clear()
+            with self.lock:
+                want, self.view_wanted = self.view_wanted, None
+            if not want:
+                continue
+            key, argv = want
+            try:
+                r = subprocess.run(self_cmd(*argv), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                   timeout=60)
+                lines = (r.stdout + r.stderr).rstrip("\n").replace("\t", "    ").splitlines() or ["(empty)"]
+            except subprocess.TimeoutExpired:
+                lines = ["(timed out)"]
+            with self.lock:
+                self.views[key] = (time.monotonic(), lines)
+
+    def details(self, pane, r):
         if pane == "projects":
             cfg = load_config(r)
-            return [f"project   {r}", f"branch    {cfg['branch']}",
-                    f"github    {gh_repo(cfg) or '-'}", f"dev       {cfg['dev_command'] or '(no dev_command)'}",
-                    f"sessions  {len(self.data['sessions'])} current, {self.hidden['sessions']} hidden",
-                    f"apps      {len(self.data['apps'])}"]
+            out = [f"project   {r}", f"branch    {cfg['branch']}", f"github    {gh_repo(cfg) or '-'}",
+                   f"dev       {cfg['dev_command'] or '(no dev_command)'}",
+                   f"sessions  {len(self.rows['sessions'])} unfinished"
+                   + (f", {self.hidden['sessions']} merged hidden" if self.hidden["sessions"] else ""), ""]
+            out += [f"{d['instance']:20} {d['url'] or '-'}" for d in self.rows["deploys"]] or ["(no deploys)"]
+            return out
         if pane == "sessions":
-            out = [f"session   {r['session']}   {r['title']}", f"branch    {r['branch']}  "
-                   f"({'-' if r['ahead'] is None else r['ahead']} ahead of {r['base_branch']})",
+            out = [f"session   {r['session']}   {r['title']}",
+                   f"branch    {r['branch']}  ({'-' if r['ahead'] is None else r['ahead']} ahead of {r['base_branch']})"
+                   + ("  merged" if r.get("is_merged") else ""),
                    f"started   {local_time(r['created'])}   last used {local_time(r['last_used'])}",
                    f"container {r['state']}" + (f"   dev {r['dev_url']}" if r.get("dev_url") else "")
                    + (f"   shared {r['shared_url']}" if r.get("shared_url") else "")]
-            last = read_json(run_path(r["last_run"])) if r.get("last_run") else None
-            if last:
-                out.append(f"last run  {last['run']} {last['status']}")
-                out += [f"  {l}" for l in (last.get("message") or "").splitlines()[:8]]
             if r.get("pr"):
                 out.append(f"pr        {r['pr']['url']}")
+            gd = gitdir(self.project)
+            ref = branch_ref(gd, r["session"])
+            if ref:
+                log = git(gd, "log", "--format=%h %s", "-n", "15", f"refs/heads/{r['base_branch']}..{ref}",
+                          check=False).stdout.splitlines()
+                if log:
+                    out += ["", "commits"] + [f"  {l}" for l in log]
+            last = read_json(run_path(r["last_run"])) if r.get("last_run") else None
+            if last:
+                out += ["", f"last run  {last['run']} {last['status']}"]
+                out += [f"  {l}" for l in (last.get("message") or "").splitlines()[:12]]
             return out
-        if pane == "runs":
-            out = [f"run       {r['run']}  {r['status']}  ({r.get('kind', 'run')}, session {r.get('session')})",
-                   f"started   {local_time(r['started'])}   ended {local_time(r['ended']) if r.get('ended') else '-'}"]
-            if r.get("url"):
-                out.append(f"url       {r['url']}")
-            text = r.get("task") or r.get("prompt") or ""
-            out += [f"task      {l}" for l in text.splitlines()[:3]]
-            out += [f"  {l}" for l in (r.get("message") or "").splitlines()[:10]]
-            return out
-        return [f"app       {r['instance']}   {r['url']}", f"commit    {r['commit']}   updated {r['updated']}",
-                f"services  {r['services']}   runtime {r['runtime']}"]
+        if pane == "deploys":
+            return [f"deploy    {r['instance']}", f"url       {r['url'] or '-'}", f"commit    {r['commit']}",
+                    f"updated   {r['updated']}", f"services  {r['services']}", f"runtime   {r['runtime']}"]
+        return []
 
     # -- actions ------------------------------------------------------------------------
     def ws_args(self):
         return ["--workstation", self.ws] if self.ws else []
+
+    def actions(self):
+        return ui_actions(self, self.pane(), self.selected())
+
+    def run_action(self, act):
+        key, desc, argv, how, confirm = act
+        if confirm and not self.confirm(confirm):
+            return
+        if how == "tty":
+            self.interactive(*argv)
+        elif how == "title":
+            title = self.ask("New title", self.selected()["title"] if self.selected() else "")
+            if title.strip():
+                self.run_bg(*argv, title.strip())
+        else:
+            self.run_bg(*argv)
 
     def interactive(self, *args):
         """Hand the terminal to a skyard command (pi, edit, shell), then come back."""
@@ -2418,246 +2749,374 @@ class SkyardUI:
             self.scr.clear()
         self.refresh()
 
-    def quiet(self, *args, title=None):
-        """Run a skyard command and show what it printed."""
-        r = subprocess.run(self_cmd(*args), capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        text = (r.stdout + r.stderr).strip()
-        lines = text.splitlines()
-        if len(lines) > 1 or title:
-            self.pager(lines or ["(no output)"], title or "skyard " + " ".join(args[:3]))
-        else:
-            self.status = text or ("done" if r.returncode == 0 else f"failed ({r.returncode})")
-        self.refresh()
+    def run_bg(self, *args):
+        """Queue a skyard command; it runs in the background with its output in the command log."""
+        entry = {"cmd": "skyard " + " ".join(shlex.quote(a) for a in args if a not in self.ws_args()),
+                 "lines": [], "state": "queued", "argv": list(args)}
+        with self.lock:
+            self.cmdlog.append(entry)
+            del self.cmdlog[:-50]
+            self.jobs.append(entry)
 
-    def confirm(self, question):
-        return self.ask(f"{question} [y/N] ", single=True).lower() == "y"
+    def job_worker(self):
+        while True:
+            with self.lock:
+                entry = next((e for e in self.jobs if e["state"] == "queued"), None)
+                if entry:
+                    entry["state"] = "running"
+            if not entry:
+                time.sleep(0.2)
+                continue
+            try:
+                proc = subprocess.Popen(self_cmd(*entry["argv"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, text=True, bufsize=1)
+                for line in proc.stdout:
+                    with self.lock:
+                        entry["lines"].append(line.rstrip("\n"))
+                        del entry["lines"][:-200]
+                rc = proc.wait()
+            except OSError as e:
+                entry["lines"].append(str(e))
+                rc = 1
+            with self.lock:
+                entry["state"] = "ok" if rc == 0 else "failed"
+                self.jobs.remove(entry)
+                self.views.clear()
+                self.dirty = True
+
+    def busy(self):
+        with self.lock:
+            return bool(self.jobs)
+
+    def menu_lines(self):
+        """The ? menu: one line per key with what it does and the exact command."""
+        out = []
+        for key, desc, argv, how, confirm in self.actions():
+            cmd = "skyard " + " ".join(a for a in argv if a not in self.ws_args()) + (" <title>" if how == "title" else "")
+            out.append((key, desc, cmd))
+        return out
 
     def handle(self, key):
         """One key press. Returns False to quit."""
-        pane, r, p = self.pane(), self.selected(), self.project
+        pane = self.pane()
         if key in ("q", "Q"):
             return False
-        if key in ("\t", "KEY_RIGHT"):
+        if key == "\x1b":
+            if self.maximised:
+                self.maximised = False
+            elif self.in_main:
+                self.in_main = False
+            elif self.filter[pane]:
+                self.filter[pane] = ""
+                self.clamp(pane)
+            return True
+        if key in ("1", "2", "3", "4"):
+            self.focus, self.in_main = int(key) - 1, False
+        elif key in ("\t", "l", "KEY_RIGHT") and not self.in_main:
             self.focus = (self.focus + 1) % len(UI_PANES)
-        elif key in ("KEY_BTAB", "KEY_LEFT"):
-            self.focus = (self.focus - 1) % len(UI_PANES)
-        elif key in ("j", "KEY_DOWN"):
-            self.cur[pane] += 1
-            self.clamp(pane)
-            if pane == "projects":
-                self.refresh()
-        elif key in ("k", "KEY_UP"):
-            self.cur[pane] -= 1
-            self.clamp(pane)
-            if pane == "projects":
-                self.refresh()
-        elif key in ("g", "KEY_HOME"):
+        elif key in ("KEY_BTAB", "h", "KEY_LEFT"):
+            if self.in_main:
+                self.in_main = False
+            else:
+                self.focus = (self.focus - 1) % len(UI_PANES)
+        elif key in ("j", "KEY_DOWN", "k", "KEY_UP", "g", "KEY_HOME", "G", "KEY_END", "KEY_NPAGE", "KEY_PPAGE"):
+            self.move(key)
+        elif key in ("\n", "KEY_ENTER"):
+            self.in_main = True
+        elif key in ("[", "]"):
+            n = len(UI_TABS[pane])
+            self.tab[pane] = (self.tab[pane] + (1 if key == "]" else -1)) % n
+        elif key == "+":
+            self.maximised = not self.maximised
+        elif key == "/":
+            self.filter[pane] = self.ask(f"Filter {pane}", self.filter[pane])
             self.cur[pane] = 0
-        elif key in ("G", "KEY_END"):
-            self.cur[pane] = len(self.data[pane]) - 1
             self.clamp(pane)
+            self.moved(pane)
         elif key == "a":
             self.show_all = not self.show_all
-            self.status = "Showing all sessions and runs." if self.show_all else "Showing current ones only."
             self.refresh()
-        elif key == "r":
+        elif key == "R":
+            self.views.clear()
             self.refresh()
-            self.status = "Refreshed."
         elif key == "?":
-            lines = []
-            for pn in UI_PANES:
-                lines.append(pn.capitalize())
-                lines += [f"  {k:6} {d}" for k, d in UI_KEYS[pn]]
-            lines.append("Everywhere")
-            lines += [f"  {k:6} {d}" for k, d in UI_GLOBAL + [("j/k", "move"), ("←/→", "pane"), ("?", "keys")]]
-            self.pager(lines, "Keys")
-        elif not p:
-            self.status = "No project yet."
-        elif pane == "projects":
-            if key in ("\n", "KEY_ENTER"):
-                self.focus = UI_PANES.index("sessions")
-            elif key == "n":
-                self.interactive("run", p, *self.ws_args())
-            elif key == "N":
-                self.interactive("edit", p, "--new", *self.ws_args())
-        elif pane == "sessions":
-            if key == "n":
-                self.interactive("run", p, *self.ws_args())
-            elif r is None:
-                self.status = "No session selected."
-            elif key in ("\n", "KEY_ENTER"):
-                self.interactive("run", p, "-s", r["session"], *self.ws_args())
-            elif key == "e":
-                self.interactive("edit", p, "-s", r["session"], *self.ws_args())
-            elif key == "s":
-                self.interactive("shell", p, "-s", r["session"], *self.ws_args())
-            elif key == "d":
-                self.interactive("shell", p, "-s", r["session"], "--dev-server", *self.ws_args())
-            elif key == "S":
-                if not r["container_running"]:
-                    self.status = "Its session container isn't running."
-                else:
-                    self.quiet("share", p, "off" if r.get("shared") else "on", "-s", r["session"])
-            elif key == "c" and self.confirm(f"Stop the session container of {r['session']}?"):
-                self.quiet("close", p, "-s", r["session"])
-            elif key == "m" and self.confirm(f"Merge {r['branch']}?"):
-                self.quiet("merge", p, r["session"], title="merge")
-            elif key == "P":
-                self.quiet("deploy", p, r["session"])
-            elif key == "t":
-                title = self.ask("New title: ")
-                if title.strip():
-                    self.quiet("title", p, r["session"], title)
-            elif key == "x" and self.confirm(f"Drop session {r['session']}, its workspace and branch?"):
-                self.quiet("drop", p, r["session"])
-            elif key == "l":
-                if r.get("last_run"):
-                    self.quiet("logs", r["last_run"], "-n", "500", title=f"run {r['last_run']}")
-                else:
-                    self.status = "This session has no runs yet."
-        elif pane == "runs" and r is not None:
-            if key in ("\n", "KEY_ENTER"):
-                self.quiet("logs", r["run"], "-n", "500", title=f"run {r['run']}")
-            elif key == "i":
-                self.quiet("status", r["run"], title=f"run {r['run']}")
-            elif key == "K" and r["status"] == "running" and self.confirm(f"Stop run {r['run']}?"):
-                self.quiet("stop", r["run"])
-        elif pane == "apps" and r is not None:
-            if key in ("\n", "KEY_ENTER"):
-                self.quiet("app-logs", p, r["instance"], "-n", "300", title=f"{p} {r['instance']}")
-            elif key == "R" and self.confirm(f"Redeploy {p} {r['instance']}?"):
-                self.quiet("redeploy", p, r["instance"], "--yes")
+            items = self.menu_lines()
+            pick = self.menu(items)
+            if pick is not None:
+                self.run_action(self.actions()[pick])
+        else:
+            key = "space" if key in (" ", "p") and pane == "sessions" else key
+            act = next((x for x in self.actions() if x[0] == key), None)
+            if act:
+                self.run_action(act)
         return True
 
+    def move(self, key):
+        pane = self.pane()
+        if self.in_main or self.maximised:
+            vk = self.view_key()
+            lines = self.main_lines()
+            page = max(1, (self.main_h or 10) - 3)
+            top = self.scroll.get(vk)
+            last = max(0, len(lines) - page)
+            top = last if top is None else top
+            top += {"j": 1, "KEY_DOWN": 1, "k": -1, "KEY_UP": -1, "KEY_NPAGE": page, "KEY_PPAGE": -page,
+                    "g": -len(lines), "KEY_HOME": -len(lines), "G": len(lines), "KEY_END": len(lines)}[key]
+            top = max(0, min(top, last))
+            self.scroll[vk] = None if top >= last and self.follows(vk) else top
+            return
+        n = len(self.data(pane))
+        step = {"j": 1, "KEY_DOWN": 1, "k": -1, "KEY_UP": -1, "KEY_NPAGE": 10, "KEY_PPAGE": -10,
+                "g": -n, "KEY_HOME": -n, "G": n, "KEY_END": n}[key]
+        before = self.cur[pane]
+        self.cur[pane] += step
+        self.clamp(pane)
+        if self.cur[pane] != before:
+            self.moved(pane)
+
+    def follows(self, vk):
+        """Logs follow their end (like tail -f); other views start at the top."""
+        return vk[0] in ("runs", "deploys") and vk[2] in ("Log", "Logs", "Deploy")
+
     # -- drawing ------------------------------------------------------------------------
+    main_h = 0
+
     def put(self, y, x, text, attr=0, width=None):
         import curses
         h, w = self.scr.getmaxyx()
         if 0 <= y < h and 0 <= x < w:
             try:
-                self.scr.addnstr(y, x, text, max(0, min(width or w, w - x)), attr)
+                self.scr.addstr(y, x, text[:max(0, min(width if width is not None else w, w - x))], attr)
             except curses.error:
                 pass
 
-    def box(self, y, x, h, w, title, focused):
+    def box(self, y, x, h, w, title, focused, right=""):
         import curses
-        attr = (curses.color_pair(1) | curses.A_BOLD) if focused else 0
-        self.put(y, x, "┌" + "─" * (w - 2) + "┐", attr)
+        attr = (curses.color_pair(2) | curses.A_BOLD) if focused else curses.A_DIM
+        self.put(y, x, "╭" + "─" * (w - 2) + "╮", attr)
         for i in range(1, h - 1):
             self.put(y + i, x, "│", attr)
             self.put(y + i, x + w - 1, "│", attr)
-        self.put(y + h - 1, x, "└" + "─" * (w - 2) + "┘", attr)
-        self.put(y, x + 2, f" {title} ", attr)
+        self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", attr)
+        self.put(y, x + 1, f" {title} "[:w - 4], (curses.color_pair(2) | curses.A_BOLD) if focused else curses.A_BOLD)
+        if right and len(title) + len(right) + 6 < w:
+            self.put(y, x + w - len(right) - 3, f" {right} ", curses.A_DIM)
 
-    def list_pane(self, pane, y, x, h, w, title):
+    def side_panel(self, i, pane, y, x, h, w):
         import curses
-        focused = self.pane() == pane
-        rows = self.data[pane]
-        more = self.hidden.get(pane)
-        self.box(y, x, h, w, title + (f" ({more} hidden)" if more and not self.show_all else ""), focused)
+        self.rects[pane] = (y, x, h, w)
+        focused = self.focus == i and not self.in_main
+        rows = self.data(pane)
+        title = f"[{i + 1}] " + {"projects": "Projects", "sessions": "Sessions",
+                                 "runs": "Runs" + (f" of {self.selected('sessions')['session']}" if self.selected("sessions") else ""),
+                                 "deploys": "Deploys"}[pane]
+        if pane == "runs" and any(r["status"] == "running" for r in rows):
+            title += " " + SPINNER[self.tick % len(SPINNER)]
+        right = f"/{self.filter[pane]}" if self.filter[pane] else (
+            f"{self.cur[pane] + 1}/{len(rows)}" if rows else "")
+        if self.hidden.get(pane) and not self.show_all:
+            right = f"+{self.hidden[pane]} hidden " + right
+        self.box(y, x, h, w, title, focused, right)
         inner = h - 2
         if inner <= 0:
             return
         start = max(0, self.cur[pane] - inner + 1)
-        for i, r in enumerate(rows[start:start + inner]):
-            idx = start + i
-            attr = 0
+        for j, r in enumerate(rows[start:start + inner]):
+            idx = start + j
+            attr = self.state_attr(pane, r) if pane != "projects" else 0
             if idx == self.cur[pane]:
-                attr = curses.A_REVERSE if focused else curses.A_BOLD
-            text = self.row_text(pane, r)
-            if pane in ("sessions", "runs"):
-                state = r.get("state") if pane == "sessions" else r.get("status")
-                if state in ("open", "running", "done") and attr == 0:
-                    attr = curses.color_pair(2)
-                elif state in ("failed", "stale", "timeout", "blocked", "detached") and attr == 0:
-                    attr = curses.color_pair(3 if state != "detached" else 4)
-            self.put(y + 1 + i, x + 1, text.ljust(w - 2), attr, w - 2)
+                attr = (curses.color_pair(5) | curses.A_BOLD) if focused else (attr | curses.A_BOLD | curses.A_UNDERLINE)
+            self.put(y + 1 + j, x + 1, self.row_text(pane, r).ljust(w - 2), attr, w - 2)
         if not rows:
-            self.put(y + 1, x + 2, "(none)", curses.A_DIM, w - 4)
+            self.put(y + 1, x + 2, "(none)" if not self.filter[pane] else "(no match)", curses.A_DIM, w - 4)
+
+    def main_view(self, y, x, h, w):
+        import curses
+        pane = self.pane()
+        tabs = UI_TABS[pane]
+        cur = tabs[self.tab[pane] % len(tabs)]
+        title = " ".join(f"[{t}]" if t == cur else t for t in tabs) if len(tabs) > 1 else cur
+        self.box(y, x, h, w, {"projects": "Project", "sessions": "Session", "runs": "Run", "deploys": "Deploy"}[pane]
+                 + " — " + title, self.in_main or self.maximised, "[ ] tabs" if len(tabs) > 1 else "")
+        lines = self.main_lines()
+        self.main_h = h - 2
+        page = max(1, h - 2)
+        vk = self.view_key()
+        top = self.scroll.get(vk)
+        if top is None:
+            top = max(0, len(lines) - page) if self.follows(vk) else 0
+        diff = vk[2] == "Diff"
+        for j, line in enumerate(lines[top:top + page]):
+            attr = 0
+            if diff:
+                attr = (curses.color_pair(2) if line.startswith("+") else curses.color_pair(3) if line.startswith("-")
+                        else curses.color_pair(1) if line.startswith("@@") else curses.A_BOLD if line.startswith("diff ") else 0)
+            self.put(y + 1 + j, x + 2, line, attr, w - 4)
+
+    def command_log(self, y, x, h, w):
+        import curses
+        with self.lock:
+            entries = [dict(e, lines=list(e["lines"])) for e in self.cmdlog]
+        running = any(e["state"] == "running" for e in entries)
+        self.box(y, x, h, w, "Command log" + (" " + SPINNER[self.tick % len(SPINNER)] if running else ""), False)
+        out = []
+        for e in entries:
+            mark = {"queued": "…", "running": SPINNER[self.tick % len(SPINNER)], "ok": "✓", "failed": "✗"}[e["state"]]
+            color = {"ok": curses.color_pair(2), "failed": curses.color_pair(3)}.get(e["state"], curses.color_pair(4))
+            out.append((f"{mark} {e['cmd']}", color | curses.A_BOLD))
+            out += [(f"  {l}", 0) for l in e["lines"][-8:]]
+        if not out:
+            out = [("Actions show their output here. ? lists what you can do.", curses.A_DIM)]
+        for j, (line, attr) in enumerate(out[-(h - 2):]):
+            self.put(y + 1 + j, x + 2, line, attr, w - 4)
 
     def draw(self):
         import curses
         self.scr.erase()
         h, w = self.scr.getmaxyx()
-        if h < 12 or w < 60:
-            self.put(0, 0, "The terminal is too small for skyard ui (60x12 at least).")
+        if h < 14 or w < 70:
+            self.put(0, 0, "The terminal is too small for skyard ui (70x14 at least).")
             self.scr.refresh()
             return
-        body = h - 2
-        lw = max(22, w // 4)
-        rw = w - lw
-        top = body // 2
-        self.list_pane("projects", 0, 0, top, lw, "Projects")
-        self.list_pane("apps", top, 0, body - top, lw, "Apps")
-        sh = max(5, body * 2 // 5)
-        rh = max(4, body // 4)
-        self.list_pane("sessions", 0, lw, sh, rw, f"Sessions: {self.project or '-'}")
-        self.list_pane("runs", sh, lw, rh, rw, "Runs")
-        dy, dh = sh + rh, body - sh - rh
-        self.box(dy, lw, dh, rw, "Details", False)
-        for i, line in enumerate(self.details()[:max(0, dh - 2)]):
-            self.put(dy + 1 + i, lw + 2, line, 0, rw - 4)
-        self.put(h - 2, 0, self.status.ljust(w), curses.color_pair(4), w)
-        keys = UI_KEYS[self.pane()] + UI_GLOBAL
-        self.put(h - 1, 0, "  ".join(f"{k}:{d}" for k, d in keys).ljust(w), curses.A_DIM, w)
+        body = h - 1
+        self.rects = {}
+        if self.maximised:
+            self.main_view(0, 0, body, w)
+        else:
+            lw = max(34, min(w * 2 // 5, 70))
+            rw = w - lw
+            ph = max(3, min(len(self.rows["projects"]) + 2, body // 6))
+            rest = body - ph
+            dh = max(3, min(len(self.rows["deploys"]) + 2, rest // 4))
+            rh = max(4, (rest - dh) // 3)
+            sh = rest - dh - rh
+            y = 0
+            for i, (pane, ph_) in enumerate((("projects", ph), ("sessions", sh), ("runs", rh), ("deploys", dh))):
+                self.side_panel(i, pane, y, 0, ph_, lw)
+                y += ph_
+            ch = max(5, body // 4)
+            self.main_view(0, lw, body - ch, rw)
+            self.rects["main"] = (0, lw, body - ch, rw)
+            self.command_log(body - ch, lw, ch, rw)
+        hint = [(k, d) for k, d, *_ in self.actions()][:7] + [("?", "menu"), ("a", "unfinished" if self.show_all else "all"),
+                                                               ("q", "quit")]
+        x = 0
+        for k, d in hint:
+            self.put(h - 1, x, k, curses.color_pair(1) | curses.A_BOLD)
+            self.put(h - 1, x + len(k) + 1, d, curses.A_DIM)
+            x += len(k) + len(d) + 3
         self.scr.refresh()
 
-    def ask(self, prompt, single=False):
+    def popup(self, title, lines, width=None):
+        """A centred box; returns (y, x, h, w) of its inside."""
+        H, W = self.scr.getmaxyx()
+        w = min(W - 4, max([width or 0, len(title) + 6] + [len(l) + 4 for l in lines]))
+        h = min(H - 2, len(lines) + 2)
+        y, x = (H - h) // 2, (W - w) // 2
+        for i in range(h):
+            self.put(y + i, x, " " * w)
+        self.box(y, x, h, w, title, True)
+        for i, l in enumerate(lines[:h - 2]):
+            self.put(y + 1 + i, x + 2, l, 0, w - 4)
+        return y + 1, x + 2, h - 2, w - 4
+
+    def getkey(self):
         import curses
-        h, w = self.scr.getmaxyx()
-        self.put(h - 2, 0, prompt.ljust(w), curses.A_BOLD, w)
-        self.scr.refresh()
-        if single:
-            self.scr.timeout(-1)
-            ch = self.scr.get_wch()
-            self.scr.timeout(1000)
-            return ch if isinstance(ch, str) else ""
-        curses.echo()
-        curses.curs_set(1)
         self.scr.timeout(-1)
         try:
-            raw = self.scr.getstr(h - 2, min(len(prompt), w - 1), 200)
+            ch = self.scr.get_wch()
         finally:
-            curses.noecho()
-            curses.curs_set(0)
-            self.scr.timeout(1000)
-        return raw.decode("utf-8", "replace") if raw else ""
+            self.scr.timeout(150)
+        return ch if isinstance(ch, str) else curses.keyname(ch).decode()
 
-    def pager(self, lines, title):
+    def confirm(self, question):
+        self.draw()
+        self.popup("Confirm", [question, "", "y/enter yes    n/esc no"])
+        self.scr.refresh()
+        return self.getkey() in ("y", "Y", "\n", "KEY_ENTER")
+
+    def ask(self, prompt, value=""):
         import curses
-        top = 0
-        self.scr.timeout(-1)
+        curses.curs_set(1)
         try:
             while True:
-                self.scr.erase()
-                h, w = self.scr.getmaxyx()
-                self.put(0, 0, f" {title} ".ljust(w), curses.color_pair(1) | curses.A_BOLD, w)
-                view = lines[top:top + h - 2]
-                for i, line in enumerate(view):
-                    self.put(1 + i, 0, line.replace("\t", "    "), 0, w)
-                self.put(h - 1, 0, f" q back  j/k scroll  space/b page  g/G top/end   "
-                         f"{min(top + h - 2, len(lines))}/{len(lines)}".ljust(w), curses.A_DIM, w)
+                self.draw()
+                y, x, _, w = self.popup(prompt, [" " * 50, "", "enter ok    esc cancel"], 56)
+                shown = value[-(w - 1):]
+                self.put(y, x, shown, curses.A_BOLD)
+                self.scr.move(y, x + len(shown))
                 self.scr.refresh()
-                ch = self.scr.get_wch()
-                key = ch if isinstance(ch, str) else curses.keyname(ch).decode()
-                page = max(1, h - 3)
-                if key in ("q", "Q", "\x1b"):
-                    break
-                elif key in ("j", "KEY_DOWN"):
-                    top += 1
-                elif key in ("k", "KEY_UP"):
-                    top -= 1
-                elif key in (" ", "KEY_NPAGE"):
-                    top += page
-                elif key in ("b", "KEY_PPAGE"):
-                    top -= page
-                elif key == "g":
-                    top = 0
-                elif key == "G":
-                    top = len(lines) - page
-                top = max(0, min(top, max(0, len(lines) - page)))
+                k = self.getkey()
+                if k in ("\n", "KEY_ENTER"):
+                    return value
+                if k == "\x1b":
+                    return ""
+                if k in ("KEY_BACKSPACE", "\x7f", "\b"):
+                    value = value[:-1]
+                elif len(k) == 1 and k.isprintable():
+                    value += k
         finally:
-            self.scr.timeout(1000)
+            curses.curs_set(0)
+
+    def menu(self, items):
+        """The ? menu: pick an action with j/k and enter, or press its key."""
+        import curses
+        if not items:
+            items = []
+        sel = 0
+        glob = [f"{k:6} {d}" for k, d in UI_GLOBAL]
+        while True:
+            self.draw()
+            kw = max([len(k) for k, _, _ in items] + [5])
+            dw = max([len(d) for _, d, _ in items] + [10])
+            lines = [f"{k:{kw}}  {d:{dw}}  {c}" for k, d, c in items] or ["(nothing to do here)"]
+            lines += ["", "everywhere"] + ["  " + g for g in glob]
+            y, x, h, w = self.popup(f"{self.pane().capitalize()}: actions", lines)
+            if items:
+                self.put(y + sel, x - 1, (" " + lines[sel]).ljust(w + 1), curses.color_pair(5) | curses.A_BOLD, w + 1)
+            self.scr.refresh()
+            k = self.getkey()
+            if k in ("\x1b", "q", "?"):
+                return None
+            if k in ("j", "KEY_DOWN") and items:
+                sel = (sel + 1) % len(items)
+            elif k in ("k", "KEY_UP") and items:
+                sel = (sel - 1) % len(items)
+            elif k in ("\n", "KEY_ENTER") and items:
+                return sel
+            else:
+                k = "space" if k == " " else k
+                for i, it in enumerate(items):
+                    if it[0] == k:
+                        return i
+
+    def mouse(self):
+        import curses
+        try:
+            _, mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return
+        for name, (y, x, h, w) in self.rects.items():
+            if y <= my < y + h and x <= mx < x + w:
+                down = getattr(curses, "BUTTON5_PRESSED", 0)
+                wheel = 1 if down and bstate & down else -1 if bstate & curses.BUTTON4_PRESSED else 0
+                if name == "main":
+                    self.in_main = True
+                    if wheel:
+                        for _ in range(3):
+                            self.move("j" if wheel > 0 else "k")
+                    return
+                self.focus, self.in_main = UI_PANES.index(name), False
+                if wheel:
+                    self.move("j" if wheel > 0 else "k")
+                elif my > y and my < y + h - 1:
+                    rows = self.data(name)
+                    start = max(0, self.cur[name] - (h - 2) + 1)
+                    idx = start + my - y - 1
+                    if idx < len(rows) and idx != self.cur[name]:
+                        self.cur[name] = idx
+                        self.moved(name)
+                return
 
     def main(self, scr):
         import curses
@@ -2665,17 +3124,21 @@ class SkyardUI:
         curses.curs_set(0)
         try:
             curses.use_default_colors()
-            for i, color in ((1, curses.COLOR_CYAN), (2, curses.COLOR_GREEN), (3, curses.COLOR_RED),
-                             (4, curses.COLOR_YELLOW)):
-                curses.init_pair(i, color, -1)
+            for i, fg, bg in ((1, curses.COLOR_CYAN, -1), (2, curses.COLOR_GREEN, -1), (3, curses.COLOR_RED, -1),
+                              (4, curses.COLOR_YELLOW, -1), (5, curses.COLOR_WHITE, curses.COLOR_BLUE)):
+                curses.init_pair(i, fg, bg)
         except curses.error:
             pass
         scr.keypad(True)
-        scr.timeout(1000)
+        curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON4_PRESSED
+                         | getattr(curses, "BUTTON5_PRESSED", 0))
+        curses.mouseinterval(0)
+        scr.timeout(150)
         self.refresh()
         while True:
-            if time.monotonic() - self.loaded > 3:
+            if self.dirty or time.monotonic() - self.loaded > 3:
                 self.refresh()
+            self.tick += 1
             self.draw()
             try:
                 ch = scr.get_wch()
@@ -2683,6 +3146,9 @@ class SkyardUI:
                 continue   # timeout: refresh and redraw
             key = ch if isinstance(ch, str) else curses.keyname(ch).decode()
             if key == "KEY_RESIZE":
+                continue
+            if key == "KEY_MOUSE":
+                self.mouse()
                 continue
             try:
                 if not self.handle(key):
@@ -2714,9 +3180,22 @@ def cmd_share(a):
 
 # --- Commands: branches ------------------------------------------------------
 
+BRANCH_PREFIXES = ("skyard/", "agent/")   # agent/: sessions made before 0.20
+
+
 def agent_branches(gd):
-    out = git(gd, "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/").stdout
+    out = git(gd, "for-each-ref", "--format=%(refname:short)",
+              *[f"refs/heads/{p}" for p in BRANCH_PREFIXES]).stdout
     return [b for b in out.split() if b]
+
+
+def branch_ref(gd, session):
+    """refs/heads/skyard/<id> (or agent/<id> for older sessions), or None if it doesn't exist."""
+    for prefix in BRANCH_PREFIXES:
+        ref = f"refs/heads/{prefix}{session}"
+        if git(gd, "rev-parse", "--verify", "-q", ref, check=False).returncode == 0:
+            return ref
+    return None
 
 
 def merge_tree(gd, ours, theirs, base=None):
@@ -2761,10 +3240,10 @@ def cmd_branches(a):
 def branch_tip(gd, session):
     if not ID_RE.match(session):
         die("session IDs are 8 hex characters")
-    r = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{session}", check=False)
-    if r.returncode != 0:
-        die(f"no branch agent/{session} (see: skyard branches)")
-    return r.stdout.strip()
+    ref = branch_ref(gd, session)
+    if not ref:
+        die(f"session {session} has no branch with commits (see: skyard branches)")
+    return git(gd, "rev-parse", ref).stdout.strip()
 
 
 def cmd_diff(a):
@@ -2774,8 +3253,9 @@ def cmd_diff(a):
     sync_base(a.name, cfg)
     gd = gitdir(a.name)
     branch_tip(gd, a.session)
-    rng = f"refs/heads/{cfg['branch']}...refs/heads/agent/{a.session}"
-    print(git(gd, "log", "--format=%h %s", f"refs/heads/{cfg['branch']}..refs/heads/agent/{a.session}").stdout)
+    ref = branch_ref(gd, a.session)
+    rng = f"refs/heads/{cfg['branch']}...{ref}"
+    print(git(gd, "log", "--format=%h %s", f"refs/heads/{cfg['branch']}..{ref}").stdout)
     print(git(gd, "diff", "--stat", rng).stdout)
     if not a.stat:
         print(git(gd, "diff", rng).stdout)
@@ -2789,30 +3269,40 @@ def cmd_merge(a):
         return gh_merge(a, cfg)
     gd, base_ref = gitdir(a.name), f"refs/heads/{cfg['branch']}"
     tip = branch_tip(gd, a.session)
+    ref = branch_ref(gd, a.session)
+    branch = ref[len("refs/heads/"):]
     head = git(gd, "rev-parse", base_ref).stdout.strip()
     if git(gd, "merge-base", "--is-ancestor", tip, head, check=False).returncode == 0:
-        die(f"agent/{a.session} has nothing new; it is already in {cfg['branch']}")
+        die(f"{branch} has nothing new; it is already in {cfg['branch']}")
     tree = merge_tree(gd, head, tip)
     if tree is None:
-        die(f"agent/{a.session} conflicts with {cfg['branch']}; resolve with: skyard rebase {a.name} {a.session}")
+        die(f"{branch} conflicts with {cfg['branch']}; resolve with: skyard rebase {a.name} {a.session}")
     meta = read_json(f"{sess_dir(a.name, a.session)}/meta.json") or {}
     title = meta.get("title") or a.session
-    msg = f"Merge agent/{a.session}: {title}\n\nMerged by the skyard CLI on behalf of {actor()}."
+    msg = f"Merge {branch}: {title}\n\nMerged by the skyard CLI on behalf of {actor()}."
     new = git(gd, "commit-tree", tree, "-p", head, "-p", tip, "-m", msg,
               env=git_identity_env(cfg)).stdout.strip()
     git(gd, "update-ref", base_ref, new, head)
-    git(gd, "update-ref", "-d", f"refs/heads/agent/{a.session}", tip)
+    git(gd, "update-ref", "-d", ref, tip)
+    mark_merged(a.name, a.session)
     audit("merge", project=a.name, session=a.session, branch_tip=tip, old=head, new=new)
-    print(f"Merged agent/{a.session} into {cfg['branch']} ({new[:10]}). Undo with: "
+    print(f"Merged {branch} into {cfg['branch']} ({new[:10]}). Undo with: "
           f"skyard revert {a.name} {new[:10]}")
     after_merge(a.name, a.session)
+
+
+def mark_merged(name, session):
+    meta = read_json(f"{sess_dir(name, session)}/meta.json")
+    if meta:
+        meta["merged"] = now()
+        write_json(f"{sess_dir(name, session)}/meta.json", meta)
 
 
 def gh_merge(a, cfg):
     repo, token = gh_repo(cfg), gh_token(cfg)
     gd = gitdir(a.name)
     tip = branch_tip(gd, a.session)
-    branch = f"agent/{a.session}"
+    branch = branch_ref(gd, a.session)[len("refs/heads/"):]
     pr = gh_open_pr(token, repo, branch)
     if pr is None:
         meta = require_session(a.name, a.session)
@@ -2842,6 +3332,7 @@ def gh_merge(a, cfg):
         die(f"merge failed: HTTP {st} {data}")
     gh_delete_branch(token, repo, branch)
     git(gd, "update-ref", "-d", f"refs/heads/{branch}", tip)
+    mark_merged(a.name, a.session)
     sync_base(a.name, cfg)
     audit("merge", project=a.name, session=a.session, branch_tip=tip, pr=pr["number"], new=data.get("sha"))
     print(f"Merged {pr['html_url']} ({(data.get('sha') or '')[:10]}). Undo with: "
@@ -3013,9 +3504,10 @@ def cmd_drop(a):
         drop_preview(a.name, a.session)
     except DeployError as e:
         print(f"skyard: warning: could not remove the preview: {e}", file=sys.stderr)
-    r = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{a.session}", check=False)
-    if r.returncode == 0:
-        git(gd, "update-ref", "-d", f"refs/heads/agent/{a.session}")
+    ref = branch_ref(gd, a.session)
+    r = git(gd, "rev-parse", "--verify", "-q", ref or "refs/heads/-", check=False)
+    if ref:
+        git(gd, "update-ref", "-d", ref)
     if os.path.lexists(ws_dir(a.name, a.session)):
         remove_path(ws_dir(a.name, a.session))
     shutil.rmtree(sess_dir(a.name, a.session))
@@ -3186,7 +3678,7 @@ def cmd_log(a):
     args = ["log", f"-n{a.n}", "--format=%H%x1f%cs%x1f%an%x1f%s"]
     if a.session:
         branch_tip(gitdir(a.name), a.session)
-        rev = [f"refs/heads/{cfg['branch']}..refs/heads/agent/{a.session}"]
+        rev = [f"refs/heads/{cfg['branch']}..{branch_ref(gitdir(a.name), a.session)}"]
     else:
         rev = [f"refs/heads/{cfg['branch']}"]
         if not a.all_commits:
@@ -3203,7 +3695,10 @@ def cmd_log(a):
 
 def cmd_logs(a):
     require_root()
+    if isinstance(a.run, list):
+        a.run = resolve_run_args(a.run)
     rec = load_run(a.run)
+    a.run = rec["run"]
     for ext, label in (("out", "output"), ("log", "errors"), ("worker.log", "worker")):
         pth = run_path(a.run, ext)
         if not os.path.exists(pth):
@@ -3242,67 +3737,122 @@ def cmd_sync(a):
         print(f"Pull request: {pr['url']}")
 
 
-def cmd_prune(a):
-    require_root()
-    names = [a.name] if a.name else (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])
-    if a.name:
-        require_project(a.name)
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=a.days)
-    old = lambda ts: ts and dt.datetime.fromisoformat(ts) < cutoff
-    removed_runs, removed_sessions, kept = 0, [], []
+def remove_session(name, session):
+    """Remove a session completely: preview, branch, workspace, its run records (caller holds it)."""
+    gd = gitdir(name)
+    subprocess.run(["docker", "rm", "-f", session_container(name, session)], capture_output=True)
+    try:
+        drop_preview(name, session)
+    except DeployError as e:
+        print(f"skyard: warning: could not remove the preview of {session}: {e}", file=sys.stderr)
+    ref = branch_ref(gd, session)
+    if ref:
+        git(gd, "update-ref", "-d", ref)
+    if os.path.lexists(ws_dir(name, session)):
+        remove_path(ws_dir(name, session))
+    for r in session_runs(name, session, deploys=True):
+        delete_run_files(r["run"])
+    shutil.rmtree(sess_dir(name, session))
+
+
+def prune_sessions(names, aggressive, dry, days=IDLE_EMPTY_DAYS):
+    """Merged sessions after MERGED_KEEP_DAYS; with aggressive (-a) also sessions without any
+    commit unused for `days`. Never sessions with unmerged commits, nor busy ones."""
+    removed, kept = [], []
     for name in names:
-        cfg = load_config(name)
-        gd = gitdir(name)
-        for r in project_runs(name):
-            if r["status"] != "running" and old(r.get("ended") or r["started"]):
-                if not a.dry_run:
-                    delete_run_files(r["run"])
-                removed_runs += 1
+        gd, cfg = gitdir(name), load_config(name)
         root = f"{STATE}/{name}/sessions"
-        for s in (os.listdir(root) if os.path.isdir(root) else []):
+        for s in sorted(os.listdir(root) if os.path.isdir(root) else []):
             meta = read_json(f"{root}/{s}/meta.json")
-            if not meta or not old(meta["last_used"]):
+            if not meta:
                 continue
-            ref = f"refs/heads/{meta['branch']}"
-            exists = git(gd, "rev-parse", "--verify", "-q", ref, check=False).returncode == 0
-            ahead = int(git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}").stdout.strip()) if exists else 0
-            if ahead:
-                kept.append(f"{name}/{s} ({ahead} unmerged commit(s))")
+            merged = session_merged(gd, meta, cfg["branch"])
+            ref = branch_ref(gd, s)
+            ahead = int(git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}").stdout.strip()) if ref else 0
+            idle = age_seconds(meta["last_used"])
+            if merged:
+                due = idle >= MERGED_KEEP_DAYS * 86400
+            elif ahead:
+                if aggressive and idle >= days * 86400:
+                    kept.append(f"{name} {s} ({ahead} unmerged commit(s): merge or drop it)")
+                continue
+            else:
+                due = aggressive and idle >= days * 86400
+            if not due:
                 continue
             fd = lock_session(name, s)
             if fd is None:
                 continue
-            if not a.dry_run:
-                if exists:
-                    git(gd, "update-ref", "-d", ref)
-                if os.path.lexists(ws_dir(name, s)):
-                    remove_path(ws_dir(name, s))
-                shutil.rmtree(f"{root}/{s}")
-            os.close(fd)
-            removed_sessions.append(f"{name}/{s}")
-    removed_releases = []
+            try:
+                if not dry:
+                    remove_session(name, s)
+            finally:
+                os.close(fd)
+            removed.append(f"{name} {s}  {meta['title'][:50]}" + ("  (merged)" if merged else "  (no commits)"))
+    if removed and not dry:
+        audit("prune_sessions", sessions=removed)
+    return removed, kept
+
+
+def prune_runs(names, dry, days=RUNS_KEEP_DAYS):
+    """Finished run records older than `days`, and those of sessions that no longer exist."""
+    n = 0
+    for name in names:
+        sessions = set(all_session_ids(name))
+        for r in project_runs(name):
+            if r["status"] == "running":
+                continue
+            gone = r.get("kind") != "deploy" and r.get("session") and r["session"] not in sessions
+            if gone or age_seconds(r.get("ended") or r["started"]) >= days * 86400:
+                if not dry:
+                    delete_run_files(r["run"])
+                n += 1
+    return n
+
+
+def prune_releases(names, dry, days=RUNS_KEEP_DAYS):
+    removed = []
     for name in names:
         keep = set()
         for st in all_instances(name):
             keep |= set(st.get("history", [])) | {st["release"]}
         rroot = f"{RELEASES}/{name}"
         for rel in sorted(os.listdir(rroot)) if os.path.isdir(rroot) else []:
-            if rel in keep:
-                continue
-            if old(dt.datetime.fromtimestamp(os.path.getmtime(f"{rroot}/{rel}"), dt.timezone.utc).isoformat()):
-                if not a.dry_run:
+            if rel not in keep and time.time() - os.path.getmtime(f"{rroot}/{rel}") >= days * 86400:
+                if not dry:
                     remove_path(f"{rroot}/{rel}")
-                removed_releases.append(f"{name}/{rel}")
-    verb = "Would remove" if a.dry_run else "Removed"
-    if removed_releases:
-        print(f"{verb} {len(removed_releases)} unused release(s).")
-    print(f"{verb} {removed_runs} run record(s) and {len(removed_sessions)} session(s) idle for {a.days}+ days.")
-    for s in removed_sessions:
+                removed.append(f"{name}/{rel}")
+    return removed
+
+
+def prune_names(name):
+    if name:
+        require_project(name)
+        return [name]
+    return sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []
+
+
+def report_sessions(removed, kept, dry):
+    verb = "Would remove" if dry else "Removed"
+    print(f"{verb} {len(removed)} session(s).")
+    for s in removed:
         print(f"  - {s}")
     for s in kept:
-        print(f"  kept {s}; merge or drop it")
-    if not a.dry_run and (removed_runs or removed_sessions):
-        audit("prune", days=a.days, runs=removed_runs, sessions=removed_sessions)
+        print(f"  kept {s}")
+
+
+def cmd_prune(a):
+    """skyard prune: everything that is finished. The timer runs it too."""
+    require_root()
+    names = prune_names(a.name)
+    if not a.dry_run:
+        stop_expired_containers()
+    removed, kept = prune_sessions(names, a.all, a.dry_run, a.days)
+    runs = prune_runs(names, a.dry_run)
+    releases = prune_releases(names, a.dry_run)
+    report_sessions(removed, kept, a.dry_run)
+    verb = "Would remove" if a.dry_run else "Removed"
+    print(f"{verb} {runs} run record(s) and {len(releases)} unused release(s).")
 
 
 def cmd_audit(a):
@@ -3431,9 +3981,15 @@ def cmd_wait(a):
     """Block until a run, deploy or approval request finishes.
     Exit 0 done (or approved), 2 blocked, 1 otherwise, 124 on wait timeout."""
     require_root()
+    if isinstance(a.run, list):
+        if len(a.run) == 1 and re.fullmatch(r"[0-9a-f]{6}", a.run[0]) and os.path.exists(approval_path(a.run[0])):
+            a.run = a.run[0]
+            return wait_request(a)
+        a.run = resolve_run_args(a.run)
     if re.fullmatch(r"[0-9a-f]{6}", a.run or ""):
         return wait_request(a)
     rec = load_run(a.run)
+    a.run = rec["run"]
     deadline = time.monotonic() + a.timeout if a.timeout else None
     while rec["status"] == "running":
         if run_is_stale(rec):
@@ -4452,7 +5008,7 @@ def run_deploy(rec, say, stopped):
                     raise DeployError(f"cannot fetch {br} from GitHub: {git_error(r.stderr)}")
             ref = f"refs/heads/{cfg['branch']}"
         else:
-            ref = f"refs/heads/agent/{inst.split('-', 1)[1]}"
+            ref = branch_ref(gd, inst.split('-', 1)[1]) or f"refs/heads/skyard/{inst.split('-', 1)[1]}"
         r = git(gd, "rev-parse", "--verify", "-q", ref, check=False)
         if r.returncode != 0:
             raise DeployError(f"{ref[11:]} does not exist (nothing to deploy)")
@@ -4575,7 +5131,8 @@ def start_deploy(name, inst, release=None, quiet=False, pin_commit=None, approva
         die(f"a deploy of {name} {inst} is already running")
     cfg = load_config(name)
     rid = secrets.token_hex(4)
-    branch = cfg["branch"] if inst in ("staging", "prod") else f"agent/{inst.split('-', 1)[1]}"
+    branch = cfg["branch"] if inst in ("staging", "prod") else (
+        (branch_ref(gitdir(name), inst.split('-', 1)[1]) or f"refs/heads/skyard/{inst.split('-', 1)[1]}")[11:])
     if kind == "rollback":
         task = f"rollback {inst} to {release}"
     elif kind == "redeploy":
@@ -4641,7 +5198,8 @@ def maybe_deploy(name, inst):
     key = "auto_staging" if inst == "staging" else "auto_preview"
     if not cfg.get(key) or not cfg.get("app_domain"):
         return None
-    ref = f"refs/heads/{cfg['branch']}" if inst == "staging" else f"refs/heads/agent/{inst.split('-', 1)[1]}"
+    ref = f"refs/heads/{cfg['branch']}" if inst == "staging" else (
+        branch_ref(gitdir(name), inst.split('-', 1)[1]) or f"refs/heads/skyard/{inst.split('-', 1)[1]}")
     r = git(gitdir(name), "rev-parse", "--verify", "-q", ref, check=False)
     if r.returncode != 0 or repo_file(name, r.stdout.strip(), "deploy.toml") is None:
         return None
@@ -5086,7 +5644,7 @@ def cmd_autodeploy(a):
             if not st["instance"].startswith("preview-"):
                 continue
             session = st["instance"].split("-", 1)[1]
-            tip = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/agent/{session}", check=False)
+            tip = git(gd, "rev-parse", "--verify", "-q", branch_ref(gd, session) or "refs/heads/-", check=False)
             merged = tip.returncode != 0 or git(gd, "merge-base", "--is-ancestor", tip.stdout.strip(),
                                                 main, check=False).returncode == 0
             if merged and st["commit"] != main:
@@ -5454,8 +6012,8 @@ def validate_command(argv):
     if cmd == "redeploy" and (ns.all or not ns.name):
         die("request redeploy <project> <target>; redeploy --all runs only on the host")
     if cmd == "init":
-        if not NAME_RE.match(ns.name):
-            die("project names use lowercase letters, digits and dashes")
+        if not NAME_RE.match(ns.name) or ns.name == "prune":
+            die("project names use lowercase letters, digits and dashes (and can't be 'prune')")
         if os.path.isdir(proj_etc(ns.name)):
             die(f"project '{ns.name}' already exists")
         if ns.empty:
@@ -6138,7 +6696,21 @@ def main():
 
     p, sub = build_parser()
     a = p.parse_args()
+    normalize_refs(a)
     a.fn(a)
+
+
+def normalize_refs(a):
+    """Session prefixes in -s/--session, session positionals and preview targets become full IDs."""
+    name = getattr(a, "name", None)
+    if not (isinstance(name, str) and NAME_RE.match(name) and os.path.isdir(proj_etc(name))):
+        return
+    if isinstance(getattr(a, "session", None), str):
+        a.session = resolve_session_ref(name, a.session)
+    t = getattr(a, "target", None)
+    if isinstance(t, str) and t not in ("staging", "prod"):
+        raw = t[8:] if t.startswith("preview-") else t
+        a.target = resolve_session_ref(name, raw, previews=True)
 
 
 def build_parser():
@@ -6207,7 +6779,7 @@ def build_parser():
     s.add_argument("-s", "--session", help="the session (needed when several are running)")
     s.set_defaults(fn=cmd_close)
 
-    s = sub.add_parser("tidy", help="stop session containers left alone too long (for the timer)")
+    s = sub.add_parser("tidy", help="(old name; the timer runs prune now)")
     s.set_defaults(fn=cmd_tidy)
 
     s = sub.add_parser("share", help="open a running session's dev server to the VPN, or close it")
@@ -6216,24 +6788,32 @@ def build_parser():
     s.add_argument("-s", "--session", help="the session (needed when several are running)")
     s.set_defaults(fn=cmd_share)
 
-    s = sub.add_parser("runs", help="list recent runs")
-    s.add_argument("name", nargs="?")
-    s.add_argument("-a", "--all", action="store_true", help="all runs, not just running and recent ones")
+    s = sub.add_parser("runs", help="list current runs (-a: all); runs prune [<p>]")
+    s.add_argument("name", nargs="?", help="a project, or prune")
+    s.add_argument("project", nargs="?", help=argparse.SUPPRESS)
+    s.add_argument("-a", "--all", action="store_true", help="also runs of merged sessions and older deploys")
+    s.add_argument("-n", "--dry-run", action="store_true", help="prune: only show what would go")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_runs)
 
     s = sub.add_parser("status", help="show one run")
-    s.add_argument("run")
+    s.add_argument("run", nargs="+", metavar="REF",
+                   help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id>")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("stop", help="abort a running headless run")
-    s.add_argument("run")
+    s.add_argument("run", nargs="+", metavar="REF",
+                   help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id>")
     s.set_defaults(fn=cmd_stop)
 
-    s = sub.add_parser("sessions", help="list a project's current sessions (-a: all)")
-    s.add_argument("name")
-    s.add_argument("-a", "--all", action="store_true", help="also old and merged sessions")
+    s = sub.add_parser("sessions", help="list a project's unfinished sessions (-a: all); sessions prune [<p>]")
+    s.add_argument("name", help="a project, or prune")
+    s.add_argument("project", nargs="?", help=argparse.SUPPRESS)
+    s.add_argument("-a", "--all", action="store_true",
+                   help="also merged sessions (prune: also sessions without commits, unused for --days)")
+    s.add_argument("-n", "--dry-run", action="store_true", help="prune: only show what would go")
+    s.add_argument("--days", type=int, default=IDLE_EMPTY_DAYS, help=argparse.SUPPRESS)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sessions)
 
@@ -6291,17 +6871,20 @@ def build_parser():
     s.set_defaults(fn=cmd_log)
 
     s = sub.add_parser("logs", help="output and errors of a run")
-    s.add_argument("run")
+    s.add_argument("run", nargs="+", metavar="REF",
+                   help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id>")
     s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines of each log")
     s.set_defaults(fn=cmd_logs)
 
     s = sub.add_parser("wait", help="wait until a run, deploy or approval request finishes "
                                     "(exit 0 done, 2 blocked, 1 other)",
-                       description="Waits for a run or deploy (8-character ID) or an approval request "
-                                   "(6 characters) to finish. A request finishes when it is approved and "
-                                   "carried out (exit 0), or rejected or expired (exit 1). For an approved "
-                                   "prod request, the deploy has started then: wait for its ID next.")
-    s.add_argument("run", metavar="id", help="run, deploy or request ID")
+                       description="Waits for a run (a run ID, a session for its latest run, or "
+                                   "<session>-<n>), a deploy (<project> staging|prod|preview-<id>, or its "
+                                   "ID) or an approval request (6 characters) to finish. A request finishes "
+                                   "when it is approved and carried out (exit 0), or rejected or expired "
+                                   "(exit 1). For an approved prod request, the deploy has started then: "
+                                   "wait for it next with: skyard wait <project> prod.")
+    s.add_argument("run", nargs="+", metavar="REF", help="run, session, <project> <target>, or request ID")
     s.add_argument("-t", "--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_wait)
@@ -6311,9 +6894,11 @@ def build_parser():
     s.add_argument("session")
     s.set_defaults(fn=cmd_sync)
 
-    s = sub.add_parser("prune", help="clean up old runs and idle sessions without unmerged work")
+    s = sub.add_parser("prune", help="remove what is finished: merged sessions, old runs and releases")
     s.add_argument("name", nargs="?")
-    s.add_argument("--days", type=int, default=30, help="idle for at least N days (default 30)")
+    s.add_argument("-a", "--all", action="store_true",
+                   help="also sessions without any commit, unused for --days (never unmerged work)")
+    s.add_argument("--days", type=int, default=IDLE_EMPTY_DAYS, help=f"for -a (default {IDLE_EMPTY_DAYS})")
     s.add_argument("-n", "--dry-run", action="store_true", help="only show what would be removed")
     s.set_defaults(fn=cmd_prune)
 
