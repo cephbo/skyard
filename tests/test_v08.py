@@ -71,7 +71,7 @@ lines = buf.getvalue().splitlines()
 print("projects/sessions/targets lines:", len(lines), "| first:", lines[0], "| has staging:", "staging:the main branch" in lines)
 cmds = {c["name"]: c for c in A.completion_model()}
 print("commands:", len(cmds), "| run flags:", sorted(o for f in cmds["run"]["flags"] for o in f["opts"]))
-print("kinds:", [(p["dest"], p["kind"]) for p in cmds["deploy"]["pos"]], [(p["dest"], p["kind"]) for p in cmds["app-logs"]["pos"]])
+print("kinds:", [(p["dest"], p["kind"]) for p in cmds["deploy"]["pos"]], [(p["dest"], p["kind"]) for p in cmds["logs"]["pos"]])
 z = A.render_zsh(list(cmds.values())); b = A.render_bash(list(cmds.values()))
 print("zsh:", z.startswith("#compdef skyard"), "_skyard_sessions" in z, "| bash:", "complete -F _skyard skyard" in b)
 for shell, text in (("zsh", z), ("bash", b)):

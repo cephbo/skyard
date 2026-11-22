@@ -18,7 +18,7 @@ SKYARD = "/opt/skyard/bin/skyard"
 # Not here at all: setup, init, rm, rename, drop, prune, notify-test, staging-login,
 # router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen,
 # sessions prune, runs prune,
-# share, edit, shell, close, tidy (interactive sessions are the owner's, from a terminal).
+# share, edit, shell, close (interactive sessions are the owner's, from a terminal).
 # Prod deploys, rollbacks and `request <command>` only queue an approval request: they
 # need a code from the owner's authenticator, which Hermes cannot produce. `request`
 # passes its command through unchanged: the CLI checks it against its own short list
@@ -30,7 +30,7 @@ FLAGS = {
     "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model", "-t", "--title"},
                   {"-c", "--continue", "--allow-stale"} | JSON),
     "runs":      (set(), {"-a", "--all"} | JSON),
-    "status":    (set(), JSON),
+    "status":    (set(), {"--deploy"} | JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),
     "sessions":  (set(), {"-a", "--all"} | JSON),
@@ -41,7 +41,7 @@ FLAGS = {
     "rebase":    ({"-m", "--model"}, {"--allow-stale"} | JSON),
     "revert":    (set(), set()),
     "log":       ({"-n", "-s", "--session"}, {"-a", "--all-commits"} | JSON),
-    "logs":      ({"-n", "--tail"}, set()),
+    "logs":      ({"-n", "--tail", "-s", "--service"}, {"--deploy"}),
     "sync":      (set(), set()),
     "audit":     ({"-n"}, JSON),
     "config":    (set(), JSON),
@@ -50,8 +50,7 @@ FLAGS = {
     "deploy-setup": ({"-m", "--model"}, {"--refresh"} | JSON),
     "rollback":  (set(), WAIT | JSON),
     "undeploy":  (set(), set()),
-    "apps":      (set(), JSON),
-    "app-logs":  ({"-s", "--service", "-n", "--tail"}, set()),
+    "deployments": (set(), JSON),
     "env":       (set(), set()),
     "approve":   (set(), WAIT | JSON),
     "request":   None,              # checked by the CLI, see above
