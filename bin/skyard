@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1598,10 +1598,11 @@ def resolve_run_args(args):
         return resolve_run_ref(args[0])
     if len(args) != 2:
         die("give a run, a session, or a project and a session or deploy target")
+    dep = deployment_ref(args)
     project, ref = args
     require_project(project)
-    if ref in ("staging", "prod") or ref.startswith("preview-"):
-        inst = ref if ref in ("staging", "prod") else "preview-" + resolve_session_ref(project, ref[8:], True)
+    if dep:
+        inst = dep[1]
         deploys = sorted((r for r in project_runs(project) if r.get("kind") == "deploy" and r.get("instance") == inst),
                          key=lambda r: r["started"])
         if not deploys:
@@ -2149,6 +2150,11 @@ def cmd_runs(a):
 
 def cmd_status(a):
     require_root()
+    dep = deployment_ref(a.run)
+    if dep and not getattr(a, "deploy", False):
+        return show_deployment(*dep, a.json)
+    if getattr(a, "deploy", False) and not dep:
+        die("--deploy goes with <project> staging|prod|preview-<session>")
     rec = load_run(resolve_run_args(a.run) if isinstance(a.run, list) else a.run)
     if run_is_stale(rec):
         rec["status"] = "stale"
@@ -2405,12 +2411,6 @@ def cmd_close(a):
             os.close(fd)
 
 
-def cmd_tidy(a):
-    """Older name of the timer's job (before 0.20): only the container part of skyard prune."""
-    require_root()
-    stop_expired_containers()
-
-
 def stop_expired_containers():
     """Stop session containers nobody has been attached to for detached_timeout_minutes (left
     in tmux, or left over after a crash)."""
@@ -2442,60 +2442,151 @@ def stop_expired_containers():
 
 # --- Terminal UI ---------------------------------------------------------------
 # skyard ui (or just `skyard` at a terminal), in the style of lazygit, lazydocker and btop:
-# numbered panels on the left (projects, sessions, the selected session's runs, deploys), the
+# numbered panels on the left (projects, sessions, the selected session's runs, deployments), the
 # selected thing on the right (with tabs), and a command log below it. Every action runs the
 # matching skyard command, so the UI adds no behaviour of its own: interactive ones (pi, edit,
 # shell) take over the terminal; the others run in the background, one at a time, with their
 # output in the command log.
 
-UI_PANES = ("projects", "sessions", "runs", "deploys")
+UI_PANES = ("projects", "sessions", "runs", "deployments")
 UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Log"),
-           "runs": ("Log",), "deploys": ("Logs", "Deploy", "Info")}
-UI_GLOBAL = [("1-4", "panel"), ("h/l", "panel"), ("j/k", "move"), ("enter", "main view"), ("esc", "back"),
-             ("[ ]", "tab"), ("+", "maximise"), ("/", "filter"), ("a", "all/unfinished"), ("R", "refresh"),
-             ("?", "menu"), ("q", "quit")]
+           "runs": ("Log",), "deployments": ("Logs", "Last deploy", "Info")}
+UI_GLOBAL = [("↑/↓", "move, scroll"), ("←/→ tab", "panel"), ("1-4", "jump to panel"), ("enter", "main view"),
+             ("esc", "back"), ("[ ]", "tab"), ("+", "maximise"), ("/", "filter"), ("a", "all/unfinished"),
+             ("ctrl+r", "refresh"), ("?", "menu"), ("q", "quit")]
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+UI_OPEN_DIR = f"{STATE}/ui-open"
+WS_NAME_RE = re.compile(r"^[a-z0-9-]{1,64}$")
+URL_RE = re.compile(r"^https?://[A-Za-z0-9.:\[\]-]+(/[^\s]*)?$")
+
+
+def request_open(ws, url):
+    """Ask the workstation wrapper (which polls _devports) to open a URL in its browser."""
+    if not (WS_NAME_RE.match(ws or "") and URL_RE.match(url)):
+        return False
+    os.makedirs(UI_OPEN_DIR, mode=0o700, exist_ok=True)
+    with open(f"{UI_OPEN_DIR}/{ws}", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(url + "\n")
+    return True
+
+
+def take_open_requests(ws):
+    if not WS_NAME_RE.match(ws):
+        return []
+    path = f"{UI_OPEN_DIR}/{ws}"
+    try:
+        f = open(path, "r+")
+    except OSError:
+        return []
+    with f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if time.time() - os.fstat(f.fileno()).st_mtime > 60:   # nobody picked it up: stale
+            lines = []
+        else:
+            lines = [l.strip() for l in f.read().splitlines()]
+        f.seek(0)
+        f.truncate()
+    return [l for l in lines if URL_RE.match(l)]
 
 
 def self_cmd(*args):
     return [sys.executable, "-I", os.path.realpath(__file__), *args]
 
 
+def ui_act(key, desc, argv=None, how="bg", confirm=None, bar=None, items=None, value=None):
+    """One action of the UI. how: tty (takes over the terminal), bg (runs in the command log),
+    rename/title (asks for a name first), menu (items), open/copy (value is the URL or text).
+    bar: its label in the hotkey bar (None: not shown there)."""
+    return {"key": key, "desc": desc, "argv": argv, "how": how, "confirm": confirm, "bar": bar,
+            "items": items or [], "value": value}
+
+
 def ui_actions(ui, pane, r):
-    """The actions of a panel for its selected row: (key, description, skyard args, how, confirm).
-    how: "tty" takes over the terminal, "bg" runs in the command log, "title" asks for a title."""
+    """The actions of a panel for its selected row."""
     p, ws = ui.project, ui.ws_args()
     if not p:
         return []
     if pane == "projects":
-        return [("n", "new session with pi", ["run", p, *ws], "tty", None),
-                ("N", "new session, edit by hand", ["edit", p, "--new", *ws], "tty", None)]
-    if pane == "sessions":
-        out = [("n", "new session with pi", ["run", p, *ws], "tty", None)]
-        if r is None:
-            return out
-        s = r["session"]
-        out = [("space", "pi in this session", ["run", p, "-s", s, *ws], "tty", None),
-               ("e", "edit (Neovim)", ["edit", p, "-s", s, *ws], "tty", None),
-               ("s", "shell", ["shell", p, "-s", s, *ws], "tty", None),
-               ("w", "shell with the dev server", ["shell", p, "-s", s, "--dev-server", *ws], "tty", None),
-               *out,
-               ("m", "merge into " + r["base_branch"], ["merge", p, s], "bg", f"Merge {r['branch']} into {r['base_branch']}?"),
-               ("P", "deploy a preview", ["deploy", p, s], "bg", None)]
-        if r["container_running"]:
-            out.append(("S", "stop sharing on the VPN" if r.get("shared") else "share the dev server on the VPN",
-                        ["share", p, "off" if r.get("shared") else "on", "-s", s], "bg", None))
-            out.append(("c", "close the session container", ["close", p, "-s", s], "bg",
-                        f"Stop the session container of {s}?"))
-        out += [("t", "new title", ["title", p, s], "title", None),
-                ("d", "drop: delete workspace and branch", ["drop", p, s], "bg",
-                 f"Drop session {s} ({r['title'][:40]})? Its workspace and branch are deleted.")]
+        out = [ui_act("n", "new session with pi", ["run", p, *ws], "tty", bar="n/N new"),
+               ui_act("N", "new session, by hand (editor)", ["edit", p, "--new", *ws], "tty"),
+               ui_act("D", "deploy", how="menu", bar="D deploy…", items=[
+                   ui_act("s", "deploy staging (main)", ["deploy", p, "staging"]),
+                   ui_act("p", "deploy prod (asks for an approval code)", ["deploy", p, "prod"],
+                          confirm=f"Deploy {p} to prod? This queues an approval request.")])]
+        repo = gh_repo(load_config(p))
+        if repo:
+            out.append(ui_act("o", "open the repo on GitHub", how="open", value=f"https://github.com/{repo}",
+                              bar="o open"))
+        out += [ui_act("r", "rename the project", ["rename", p], "rename", bar="r rename"),
+                ui_act("y", "copy the project name", how="copy", value=p)]
         return out
-    if pane == "runs" and r is not None and r["status"] == "running" and r.get("kind") != "deploy":
-        return [("s", "stop this run", ["stop", r["run"]], "bg", f"Stop run {r['run']}?")]
-    if pane == "deploys" and r is not None:
-        return [("r", "redeploy (same release, new containers)", ["redeploy", p, r["instance"], "--yes"], "bg",
-                 f"Redeploy {p} {r['instance']}?")]
+    if pane == "sessions":
+        new = [ui_act("n", "new session with pi", ["run", p, *ws], "tty", bar="n/N new"),
+               ui_act("N", "new session, by hand (editor)", ["edit", p, "--new", *ws], "tty")]
+        if r is None:
+            return new
+        s = r["session"]
+        preview = next((d for d in ui.rows["deployments"] if d["deployment"] == f"preview-{s}"), None)
+        out = [ui_act("p", "pi", ["run", p, "-s", s, *ws], "tty", bar="p/P pi"),
+               ui_act("P", "pi + dev server", ["run", p, "-s", s, "--dev-server", *ws], "tty"),
+               ui_act("e", "edit (Neovim)", ["edit", p, "-s", s, *ws], "tty", bar="e/E edit"),
+               ui_act("E", "edit + dev server", ["edit", p, "-s", s, "--dev-server", *ws], "tty"),
+               ui_act("s", "shell", ["shell", p, "-s", s, *ws], "tty", bar="s/S shell"),
+               ui_act("S", "shell + dev server", ["shell", p, "-s", s, "--dev-server", *ws], "tty"),
+               *new,
+               ui_act("m", "merge", how="menu", bar="m merge…", items=[
+                   ui_act("m", f"merge into {r['base_branch']}", ["merge", p, s],
+                          confirm=f"Merge {r['branch']} into {r['base_branch']}?"),
+                   ui_act("r", "rebase: the agent brings the branch up to date and resolves conflicts",
+                          ["rebase", p, s])])]
+        if r["container_running"]:
+            out.append(ui_act("c", "container", how="menu", bar="c container…", items=[
+                ui_act("s", "stop sharing the dev server" if r.get("shared") else "share the dev server on the VPN",
+                       ["share", p, "off" if r.get("shared") else "on", "-s", s]),
+                ui_act("c", "close the session container", ["close", p, "-s", s],
+                       confirm=f"Stop the session container of {s}?")]))
+        out.append(ui_act("D", "preview", how="menu", bar="D preview…", items=[
+            ui_act("d", "update the preview" if preview else "deploy a preview", ["deploy", p, s]),
+            *([ui_act("x", "remove the preview", ["undeploy", p, f"preview-{s}"],
+                      confirm=f"Remove the preview of {s}?")] if preview else [])]))
+        links = [("d", "dev server", r.get("dev_url")),
+                 ("p", "preview", preview["url"] if preview and preview["url"] != "-" else None),
+                 ("g", "pull request", (r.get("pr") or {}).get("url"))]
+        links = [ui_act(k, f"open the {d}: {u}", how="open", value=u) for k, d, u in links if u]
+        if len(links) == 1:
+            out.append(dict(links[0], key="o", bar="o open"))
+        elif links:
+            out.append(ui_act("o", "open", how="menu", bar="o open…", items=links))
+        out += [ui_act("r", "rename (title)", ["title", p, s], "title", bar="r rename"),
+                ui_act("d", "drop: delete workspace and branch", ["drop", p, s],
+                       confirm=f"Drop session {s} ({r['title'][:40]})? Its workspace and branch are deleted.",
+                       bar="d drop"),
+                ui_act("y", "copy the session ID", how="copy", value=s)]
+        return out
+    if pane == "runs" and r is not None:
+        out = []
+        if r["status"] == "running" and r.get("kind") != "deploy":
+            out.append(ui_act("s", "stop this run", ["stop", r["run"]], confirm=f"Stop run {r['run']}?", bar="s stop"))
+        return out + [ui_act("y", "copy the run ID", how="copy", value=r["run"])]
+    if pane == "deployments" and r is not None:
+        d = r["deployment"]
+        again = d if d in ("staging", "prod") else d[8:]
+        items = [ui_act("d", "deploy the latest commit again", ["deploy", p, again],
+                        confirm=f"Deploy {p} {d} again?" if d == "prod" else None),
+                 ui_act("r", "redeploy: same release, new containers and variables", ["redeploy", p, d, "--yes"],
+                        confirm=f"Redeploy {p} {d}?"),
+                 ui_act("b", "roll back to the previous release", ["rollback", p, d],
+                        confirm=f"Roll {p} {d} back to the previous release?")]
+        if d.startswith("preview-"):
+            items.append(ui_act("x", "remove the preview", ["undeploy", p, d], confirm=f"Remove {p} {d}?"))
+        out = [ui_act("D", "deploy", how="menu", bar="D deploy…", items=items)]
+        if r["url"] != "-":
+            out += [ui_act("o", f"open {r['url']}", how="open", value=r["url"], bar="o open"),
+                    ui_act("y", "copy the URL", how="copy", value=r["url"])]
+        return out
     return []
 
 
@@ -2538,10 +2629,10 @@ class SkyardUI:
         if self.project:
             self.rows["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all)
             self.clamp("sessions")
-            self.rows["deploys"] = app_rows(self.project)[0]
+            self.rows["deployments"] = deployment_rows(self.project)[0]
             self.load_runs()
         else:
-            self.rows.update(sessions=[], runs=[], deploys=[])
+            self.rows.update(sessions=[], runs=[], deployments=[])
         for p in UI_PANES:
             self.clamp(p)
         self.loaded = time.monotonic()
@@ -2578,7 +2669,7 @@ class SkyardUI:
     def moved(self, pane):
         """The selection changed: what depends on it follows."""
         if pane == "projects":
-            for p in ("sessions", "runs", "deploys"):
+            for p in ("sessions", "runs", "deployments"):
                 self.cur[p] = 0
             self.refresh()
         elif pane == "sessions" and self.project:
@@ -2599,18 +2690,19 @@ class SkyardUI:
             task = (text.splitlines() or [""])[0]
             label = f"#{r['n']}" if r.get("n") else r["run"]
             return f"{label:>4} {r['status']:8} {local_time(r['started'])[5:]}  {task}"
-        return f"{r['instance']:20} {r['services']}"
+        url = r["url"].split("://", 1)[-1] if r["url"] != "-" else ""
+        return f"{r['deployment']:17} {r['state']:9} {url}"
 
     def state_attr(self, pane, r):
         import curses
-        state = r.get("state") if pane == "sessions" else r.get("status")
+        state = r.get("state") if pane in ("sessions", "deployments") else r.get("status")
         if pane == "sessions" and r.get("is_merged"):
             return curses.A_DIM
         if state in ("open", "running", "done"):
             return curses.color_pair(2)
-        if state in ("failed", "stale", "timeout", "blocked", "stopped"):
+        if state in ("failed", "stale", "timeout", "blocked", "stopped", "degraded"):
             return curses.color_pair(3)
-        if state == "detached":
+        if state in ("detached", "deploying"):
             return curses.color_pair(4)
         return 0
 
@@ -2621,7 +2713,7 @@ class SkyardUI:
         if r is None:
             return (pane, None, tab)
         rid = {"projects": lambda: r, "sessions": lambda: r["session"], "runs": lambda: r["run"],
-               "deploys": lambda: r["instance"]}[pane]()
+               "deployments": lambda: r["deployment"]}[pane]()
         return (pane, rid, tab)
 
     def view_cmd(self, key):
@@ -2636,10 +2728,10 @@ class SkyardUI:
             return ["log", p, "-s", rid, "-n", "100"], 10
         if pane == "runs":
             return ["logs", rid, "-n", "2000"], (2 if r["status"] == "running" else 0)
-        if pane == "deploys" and tab == "Logs":
-            return ["app-logs", p, rid, "-n", "500"], 3
-        if pane == "deploys" and tab == "Deploy":
-            return ["logs", p, rid, "-n", "1000"], 3
+        if pane == "deployments" and tab == "Logs":
+            return ["logs", p, rid, "-n", "500"], 3
+        if pane == "deployments" and tab == "Last deploy":
+            return ["logs", p, rid, "--deploy", "-n", "1000"], 3
         return None, 0
 
     def main_lines(self):
@@ -2685,7 +2777,7 @@ class SkyardUI:
                    f"dev       {cfg['dev_command'] or '(no dev_command)'}",
                    f"sessions  {len(self.rows['sessions'])} unfinished"
                    + (f", {self.hidden['sessions']} merged hidden" if self.hidden["sessions"] else ""), ""]
-            out += [f"{d['instance']:20} {d['url'] or '-'}" for d in self.rows["deploys"]] or ["(no deploys)"]
+            out += [f"{d['deployment']:20} {d['state']:10} {d['url']}" for d in self.rows["deployments"]] or ["(no deployments)"]
             return out
         if pane == "sessions":
             out = [f"session   {r['session']}   {r['title']}",
@@ -2708,9 +2800,10 @@ class SkyardUI:
                 out += ["", f"last run  {last['run']} {last['status']}"]
                 out += [f"  {l}" for l in (last.get("message") or "").splitlines()[:12]]
             return out
-        if pane == "deploys":
-            return [f"deploy    {r['instance']}", f"url       {r['url'] or '-'}", f"commit    {r['commit']}",
-                    f"updated   {r['updated']}", f"services  {r['services']}", f"runtime   {r['runtime']}"]
+        if pane == "deployments":
+            return [f"deployment {r['deployment']}", f"state      {r['state']}", f"url        {r['url']}",
+                    f"commit     {r['commit']}", f"updated    {r['updated']}", f"services   {r['services']}",
+                    f"runtime    {r['runtime']}", f"last job   {r['last_job'] or '-'}"]
         return []
 
     # -- actions ------------------------------------------------------------------------
@@ -2721,17 +2814,52 @@ class SkyardUI:
         return ui_actions(self, self.pane(), self.selected())
 
     def run_action(self, act):
-        key, desc, argv, how, confirm = act
-        if confirm and not self.confirm(confirm):
+        if act["how"] == "menu":
+            pick = self.menu(act["desc"], act["items"])
+            if pick is not None:
+                self.run_action(pick)
             return
+        if act["confirm"] and not self.confirm(act["confirm"]):
+            return
+        how, argv = act["how"], act["argv"]
         if how == "tty":
             self.interactive(*argv)
         elif how == "title":
             title = self.ask("New title", self.selected()["title"] if self.selected() else "")
             if title.strip():
                 self.run_bg(*argv, title.strip())
+        elif how == "rename":
+            new = self.ask(f"Rename project {argv[1]} to", argv[1]).strip()
+            if new and new != argv[1] and self.confirm(f"Rename project {argv[1]} to {new}? Its repo, "
+                                                       "sessions and deployments are renamed too."):
+                self.run_bg(*argv, new)
+        elif how == "open":
+            if self.ws and request_open(self.ws, act["value"]):
+                self.note(f"open {act['value']}", "opens in your browser")
+            else:
+                self.copy(act["value"], f"open {act['value']}")
+        elif how == "copy":
+            self.copy(act["value"], f"copy {act['value']}")
         else:
             self.run_bg(*argv)
+
+    def note(self, cmd, line, state="ok"):
+        """A line in the command log for something the UI did itself."""
+        with self.lock:
+            self.cmdlog.append({"cmd": cmd, "lines": [line] if line else [], "state": state, "argv": []})
+            del self.cmdlog[:-50]
+
+    def copy(self, text, cmd):
+        """To the clipboard of the terminal you sit at (OSC 52; through tmux too, if it allows)."""
+        seq = "\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\a"
+        if os.environ.get("TMUX"):
+            seq = "\x1bPtmux;" + seq.replace("\x1b", "\x1b\x1b") + "\x1b\\"
+        try:
+            with open("/dev/tty", "w") as tty:
+                tty.write(seq)
+        except OSError:
+            pass
+        self.note(cmd, "copied to your clipboard (if your terminal allows it)")
 
     def interactive(self, *args):
         """Hand the terminal to a skyard command (pi, edit, shell), then come back."""
@@ -2751,7 +2879,7 @@ class SkyardUI:
 
     def run_bg(self, *args):
         """Queue a skyard command; it runs in the background with its output in the command log."""
-        entry = {"cmd": "skyard " + " ".join(shlex.quote(a) for a in args if a not in self.ws_args()),
+        entry = {"cmd": "skyard " + " ".join(shlex.quote(a) for a in self.shown(args)),
                  "lines": [], "state": "queued", "argv": list(args)}
         with self.lock:
             self.cmdlog.append(entry)
@@ -2788,12 +2916,41 @@ class SkyardUI:
         with self.lock:
             return bool(self.jobs)
 
+    def shown(self, argv):
+        """The command without --workstation <name> (the wrapper adds it anyway)."""
+        out, skip = [], False
+        for x in argv or []:
+            if skip:
+                skip = False
+            elif x == "--workstation":
+                skip = True
+            else:
+                out.append(x)
+        return out
+
+    def command_text(self, act):
+        if act["how"] in ("open", "copy"):
+            return act["value"]
+        if act["how"] == "menu":
+            return "…"
+        extra = {"title": " <title>", "rename": " <new name>"}.get(act["how"], "")
+        return "skyard " + " ".join(self.shown(act["argv"])) + extra
+
     def menu_lines(self):
         """The ? menu: one line per key with what it does and the exact command."""
         out = []
-        for key, desc, argv, how, confirm in self.actions():
-            cmd = "skyard " + " ".join(a for a in argv if a not in self.ws_args()) + (" <title>" if how == "title" else "")
-            out.append((key, desc, cmd))
+        for act in self.actions():
+            if act["how"] == "menu":
+                out += [(f"{act['key']} {it['key']}", it["desc"], self.command_text(it)) for it in act["items"]]
+            else:
+                out.append((act["key"], act["desc"], self.command_text(act)))
+        return out
+
+    def flat_actions(self):
+        """Actions in the order of menu_lines, menus opened up."""
+        out = []
+        for act in self.actions():
+            out += act["items"] if act["how"] == "menu" else [act]
         return out
 
     def handle(self, key):
@@ -2812,14 +2969,11 @@ class SkyardUI:
             return True
         if key in ("1", "2", "3", "4"):
             self.focus, self.in_main = int(key) - 1, False
-        elif key in ("\t", "l", "KEY_RIGHT") and not self.in_main:
-            self.focus = (self.focus + 1) % len(UI_PANES)
-        elif key in ("KEY_BTAB", "h", "KEY_LEFT"):
-            if self.in_main:
-                self.in_main = False
-            else:
-                self.focus = (self.focus - 1) % len(UI_PANES)
-        elif key in ("j", "KEY_DOWN", "k", "KEY_UP", "g", "KEY_HOME", "G", "KEY_END", "KEY_NPAGE", "KEY_PPAGE"):
+        elif key in ("\t", "KEY_RIGHT"):
+            self.focus, self.in_main = (self.focus + (0 if self.in_main else 1)) % len(UI_PANES), False
+        elif key in ("KEY_BTAB", "KEY_LEFT"):
+            self.focus, self.in_main = (self.focus - (0 if self.in_main else 1)) % len(UI_PANES), False
+        elif key in ("KEY_DOWN", "KEY_UP", "KEY_HOME", "KEY_END", "KEY_NPAGE", "KEY_PPAGE"):
             self.move(key)
         elif key in ("\n", "KEY_ENTER"):
             self.in_main = True
@@ -2836,17 +2990,17 @@ class SkyardUI:
         elif key == "a":
             self.show_all = not self.show_all
             self.refresh()
-        elif key == "R":
-            self.views.clear()
+        elif key == "\x12":   # ctrl+r
+            with self.lock:
+                self.views.clear()
             self.refresh()
         elif key == "?":
-            items = self.menu_lines()
-            pick = self.menu(items)
+            pick = self.menu(f"{pane.capitalize()}: all keys", self.flat_actions(), self.menu_lines(), glob=True)
             if pick is not None:
-                self.run_action(self.actions()[pick])
+                self.run_action(pick)
         else:
-            key = "space" if key in (" ", "p") and pane == "sessions" else key
-            act = next((x for x in self.actions() if x[0] == key), None)
+            key = "p" if key == " " and pane == "sessions" else key
+            act = next((x for x in self.actions() if x["key"] == key), None)
             if act:
                 self.run_action(act)
         return True
@@ -2859,15 +3013,15 @@ class SkyardUI:
             page = max(1, (self.main_h or 10) - 3)
             top = self.scroll.get(vk)
             last = max(0, len(lines) - page)
-            top = last if top is None else top
-            top += {"j": 1, "KEY_DOWN": 1, "k": -1, "KEY_UP": -1, "KEY_NPAGE": page, "KEY_PPAGE": -page,
-                    "g": -len(lines), "KEY_HOME": -len(lines), "G": len(lines), "KEY_END": len(lines)}[key]
+            if top is None:
+                top = last if self.follows(vk) else 0
+            top += {"KEY_DOWN": 1, "KEY_UP": -1, "KEY_NPAGE": page, "KEY_PPAGE": -page,
+                    "KEY_HOME": -len(lines), "KEY_END": len(lines)}[key]
             top = max(0, min(top, last))
             self.scroll[vk] = None if top >= last and self.follows(vk) else top
             return
         n = len(self.data(pane))
-        step = {"j": 1, "KEY_DOWN": 1, "k": -1, "KEY_UP": -1, "KEY_NPAGE": 10, "KEY_PPAGE": -10,
-                "g": -n, "KEY_HOME": -n, "G": n, "KEY_END": n}[key]
+        step = {"KEY_DOWN": 1, "KEY_UP": -1, "KEY_NPAGE": 10, "KEY_PPAGE": -10, "KEY_HOME": -n, "KEY_END": n}[key]
         before = self.cur[pane]
         self.cur[pane] += step
         self.clamp(pane)
@@ -2876,7 +3030,7 @@ class SkyardUI:
 
     def follows(self, vk):
         """Logs follow their end (like tail -f); other views start at the top."""
-        return vk[0] in ("runs", "deploys") and vk[2] in ("Log", "Logs", "Deploy")
+        return vk[0] in ("runs", "deployments") and vk[2] in ("Log", "Logs", "Last deploy")
 
     # -- drawing ------------------------------------------------------------------------
     main_h = 0
@@ -2898,9 +3052,9 @@ class SkyardUI:
             self.put(y + i, x, "│", attr)
             self.put(y + i, x + w - 1, "│", attr)
         self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", attr)
-        self.put(y, x + 1, f" {title} "[:w - 4], (curses.color_pair(2) | curses.A_BOLD) if focused else curses.A_BOLD)
-        if right and len(title) + len(right) + 6 < w:
-            self.put(y, x + w - len(right) - 3, f" {right} ", curses.A_DIM)
+        self.put(y, x + 2, f" {title} "[:max(0, w - 5)], (curses.color_pair(2) | curses.A_BOLD) if focused else curses.A_BOLD)
+        if right and len(title) + len(right) + 9 < w:
+            self.put(y, x + w - len(right) - 4, f" {right} ", curses.A_DIM)
 
     def side_panel(self, i, pane, y, x, h, w):
         import curses
@@ -2909,7 +3063,7 @@ class SkyardUI:
         rows = self.data(pane)
         title = f"[{i + 1}] " + {"projects": "Projects", "sessions": "Sessions",
                                  "runs": "Runs" + (f" of {self.selected('sessions')['session']}" if self.selected("sessions") else ""),
-                                 "deploys": "Deploys"}[pane]
+                                 "deployments": "Deployments"}[pane]
         if pane == "runs" and any(r["status"] == "running" for r in rows):
             title += " " + SPINNER[self.tick % len(SPINNER)]
         right = f"/{self.filter[pane]}" if self.filter[pane] else (
@@ -2926,7 +3080,8 @@ class SkyardUI:
             attr = self.state_attr(pane, r) if pane != "projects" else 0
             if idx == self.cur[pane]:
                 attr = (curses.color_pair(5) | curses.A_BOLD) if focused else (attr | curses.A_BOLD | curses.A_UNDERLINE)
-            self.put(y + 1 + j, x + 1, self.row_text(pane, r).ljust(w - 2), attr, w - 2)
+            pad = " " if pane in ("projects", "deployments") else ""
+            self.put(y + 1 + j, x + 1, (pad + self.row_text(pane, r)).ljust(w - 2), attr, w - 2)
         if not rows:
             self.put(y + 1, x + 2, "(none)" if not self.filter[pane] else "(no match)", curses.A_DIM, w - 4)
 
@@ -2936,7 +3091,7 @@ class SkyardUI:
         tabs = UI_TABS[pane]
         cur = tabs[self.tab[pane] % len(tabs)]
         title = " ".join(f"[{t}]" if t == cur else t for t in tabs) if len(tabs) > 1 else cur
-        self.box(y, x, h, w, {"projects": "Project", "sessions": "Session", "runs": "Run", "deploys": "Deploy"}[pane]
+        self.box(y, x, h, w, {"projects": "Project", "sessions": "Session", "runs": "Run", "deployments": "Deployment"}[pane]
                  + " — " + title, self.in_main or self.maximised, "[ ] tabs" if len(tabs) > 1 else "")
         lines = self.main_lines()
         self.main_h = h - 2
@@ -2987,21 +3142,24 @@ class SkyardUI:
             rw = w - lw
             ph = max(3, min(len(self.rows["projects"]) + 2, body // 6))
             rest = body - ph
-            dh = max(3, min(len(self.rows["deploys"]) + 2, rest // 4))
+            dh = max(3, min(len(self.rows["deployments"]) + 2, rest // 4))
             rh = max(4, (rest - dh) // 3)
             sh = rest - dh - rh
             y = 0
-            for i, (pane, ph_) in enumerate((("projects", ph), ("sessions", sh), ("runs", rh), ("deploys", dh))):
+            for i, (pane, ph_) in enumerate((("projects", ph), ("sessions", sh), ("runs", rh), ("deployments", dh))):
                 self.side_panel(i, pane, y, 0, ph_, lw)
                 y += ph_
             ch = max(5, body // 4)
             self.main_view(0, lw, body - ch, rw)
             self.rects["main"] = (0, lw, body - ch, rw)
             self.command_log(body - ch, lw, ch, rw)
-        hint = [(k, d) for k, d, *_ in self.actions()][:7] + [("?", "menu"), ("a", "unfinished" if self.show_all else "all"),
-                                                               ("q", "quit")]
-        x = 0
+        hint = [tuple(act["bar"].split(" ", 1)) for act in self.actions() if act["bar"]]
+        hint += [("?", "all keys"), ("a", "unfinished" if self.show_all else "all"), ("/", "filter"),
+                 ("1-4", "panel"), ("enter", "view"), ("q", "quit")]
+        x = 1
         for k, d in hint:
+            if x + len(k) + len(d) + 1 > w - 1:
+                break
             self.put(h - 1, x, k, curses.color_pair(1) | curses.A_BOLD)
             self.put(h - 1, x + len(k) + 1, d, curses.A_DIM)
             x += len(k) + len(d) + 3
@@ -3058,37 +3216,35 @@ class SkyardUI:
         finally:
             curses.curs_set(0)
 
-    def menu(self, items):
-        """The ? menu: pick an action with j/k and enter, or press its key."""
+    def menu(self, title, acts, lines=None, glob=False):
+        """A menu popup: pick with ↑/↓ and enter, or press an item's key. Returns the action."""
         import curses
-        if not items:
-            items = []
+        lines = lines or [(a["key"], a["desc"], self.command_text(a)) for a in acts]
         sel = 0
-        glob = [f"{k:6} {d}" for k, d in UI_GLOBAL]
         while True:
             self.draw()
-            kw = max([len(k) for k, _, _ in items] + [5])
-            dw = max([len(d) for _, d, _ in items] + [10])
-            lines = [f"{k:{kw}}  {d:{dw}}  {c}" for k, d, c in items] or ["(nothing to do here)"]
-            lines += ["", "everywhere"] + ["  " + g for g in glob]
-            y, x, h, w = self.popup(f"{self.pane().capitalize()}: actions", lines)
-            if items:
-                self.put(y + sel, x - 1, (" " + lines[sel]).ljust(w + 1), curses.color_pair(5) | curses.A_BOLD, w + 1)
+            kw = max([len(k) for k, _, _ in lines] + [3])
+            dw = max([len(d) for _, d, _ in lines] + [10])
+            text = [f"{k:{kw}}  {d:{dw}}  {c}" for k, d, c in lines] or ["(nothing to do here)"]
+            if glob:
+                text += ["", "everywhere"] + [f"  {k:8} {d}" for k, d in UI_GLOBAL]
+            y, x, h, w = self.popup(title, text)
+            if lines:
+                self.put(y + sel, x - 1, (" " + text[sel]).ljust(w + 1), curses.color_pair(5) | curses.A_BOLD, w + 1)
             self.scr.refresh()
             k = self.getkey()
             if k in ("\x1b", "q", "?"):
                 return None
-            if k in ("j", "KEY_DOWN") and items:
-                sel = (sel + 1) % len(items)
-            elif k in ("k", "KEY_UP") and items:
-                sel = (sel - 1) % len(items)
-            elif k in ("\n", "KEY_ENTER") and items:
-                return sel
-            else:
-                k = "space" if k == " " else k
-                for i, it in enumerate(items):
-                    if it[0] == k:
-                        return i
+            if k == "KEY_DOWN" and acts:
+                sel = (sel + 1) % len(acts)
+            elif k == "KEY_UP" and acts:
+                sel = (sel - 1) % len(acts)
+            elif k in ("\n", "KEY_ENTER") and acts:
+                return acts[sel]
+            elif not glob:
+                hit = next((a for a in acts if a["key"] == k), None)
+                if hit:
+                    return hit
 
     def mouse(self):
         import curses
@@ -3104,11 +3260,11 @@ class SkyardUI:
                     self.in_main = True
                     if wheel:
                         for _ in range(3):
-                            self.move("j" if wheel > 0 else "k")
+                            self.move("KEY_DOWN" if wheel > 0 else "KEY_UP")
                     return
                 self.focus, self.in_main = UI_PANES.index(name), False
                 if wheel:
-                    self.move("j" if wheel > 0 else "k")
+                    self.move("KEY_DOWN" if wheel > 0 else "KEY_UP")
                 elif my > y and my < y + h - 1:
                     rows = self.data(name)
                     start = max(0, self.cur[name] - (h - 2) + 1)
@@ -3595,7 +3751,7 @@ def cmd_rm(a):
     print(f"  {len(runs)} run record(s) in {RUNS_DIR}")
     deployed = all_instances(a.name)
     if deployed:
-        print(f"  deployed apps: {', '.join(s['instance'] for s in deployed)} (containers, data, router entries)")
+        print(f"  deployments: {', '.join(s['instance'] for s in deployed)} (containers, data, router entries)")
     if a.backup:
         print(f"A mirror of the repo is saved to {a.backup} first.")
     else:
@@ -3643,7 +3799,7 @@ def cmd_rename(a):
     if busy:
         die(f"sessions still running: {', '.join(busy)}; stop them first")
     if all_instances(a.name):
-        die(f"{a.name} has deployed apps; remove them first (skyard undeploy), since their names "
+        die(f"{a.name} has deployments; remove them first (skyard undeploy), since their names "
             f"and URLs contain the project name")
     old_paths = [gitdir(a.name), proj_etc(a.name), f"{WS_ROOT}/{a.name}", f"{STATE}/{a.name}"]
     for old, new in zip(old_paths, new_paths):
@@ -3695,6 +3851,13 @@ def cmd_log(a):
 
 def cmd_logs(a):
     require_root()
+    dep = deployment_ref(a.run)
+    if dep and not getattr(a, "deploy", False):
+        return deployment_logs(*dep, getattr(a, "service", None), a.tail or 100)
+    if getattr(a, "deploy", False) and not dep:
+        die("--deploy goes with <project> staging|prod|preview-<session>")
+    if getattr(a, "service", None):
+        die("--service goes with <project> staging|prod|preview-<session>")
     if isinstance(a.run, list):
         a.run = resolve_run_args(a.run)
     rec = load_run(a.run)
@@ -4112,7 +4275,7 @@ def cmd_doctor(a):
         stale = [f"{st['project']} {st['instance']} ({actual}, config: {configured})"
                  for st, actual, configured in app_runtimes(all_instances()) if runtime_outdated(actual, configured)]
         if stale:
-            warn(f"apps not on their configured runtime: {', '.join(stale)}\n"
+            warn(f"deployments not on their configured runtime: {', '.join(stale)}\n"
                  "      -> skyard redeploy <project> <target>, or all of them: skyard redeploy --all")
         rc, pulled = out(["docker", "image", "inspect", cfg["image"], "--format", "{{.Metadata.LastTagTime}}"])
         check(rc == 0, f"image {cfg['image']} present", f"sudo docker pull {cfg['image']}")
@@ -5421,57 +5584,115 @@ def runtime_outdated(actual, configured):
     return actual not in ("-", "?", configured)
 
 
-def app_rows(name=None, raw_runtime=False):
-    """Deployed apps as table rows, and whether any runs with an outdated runtime."""
+def last_deploy_jobs(name=None):
+    """{(project, deployment): its newest deploy job}."""
+    out = {}
+    for proj in ([name] if name else (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])):
+        for r in project_runs(proj):
+            if r.get("kind") == "deploy" and r.get("instance"):
+                k = (proj, r["instance"])
+                if k not in out or r["started"] > out[k]["started"]:
+                    out[k] = r
+    return out
+
+
+FAILED_JOB = ("failed", "stale", "timeout", "stopped")
+
+
+def deployment_rows(name=None, raw_runtime=False):
+    """Deployments (staging, prod, previews) as table rows, and whether any runs with an
+    outdated runtime. STATE: running, deploying, failed (the last deploy failed; an older
+    release may still be up), degraded (some services down) or stopped."""
     states = container_states()
+    jobs = last_deploy_jobs(name)
     rows, outdated = [], False
     for st, actual, configured in app_runtimes(all_instances(name)):
         cont = st.get("containers", {})
         running = sum(1 for c in cont.values() if states.get(c) == "running")
         stale = runtime_outdated(actual, configured)
         outdated = outdated or stale
-        rows.append({"project": st["project"], "instance": st["instance"],
+        job = jobs.pop((st["project"], st["instance"]), None)
+        if job and run_is_stale(job):
+            job["status"] = "stale"
+        state = ("deploying" if job and job["status"] == "running"
+                 else "failed" if job and job["status"] in FAILED_JOB and job["started"] >= st["updated"]
+                 else "stopped" if cont and not running else "degraded" if running < len(cont) else "running")
+        rows.append({"project": st["project"], "deployment": st["instance"], "state": state,
                      "url": f"https://{st['domain']}" if st.get("domain") else "-",
                      "commit": st["commit"][:10], "services": f"{running}/{len(cont)} running" if cont else "static",
                      "runtime": f"{actual} -> {configured}" if stale and not raw_runtime else actual,
                      "runtime_configured": configured,
-                     "updated": st["updated"][:16].replace("T", " ")})
+                     "updated": st["updated"][:16].replace("T", " "), "last_job": job and job["run"]})
+    for (proj, inst), job in jobs.items():   # never deployed yet: on its way, or just failed
+        if job["status"] == "running" or (job["status"] in FAILED_JOB
+                                          and age_seconds(job["started"]) < RUN_RECENT_HOURS * 3600):
+            rows.append({"project": proj, "deployment": inst, "url": job.get("url") or "-", "commit": "-",
+                         "state": "deploying" if job["status"] == "running" else "failed", "services": "-",
+                         "runtime": "-", "runtime_configured": "-", "updated": "-", "last_job": job["run"]})
     return rows, outdated
 
 
-def cmd_apps(a):
+def cmd_deployments(a):
     require_root()
     if a.name:
         require_project(a.name)
-    rows, outdated = app_rows(a.name, raw_runtime=a.json)
+    rows, outdated = deployment_rows(a.name, raw_runtime=a.json)
     if a.json:
         print(json.dumps(rows, indent=2))
         return
     if not rows:
         print("Nothing deployed.")
         return
-    print_table(rows, ["project", "instance", "url", "commit", "services", "runtime", "updated"])
+    print_table(rows, ["project", "deployment", "state", "url", "commit", "services", "runtime", "updated"])
     if outdated:
-        print("\nA -> B: the app runs with A, but its config says B. It switches with the next deploy,")
-        print("or now: skyard redeploy <project> <target>   (all apps: skyard redeploy --all)")
+        print("\nA -> B: it runs with A, but its config says B. It switches with the next deploy,")
+        print("or now: skyard redeploy <project> <target>   (all: skyard redeploy --all)")
+    if any(r["state"] == "failed" for r in rows):
+        print("\nfailed: the last deploy failed. Why: skyard logs <project> <target> --deploy")
 
 
-def cmd_app_logs(a):
-    require_root()
-    require_project(a.name)
-    inst = parse_target(a.target)
-    st = instance_state(a.name, inst)
+def deployment_ref(args):
+    """(project, deployment) for `<project> staging|prod|preview-<session>`, else None."""
+    if not isinstance(args, list) or len(args) != 2:
+        return None
+    project, ref = args
+    if not (ref in ("staging", "prod") or ref.startswith("preview-")):
+        return None
+    require_project(project)
+    return project, (ref if ref in ("staging", "prod") else "preview-" + resolve_session_ref(project, ref[8:], True))
+
+
+def deployment_logs(project, inst, service, tail):
+    st = instance_state(project, inst)
     if not st:
-        die(f"{a.name} {inst} is not deployed")
+        die(f"{project} {inst} is not deployed" + (" (its deploy failed: skyard logs "
+                                                   f"{project} {inst} --deploy)" if last_deploy_jobs(project).get((project, inst)) else ""))
     cont = st.get("containers", {})
     if not cont:
-        die(f"{a.name} {inst} has no running services (static files only)")
-    svc = a.service or (next(iter(cont)) if len(cont) == 1 else None)
+        die(f"{project} {inst} has no running services (static files only)")
+    svc = service or (next(iter(cont)) if len(cont) == 1 else None)
     if svc not in cont:
         die(f"choose a service with --service: {', '.join(cont)}")
-    r = docker("logs", "--tail", str(a.tail), cont[svc], check=False)
+    r = docker("logs", "--tail", str(tail), cont[svc], check=False)
     sys.stdout.write(r.stdout)
     sys.stdout.write(r.stderr)
+
+
+def show_deployment(project, inst, as_json):
+    rows = [r for r in deployment_rows(project)[0] if r["deployment"] == inst]
+    if not rows:
+        die(f"{project} {inst} is not deployed")
+    r = rows[0]
+    if as_json:
+        print(json.dumps(r, indent=2))
+        return
+    print(f"deployment {project} {inst}")
+    for k in ("state", "url", "commit", "services", "runtime", "updated"):
+        print(f"{k + ':':10} {r[k]}")
+    if r["last_job"]:
+        job = read_json(run_path(r["last_job"])) or {}
+        print(f"{'last job:':10} {r['last_job']} {job.get('status')} ({local_time(job['started']) if job.get('started') else '-'})"
+              f"   log: skyard logs {project} {inst} --deploy")
 
 
 def cmd_env(a):
@@ -6634,7 +6855,7 @@ def render_bash(cmds):
         out.append(f'    {c["name"]}) flags="{allf}"; _skyard_vflags="{vf}" ;;')
     out += ["  esac",
             '  if [[ " $_skyard_vflags " == *" $prev "* ]]; then',
-            '    case "$prev" in -s|--session) [[ $cmd == app-logs ]] || list="$(_skyard_values sessions "$(_skyard_project)")" ;; esac',
+            '    case "$prev" in -s|--session) [[ $cmd == logs ]] || list="$(_skyard_values sessions "$(_skyard_project)")" ;; esac',
             '    COMPREPLY=($(compgen -W "$list" -- "$cur")); return',
             "  fi",
             '  if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W "$flags" -- "$cur")); return; fi',
@@ -6687,11 +6908,14 @@ def main():
         require_root()
         deploy_worker(sys.argv[2])
         return
-    if first == "_devports":   # for the workstation wrapper: dev ports to forward
+    if first == "_devports":   # for the workstation wrapper: dev ports to forward, URLs to open
         require_root()
         for b in running_session_boxes():
             if b["dev_port"]:
-                print(b["dev_port"])
+                print(f"port {b['dev_port']}")
+        if len(sys.argv) == 4 and sys.argv[2] == "--workstation":
+            for url in take_open_requests(sys.argv[3]):
+                print(f"open {url}")
         return
 
     p, sub = build_parser()
@@ -6770,7 +6994,7 @@ def build_parser():
         s.add_argument("--workstation", help=argparse.SUPPRESS)
         s.set_defaults(fn=cmd_edit if kind == "edit" else cmd_shell)
 
-    s = sub.add_parser("ui", help="a terminal UI: projects, sessions, runs and apps (also: skyard alone)")
+    s = sub.add_parser("ui", help="a terminal UI: projects, sessions, runs and deployments (also: skyard alone)")
     s.add_argument("--workstation", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_ui)
 
@@ -6779,8 +7003,6 @@ def build_parser():
     s.add_argument("-s", "--session", help="the session (needed when several are running)")
     s.set_defaults(fn=cmd_close)
 
-    s = sub.add_parser("tidy", help="(old name; the timer runs prune now)")
-    s.set_defaults(fn=cmd_tidy)
 
     s = sub.add_parser("share", help="open a running session's dev server to the VPN, or close it")
     s.add_argument("name")
@@ -6796,9 +7018,10 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_runs)
 
-    s = sub.add_parser("status", help="show one run")
+    s = sub.add_parser("status", help="show a run, or a deployment")
     s.add_argument("run", nargs="+", metavar="REF",
                    help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id>")
+    s.add_argument("--deploy", action="store_true", help="a deployment's last deploy job instead")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
 
@@ -6870,10 +7093,13 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_log)
 
-    s = sub.add_parser("logs", help="output and errors of a run")
+    s = sub.add_parser("logs", help="output of a run, or of a deployment")
     s.add_argument("run", nargs="+", metavar="REF",
-                   help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id>")
-    s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines of each log")
+                   help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id> "
+                        "(what it prints)")
+    s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines (deployments: default 100)")
+    s.add_argument("-s", "--service", help="deployments: this service")
+    s.add_argument("--deploy", action="store_true", help="deployments: the log of the last deploy job instead")
     s.set_defaults(fn=cmd_logs)
 
     s = sub.add_parser("wait", help="wait until a run, deploy or approval request finishes "
@@ -6965,24 +7191,17 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_rollback)
 
-    s = sub.add_parser("undeploy", help="take a deployed app offline")
+    s = sub.add_parser("undeploy", help="take a deployment offline")
     s.add_argument("name")
     s.add_argument("target")
     s.add_argument("--purge", action="store_true", help="also delete its data volume")
     s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
     s.set_defaults(fn=cmd_undeploy)
 
-    s = sub.add_parser("apps", help="list deployed apps")
+    s = sub.add_parser("deployments", help="list deployments: staging, prod and previews (all projects, or one)")
     s.add_argument("name", nargs="?")
     s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_apps)
-
-    s = sub.add_parser("app-logs", help="output of a deployed app")
-    s.add_argument("name")
-    s.add_argument("target")
-    s.add_argument("-s", "--service", help="only this service")
-    s.add_argument("-n", "--tail", type=int, default=100, help="last N lines (default 100)")
-    s.set_defaults(fn=cmd_app_logs)
+    s.set_defaults(fn=cmd_deployments)
 
     s = sub.add_parser("env", help="variables for deploys: <project> <staging|prod> [list|set VAR|unset VAR], "
                                    "check, inherit [on|off], copy <from> <to>")
@@ -7037,7 +7256,7 @@ def build_parser():
     s.add_argument("user", nargs="?")
     s.set_defaults(fn=cmd_auth)
 
-    s = sub.add_parser("router-sync", help="rewrite the router files of all deployed apps")
+    s = sub.add_parser("router-sync", help="rewrite the router files of all deployments")
     s.set_defaults(fn=cmd_router_sync)
 
     s = sub.add_parser("autodeploy", help="deploy staging when main moved; remove merged previews")

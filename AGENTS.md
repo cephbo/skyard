@@ -45,6 +45,9 @@ Read README.md first: it explains the components, data flows and network limits.
   `branch_ref`/`agent_branches`, never hard-code a prefix), runs `<id>-<n>` (`next_run_id`), preview
   `preview-<id>`. Session prefixes are resolved by `normalize_refs` after parsing (`-s`, `session`,
   `target`) and `resolve_run_ref`/`resolve_run_args` for logs/status/wait/stop.
+- **No aliases:** the owner has no scripts depending on the CLI; rename commands outright.
+- **Deployments** (staging, prod, `preview-<id>`) are the running things; a deploy job is a run with
+  `kind = deploy`. `deployment_ref` turns `<project> <target>` into one for logs/status.
 - **Unfinished means not merged** (`session_merged`: `meta["merged"]` from merge, an ancestor of the
   base branch, or a branch removed after commits). Lists show unfinished by default; `prune`
   never removes a session with unmerged commits.
@@ -79,7 +82,7 @@ Read README.md first: it explains the components, data flows and network limits.
 - **Names:**
   - `skyard` is the system, the CLI and the directories (`/etc`, `/srv`, `/var/lib`,
     `/var/log`, `/opt`).
-  - Command names follow `<area>-<verb>` (`otp-setup`, `deploy-setup`, `app-logs`).
+  - Command names follow `<area>-<verb>` (`otp-setup`, `deploy-setup`).
   - The `hermes` user keeps its name: the audit log has to tell the owner's actions from
     Hermes'.
 - **Firewalls:**

@@ -1,4 +1,4 @@
-# skyard 0.14: skyard apps shows the runtime each app runs with
+# skyard 0.14: skyard deployments (then: apps) shows the runtime each app runs with
 exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_deploy.py")).read().split("# --- 1. manifest validation")[0])
 A.BACKUPS_ROOT = f"{R}/backups"
 A.ensure_group = lambda: os.getgid()
@@ -21,24 +21,24 @@ def job(inst, release=None):
 print("global runtime:", A.load_config("app")["runtime"])
 print("staging:", job("staging")["status"])
 print("--- apps: runs with the configured runtime")
-A.cmd_apps(ns(name=None, json=False))
+A.cmd_deployments(ns(name=None, json=False))
 
 print("--- project falls back to runc: the app still runs with runsc until it is redeployed")
 open(f"{A.proj_etc('app')}/project.toml", "a").write('\nruntime = "runc"\n')
 print("configured now:", A.load_config("app")["runtime"])
-A.cmd_apps(ns(name=None, json=False))
+A.cmd_deployments(ns(name=None, json=False))
 print("outdated:", [(st["instance"], actual, conf) for st, actual, conf in A.app_runtimes(A.all_instances()) if A.runtime_outdated(actual, conf)])
 
 print("--- json has both")
 import io, contextlib
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
-    A.cmd_apps(ns(name="app", json=True))
-print([(r["instance"], r["runtime"], r["runtime_configured"]) for r in json.loads(buf.getvalue())])
+    A.cmd_deployments(ns(name="app", json=True))
+print([(r["deployment"], r["runtime"], r["runtime_configured"]) for r in json.loads(buf.getvalue())])
 
 print("--- after a redeploy it runs with runc")
 print("redeploy:", job("staging", release=A.instance_state("app", "staging")["release"])["status"])
-A.cmd_apps(ns(name=None, json=False))
+A.cmd_deployments(ns(name=None, json=False))
 
 print("--- static-only, unknown and mixed containers")
 print([A.app_runtimes([{"project": "app", "containers": c}])[0][1]

@@ -29,7 +29,7 @@ project's repo on the server, you start, follow and report their runs.
 ## Overview questions
 
 - What is running or recently finished: `skyard runs` (or `skyard runs <project>`).
-- What is deployed, with URLs: `skyard apps`.
+- What is deployed, with URLs and state: `skyard deployments`.
 - What waits for the user's approval: `skyard requests`.
 - Open work of a project: `skyard sessions <project>` and `skyard branches <project>`.
   `sessions` and `runs` list only current ones; add `-a` when the user asks about older or merged ones.
@@ -135,7 +135,7 @@ writes and maintains. Each project has up to three kinds of instances:
 | staging | `https://staging.<project>.<app domain>` | the main branch |
 | prod | `https://<project>.<app domain>` | the release that runs on staging, after the user's approval |
 
-Deploy notifications and `skyard apps` show the actual URLs.
+Deploy notifications and `skyard deployments` show the actual URLs.
 
 - Previews and staging deploy automatically: a preview when a run ends with
   commits, staging after a merge. A separate notification reports each deploy
@@ -160,9 +160,9 @@ Deploy notifications and `skyard apps` show the actual URLs.
   staging.env overriding single variables: `skyard request env <project>
   inherit on`, which needs the user's approval. `skyard env <project> inherit` shows the current setting, and
   `env <project> staging` marks each name "(from prod)" or "(staging)".
-- A failed health check: `skyard app-logs <project> <instance> --tail 50`
-  shows why. The previous version keeps running.
-- `skyard apps` lists what is deployed. `skyard rollback <project> staging`
+- A failed deploy: `skyard logs <project> <target> --deploy` shows why, and
+  `skyard logs <project> <target> --tail 50` what the app prints. The previous version keeps running.
+- `skyard deployments` lists what is deployed. `skyard rollback <project> staging`
   switches back to the previous release, only on the user's request.
 - `skyard undeploy <project> <session>` removes a preview. Merging or dropping
   a session removes its preview automatically.
