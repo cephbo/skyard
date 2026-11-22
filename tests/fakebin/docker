@@ -142,7 +142,24 @@ if cmd == "inspect" and "--format" in args and args[args.index("--format") + 1] 
 
 if cmd == "exec":
     name = next(a for a in args[1:] if not a.startswith("-") and a in s["containers"])
-    sys.exit(0 if s["containers"][name]["state"] == "running" else 1)
+    c = s["containers"][name]
+    if c["state"] != "running":
+        sys.exit(1)
+    argv = args[args.index(name) + 1:]
+    if argv[:1] == ["tmux"]:
+        sess = c.setdefault("tmux", [])
+        if "list-sessions" in argv:
+            print("\n".join(sess))
+            sys.exit(0 if sess else 1)
+        if "new-session" in argv:
+            rest = argv[argv.index("new-session"):]
+            if "-d" in rest:   # a detached session stays (an interactive one ends with its program)
+                sess.append(rest[rest.index("-s") + 1])
+                save(s)
+        sys.exit(0)
+    if argv[:2] == ["test", "-f"]:
+        sys.exit(0 if c.get("tools") else 1)
+    sys.exit(0)
 
 if cmd == "stop":
     name = args[-1]
