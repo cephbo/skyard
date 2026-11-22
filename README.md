@@ -256,8 +256,8 @@ sudo runsc --network=none do dmesg | head -3    # "Starting gVisor..."
 ```
 
 `skyard doctor` checks that Docker knows `runsc` and that the sidecars are in place.
-`skyard apps` shows the runtime each app's containers actually run with. After a config change
-it shows `runsc -> runc` until the app is redeployed, and `skyard doctor` warns about it too.
+`skyard deployments` shows the runtime each deployment's containers actually run with. After a config change
+it shows `runsc -> runc` until it is redeployed, and `skyard doctor` warns about it too.
 
 - **Updates:** a new release means a new `pkgver` and checksum in the PKGBUILD (see its header).
   `update.sh` tells you when it changed in the repo; rebuild with `makepkg -si`. No Docker
@@ -445,7 +445,7 @@ skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a sessio
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
 skyard close <p> [-s id]                   stop a session container left running in tmux
-skyard ui  (or just: skyard)               terminal UI: projects, sessions, runs, deploys
+skyard ui  (or just: skyard)               terminal UI: projects, sessions, runs, deployments
 skyard runs / status / logs / wait         follow runs (unfinished sessions' runs; -a: all)
 skyard sessions / branches / diff / log    look at the work (sessions: unfinished ones; -a: all)
 skyard prune [<p>] [-a] [-n]               remove what is finished (sessions prune, runs prune: one part)
@@ -455,7 +455,10 @@ skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval cod
 skyard approve <request> <code>            approve the active request (or reply with the code in ntfy)
 skyard requests / reject <request>         the approval queue
 skyard request <command>                   queue a host command for approval (what Hermes uses)
-skyard apps / app-logs / rollback          deployed apps
+skyard deployments [<p>]                   staging, prod and previews: state, URL, commit
+skyard logs <p> staging|prod|preview-<id>  what a deployment prints (--deploy: its last deploy job)
+skyard status <p> staging|prod|preview-<id> a deployment (--deploy: its last deploy job)
+skyard rollback / undeploy                 previous release / take one offline
 skyard redeploy <p> <target>               restart the running release (host only, picks up new variables)
 skyard redeploy [<p>] --all                restart every deployed app, one after the other, prod last
 skyard env / auth / config                 variables, logins, settings
@@ -467,12 +470,12 @@ skyard doctor                              check the host
 | Short | Long | Commands |
 |---|---|---|
 | `-c` | `--continue` | `run`, `edit`, `shell` |
-| `-s` | `--session` | `run`, `edit`, `shell`, `share`, `log`; `--service` in `app-logs` |
+| `-s` | `--session` | `run`, `edit`, `shell`, `share`, `log`; `--service` in `logs` |
 | `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
 | `-a` | `--all`, `--all-commits` | `runs`, `sessions`, `prune`, `redeploy`; `log` |
-| `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune`, `sessions prune`, `runs prune` |
+| `-n` | `--tail`, `--dry-run` | `logs`; `prune`, `sessions prune`, `runs prune` |
 | `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
@@ -485,10 +488,15 @@ the times pi worked in it, numbered per session: `d0dc62df-1`, `d0dc62df-2`, …
 
 - **Like git, a unique start of a session ID is enough** everywhere: `skyard diff myapp d0d`,
   `skyard run myapp -s d0d`, `skyard deploy myapp d0d`.
-- **`logs`, `status`, `wait` and `stop`** take a session for its latest run (`skyard logs d0d`),
-  `<session>-<n>` for its n-th run (`skyard logs d0d-2`), or a project and a deploy target for its
-  latest deploy (`skyard status myapp staging`, `skyard logs myapp preview-d0d`). Older random run
-  IDs still work, and so do the 6-character approval request IDs for `wait`.
+- **`logs`, `status`, `wait` and `stop`** take a session for its latest run (`skyard logs d0d`)
+  or `<session>-<n>` for its n-th run (`skyard logs d0d-2`). Older random run IDs still work, and
+  so do the 6-character approval request IDs for `wait`.
+- **Deployments** are a project's staging and prod, and each session's preview
+  (`preview-<session>`). `skyard logs myapp staging` shows what it prints (`-s` picks a service),
+  `skyard status myapp staging` its state, URL, commit and last deploy job; with `--deploy`, both
+  show that deploy job instead. `wait` and `stop` with a deployment mean its last deploy job.
+  `skyard deployments` lists them with a state: running, deploying, failed (the last deploy
+  failed; an older release may still be up), degraded or stopped.
 
 ### Cleaning up
 
@@ -507,32 +515,56 @@ go. `skyard sessions prune [<p>]` and `skyard runs prune [<p>]` do just their pa
 
 `skyard ui`, or just `skyard` at a terminal, works like lazygit and lazydocker. On the left,
 numbered panels: `[1]` Projects, `[2]` Sessions (unfinished ones), `[3]` Runs of the selected
-session, `[4]` Deploys. On the right, the selected thing with tabs (`[` and `]` switch):
+session, `[4]` Deployments (with state and URL). On the right, the selected thing with tabs (`[`
+and `]` switch):
 
 | Selected | Tabs |
 |---|---|
 | Project | Overview |
 | Session | Overview (branch, container, commits, last run), Diff, Log |
 | Run | Log (follows the end while it runs) |
-| Deploy | Logs (the app's output, live), Deploy (its last deploy job), Info |
+| Deployment | Logs (what it prints, live), Last deploy (its deploy job), Info |
 
 Below that, the command log: actions run in the background, one at a time, with their output,
 a spinner while they run and ✓ or ✗ at the end. pi, the editor and shells take over the terminal
 and return to the UI when you leave them. Every action is the matching skyard command, so the
-UI does nothing the CLI can't.
+UI does nothing the CLI can't. Uppercase means "the same, plus the dev server"; keys marked …
+open a menu, whose items have their own letters (`D` then `r` redeploys).
 
-| Where | Keys |
-|---|---|
-| Everywhere | `1`-`4` or `h`/`l` panels, `j`/`k` move, `enter` into the main view (`j`/`k` scroll there), `esc` back, `+` maximise, `/` filter, `a` all or unfinished, `R` refresh, `?` menu, `q` quit |
-| Sessions | `space`/`p` pi, `e` edit, `s` shell, `w` shell with the dev server, `n` new, `m` merge, `P` preview, `S` share on/off, `c` close, `t` title, `d` drop |
-| Projects | `n` new session with pi, `N` new session by hand |
-| Runs | `s` stop |
-| Deploys | `r` redeploy |
+| Key | Everywhere | Projects | Sessions | Runs | Deployments |
+|---|---|---|---|---|---|
+| ↑ / ↓ | move (scroll in the main view) | | | | |
+| ← / → | panel (also leaves the main view) | | | | |
+| tab / shift-tab | next / previous panel | | | | |
+| PgUp / PgDn, Home / End | page, top / end | | | | |
+| `1`–`4` | jump to a panel | | | | |
+| enter / esc | into the main view / back (also clears a filter, ends maximise) | | | | |
+| `[` / `]` | previous / next tab | | | | |
+| `+` | maximise the main view | | | | |
+| `/` | filter the panel | | | | |
+| `a` | all ⇄ unfinished | | | | |
+| `ctrl+r` | refresh | | | | |
+| `?` | every key with its exact command; enter runs it | | | | |
+| `q` | quit | | | | |
+| space / `p`, `P` | | | pi, + dev server | | |
+| `e` / `E` | | | edit, + dev server | | |
+| `s` / `S` | | | shell, + dev server | stop the run | |
+| `n` / `N` | | new session: pi / by hand | new session: pi / by hand | | |
+| `m` | | | merge… (merge, rebase) | | |
+| `c` | | | container… (share on VPN / stop, close) | | |
+| `D` | | deploy… (staging, prod) | preview… (deploy or update, remove) | | deploy… (again, redeploy, roll back, remove preview) |
+| `o` | | open the GitHub repo | open… (dev server, preview, pull request) | | open its URL |
+| `r` | | rename the project | rename (title) | | |
+| `d` | | | drop | | |
+| `y` | | copy the name | copy the ID | copy the run ID | copy the URL |
 
-`?` opens a menu of the panel's actions, each with the exact command it runs; `enter` runs the
-highlighted one. Merge, drop, close, stop and redeploy ask first. The mouse works too: click a
-row or a panel, scroll with the wheel. Through the workstation wrapper, the UI forwards dev ports
-and syncs your Neovim config like `skyard edit` does.
+Merge, drop, close, stop, rename, rollback, redeploy and removing a preview ask first. The mouse
+works too: click a row or a panel, scroll with the wheel.
+
+**Through the workstation wrapper,** the UI forwards dev ports, syncs your Neovim config like
+`skyard edit` does, and `o` opens links in your laptop's browser: the wrapper picks them up when
+it next asks the server for dev ports, within about two seconds. Without the wrapper (plain ssh),
+`o` and `y` copy to your clipboard through the terminal (OSC 52; in tmux, `set -g set-clipboard on`).
 
 ## Session titles
 

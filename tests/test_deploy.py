@@ -182,7 +182,23 @@ for i in range(3):
     r = deploy(f"preview-{s_id}"); sess.append(s_id)
     print(f"--- preview {s_id} ->", r["status"], r.get("url"))
 print("previews left:", sorted(s["instance"] for s in A.all_instances("shop") if s["instance"].startswith("preview")))
-A.cmd_apps(ns(name=None, json=False))
+A.cmd_deployments(ns(name=None, json=False))
+print("--- 0.21: status and logs of a deployment")
+A.cmd_status(ns(run=["shop", "staging"], json=False, deploy=False))
+A.cmd_status(ns(run=["shop", "staging"], json=False, deploy=True))
+A.cmd_logs(ns(run=["shop", "preview-" + sess[0][:4]], tail=5, service=None, deploy=True))
+try: A.cmd_logs(ns(run=["shop", "staging"], tail=0, service="nope", deploy=False))
+except SystemExit as e: print("unknown service:", e.code)
+try: A.cmd_logs(ns(run=[sess[0]], tail=0, service=None, deploy=True))
+except SystemExit as e: print("--deploy without a deployment:", e.code)
+fail = "f" + sess[1][1:]; A.write_json(A.run_path("faded01"), {"run": "faded01", "kind": "deploy", "project": "shop",
+    "instance": "preview-" + sess[1], "status": "failed", "started": A.now(), "ended": A.now()})
+print("failed state:", [r["state"] for r in A.deployment_rows("shop")[0] if r["deployment"] == "preview-" + sess[1]])
+A.delete_run_files("faded01")
+print("--- the UI asks the workstation to open a URL")
+print("bad ws refused:", A.request_open("BAD WS", "https://x.example"), "| bad url refused:", A.request_open("laptop", "javascript:alert(1)"))
+A.UI_OPEN_DIR = f"{R}/ui-open"
+A.request_open("laptop", "https://shop.app.b5r.eu/"); print("taken:", A.take_open_requests("laptop"), "then:", A.take_open_requests("laptop"))
 
 # drop removes preview
 A.cmd_drop(ns(name="shop", session=sess[-1]))

@@ -77,20 +77,27 @@ ui.interactive = lambda *a: calls.append(("tty",) + a)
 ui.run_bg = lambda *a: calls.append(("bg",) + a)
 ui.confirm = lambda q: True
 ui.ask = lambda prompt, value="": "Better title"
+ui.copy = lambda text, cmd: calls.append(("copy", text))
+picks = []
+ui.menu = lambda title, acts, lines=None, glob=False: (calls.append(("menu", title, " ".join(a["key"] for a in acts))), next((a for a in acts if a["key"] in picks), None))[1]
 ui.handle("2"); print("focus:", ui.pane())
 sel = ui.selected()["session"]
 print("runs follow the session:", [r["run"] for r in ui.data("runs")] == [r["run"] for r in reversed(A.session_runs("app", sel))])
-for k in (" ", "e", "s", "w", "n", "m", "P", "t", "d", "x"):
+for k in (" ", "p", "P", "e", "E", "s", "S", "n", "N", "r", "d", "y", "j", "k", "h", "l", "x", "w"):
     ui.handle(k)
+picks[:] = ["m"]; ui.handle("m")
+picks[:] = ["r"]; ui.handle("m")
+picks[:] = ["d"]; ui.handle("D")
 for c in calls:
     print(" ", c[0], " ".join(c[1:]).replace(sel, "<sel>"))
-print("menu:"); [print("  ", k, "|", d, "|", c.replace(sel, "<sel>")) for k, d, c in ui.menu_lines()]
+print("bar:", [a["bar"] for a in ui.actions() if a["bar"]])
+print("? menu:"); [print("  ", k, "|", d, "|", c.replace(sel, "<sel>")) for k, d, c in ui.menu_lines()]
 calls.clear()
-ui.handle("j"); print("moved, runs of:", ui.selected("sessions")["session"] != sel)
-ui.handle("3"); print("focus:", ui.pane(), "| keys:", [k for k, *_ in ui.actions()])
-ui.handle("4"); print("focus:", ui.pane(), "| no deploys:", ui.actions(), ui.handle("r"), calls)
-ui.handle("h"); print("h:", ui.pane()); ui.handle("l"); print("l:", ui.pane())
-ui.handle("\n"); print("enter -> main:", ui.in_main); ui.handle("\x1b"); print("esc:", ui.in_main)
+ui.handle("KEY_DOWN"); print("moved, runs of:", ui.selected("sessions")["session"] != sel)
+ui.handle("3"); print("focus:", ui.pane(), "| keys:", [a["key"] for a in ui.actions()])
+ui.handle("4"); print("focus:", ui.pane(), "| no deployments:", ui.actions())
+ui.handle("KEY_LEFT"); print("left:", ui.pane()); ui.handle("KEY_RIGHT"); print("right:", ui.pane())
+ui.handle("\n"); print("enter -> main:", ui.in_main); ui.handle("KEY_LEFT"); print("left leaves main:", ui.in_main, ui.pane())
 ui.handle("2"); ui.handle("]"); print("tab:", ui.view_key()[2], "| cmd:", ui.view_cmd(ui.view_key())[0][0]); ui.handle("["); print("tab:", ui.view_key()[2])
 print("overview:", ui.main_lines()[0].split()[0])
 ui.handle("+"); print("max:", ui.maximised); ui.handle("\x1b"); print("max:", ui.maximised)
@@ -98,8 +105,20 @@ ui.ask = lambda prompt, value="": "unmerged"
 ui.handle("/"); print("filter:", [r["title"] for r in ui.data("sessions")])
 ui.handle("\x1b"); print("cleared:", len(ui.data("sessions")))
 ui.handle("a"); print("all:", ui.show_all, len(ui.data("sessions")))
-ui.handle("1"); print("project overview:", ui.main_lines()[0])
-print("row:", ui.row_text("sessions", ui.rows["sessions"][0])[2:10] == ui.rows["sessions"][0]["session"])
+ui.handle("\x12"); print("ctrl+r refreshed:", ui.loaded > 0)
+ui.handle("1"); print("project overview:", ui.main_lines()[0], "| keys:", [a["key"] for a in ui.actions()])
+ui.ask = lambda prompt, value="": "app2"
+ui.handle("r"); print("rename project:", calls[-1])
+print("--- deployments: o opens through the workstation wrapper")
+A.UI_OPEN_DIR = f"{R}/ui-open"
+ui.rows["deployments"] = [{"deployment": "staging", "state": "running", "url": "https://staging.app.example", "commit": "abc",
+                           "services": "1/1 running", "runtime": "runsc", "updated": "-", "last_job": None}]
+ui.focus = 3; ui.cur["deployments"] = 0
+print("row:", ui.row_text("deployments", ui.selected()))
+print("keys:", [a["key"] for a in ui.actions()], "| D:", [a["key"] + " " + " ".join(ui.shown(a["argv"])) for a in ui.actions()[0]["items"]])
+ui.handle("o"); print("open request:", A.take_open_requests("laptop"), "| log:", ui.cmdlog[-1]["cmd"])
+ui.ws = None; ui.handle("o"); print("no wrapper, copied:", calls[-1])
+print("tabs:", [ (ui.handle("]"), ui.view_cmd(ui.view_key())[0])[1] for _ in range(3)])
 print("quit:", ui.handle("q"))
 
 print("--- background commands go to the command log, one at a time")

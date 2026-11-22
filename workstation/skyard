@@ -13,6 +13,7 @@
 # forwards the dev port of every running session container from the server's 127.0.0.1 to the
 # same port on yours, so http://localhost:<port> (as skyard shows it) works here. It needs the
 # shared connection; with SKYARD_SSH_MUX=0, forward by hand: ssh -L <port>:127.0.0.1:<port>.
+# The same polling opens the links you pick with `o` in skyard ui in your browser here.
 #
 # skyard edit (and skyard ui, which can open it): first copies your Neovim config (SKYARD_NVIM_CONFIG, default ~/.config/nvim)
 # with rsync to ~/.cache/skyard/nvim/<workstation> on the server; only changes travel, and
@@ -36,16 +37,27 @@ interactive_session() {   # run/edit/shell at a terminal, without -p (headless)
   return 0
 }
 
-forward_dev_ports() {   # every 2 s: forward dev ports that are new since the last look
-  local seen=" " p
+forward_dev_ports() {   # every 2 s: forward new dev ports, and open URLs that skyard ui asks for
+  local seen=" " kind val
   while :; do
-    for p in $(ssh -o LogLevel=ERROR "${mux[@]}" "$host" skyard _devports 2>/dev/null); do
-      [[ $p =~ ^[0-9]+$ && $seen != *" $p "* ]] || continue
-      ssh -o LogLevel=ERROR "${mux[@]}" -O forward -L "127.0.0.1:$p:127.0.0.1:$p" "$host" 2>/dev/null
-      seen+="$p "
-    done
+    while read -r kind val; do
+      case $kind in
+        port)
+          [[ $val =~ ^[0-9]+$ && $seen != *" $val "* ]] || continue
+          ssh -o LogLevel=ERROR "${mux[@]}" -O forward -L "127.0.0.1:$val:127.0.0.1:$val" "$host" 2>/dev/null
+          seen+="$val " ;;
+        open)
+          [[ $val =~ ^https?://[^[:space:]]+$ ]] && open_url "$val" ;;
+      esac
+    done < <(ssh -o LogLevel=ERROR "${mux[@]}" "$host" skyard _devports --workstation "$ws" 2>/dev/null)
     sleep 2
   done
+}
+
+open_url() {   # in this computer's browser
+  if command -v xdg-open >/dev/null; then xdg-open "$1"
+  elif command -v open >/dev/null; then open "$1"
+  fi >/dev/null 2>&1 &
 }
 
 sync_nvim_config() {   # skyard edit: copy the Neovim config to the server, unless told not to
