@@ -444,8 +444,9 @@ skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a sessio
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
 skyard close <p> [-s id]                   stop a session container left running in tmux
-skyard runs / status / logs / wait         follow runs
-skyard sessions / branches / diff / log    look at the work
+skyard ui  (or just: skyard)               terminal UI: projects, sessions, runs, apps
+skyard runs / status / logs / wait         follow runs (current ones; -a: all)
+skyard sessions / branches / diff / log    look at the work (sessions: current ones; -a: all)
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
@@ -468,16 +469,41 @@ skyard doctor                              check the host
 | `-m` | `--model` | `run`, `rebase`, `deploy-setup` |
 | `-w` | `--wait` | `deploy`, `redeploy`, `rollback`, `approve` |
 | `-y` | `--yes` | `rm`, `undeploy`, `redeploy`, `env` |
-| `-a` | `--all`, `--all-commits` | `runs`, `redeploy`; `log` |
+| `-a` | `--all`, `--all-commits` | `runs`, `sessions`, `redeploy`; `log` |
 | `-n` | `--tail`, `--dry-run` | `logs`, `app-logs`; `prune` |
 | `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
 
+## The terminal UI
+
+`skyard ui`, or just `skyard` at a terminal, opens a lazygit-style overview: projects and their
+apps on the left, the selected project's sessions, runs and details on the right. It refreshes
+every few seconds, and every key runs the matching skyard command, so it does nothing the CLI
+can't.
+
+| Pane | Keys |
+|---|---|
+| Projects | `enter` to the sessions, `n` new session with pi, `N` new session by hand (editor) |
+| Sessions | `enter` pi, `e` edit, `s` shell, `d` shell with the dev server, `n` new, `S` share on/off, `c` close, `m` merge, `P` deploy a preview, `t` rename, `x` drop, `l` log of the last run |
+| Runs | `enter` log, `i` status, `K` stop |
+| Apps | `enter` app logs, `R` redeploy |
+| Everywhere | `tab`/arrows switch panes, `j`/`k` move, `a` show old and merged ones too, `r` refresh, `?` all keys, `q` quit |
+
+pi, the editor and shells take over the terminal and return to the UI when you leave them.
+Destructive keys ask first. Through the workstation wrapper, the UI forwards dev ports and syncs
+your Neovim config like `skyard edit` does.
+
 ## Session titles
 
 Every session has a title, shown with its start date in `skyard sessions`, the session picker
-and tab completion. In GitHub mode it also names the pull request, and merges use it in the commit
+and tab completion.
+
+`skyard sessions` and `skyard runs` list only the current ones, like `docker ps`: sessions with a
+running container, with unmerged commits, or used in the last three days and not merged; runs
+that are running or started in the last 24 hours. `-a` shows all of them, and a note says how
+many were left out. The picker of `edit` and `shell` lists the same ones (`a` shows all), and
+Enter there starts a new session. In GitHub mode it also names the pull request, and merges use it in the commit
 message.
 
 - **Headless runs** take the first line of the task.
