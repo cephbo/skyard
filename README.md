@@ -59,7 +59,8 @@ staging for `main`, and prod after an approval code from your authenticator app.
   requests wait in a queue, and only the oldest one is active and gets a push. You approve it by
   replying with the code in the ntfy topic, or through Hermes or the host
   (`skyard approve`). `skyard-approvals.service` reads the replies.
-- **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed.
+- **Background jobs.** `skyard-autodeploy.timer` deploys staging when `main` changed and stops
+  session containers left alone too long (`skyard tidy`).
   `skyard-firewall.service` keeps the container firewall rules in place, and
   `host-firewall.service` keeps the host's own inbound policy.
 
@@ -442,6 +443,7 @@ skyard title <p> <session> <title>         rename a session (and its pull reques
 skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a session's container
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
 skyard share <p> [-s id] on|off            open a session's dev server to the VPN, or close it
+skyard close <p> [-s id]                   stop a session container left running in tmux
 skyard runs / status / logs / wait         follow runs
 skyard sessions / branches / diff / log    look at the work
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
@@ -494,18 +496,38 @@ container, and when the last one closes, skyard stops it, exports new commits to
 and the dev server ends with it. A headless run (`-p`) keeps a container of its own, and while
 anyone is attached to a session, headless runs, `rebase` and `drop` treat it as busy.
 
-**The dev server.** Each session gets a port on the server, picked once from `dev_port_range`
-and then kept, so a session's URL stays the same. skyard shows it when the container starts:
+**The dev server.** It starts only when you ask for it, with `--dev-server` on `run`, `edit` or
+`shell`, since installing dependencies can take a while and small changes don't need it:
 
 ```
+$ skyard run myapp --dev-server
+Started the dev server: uv run streamlit run app.py --server.port $PORT --server.address 0.0.0.0
 Dev server: http://localhost:30004   (in the container: 0.0.0.0:$PORT)
 ```
 
-- In the container, the dev server listens on `0.0.0.0:$PORT` (`dev_port`, default 3000). The
-  agent's house rules say so, so you can just ask pi to start it.
-- The port is published only on the server's `127.0.0.1`. The workstation wrapper forwards it to
-  the same port on your machine while the session is open (see [Your workstation](#your-workstation)).
-- `skyard sessions <p>` lists the URLs of the running ones.
+- **What it runs:** the project's `dev_command`, one line that installs what it needs and listens
+  on `0.0.0.0:$PORT`. `skyard deploy-setup <p>` lets the agent find it along with deploy.toml and
+  saves it in `project.toml`, unless you set one of your own there, which always wins. By hand:
+  `skyard config <p> set dev_command '...'`. Lines that cover most projects:
+
+  | Stack | `dev_command` |
+  |---|---|
+  | Streamlit | `uv run streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true` |
+  | Flask | `uv run flask --app app run --host 0.0.0.0 --port $PORT --debug` |
+  | FastAPI | `uv run uvicorn main:app --host 0.0.0.0 --port $PORT --reload` |
+  | Vite (React, Vue, Svelte) | `npm install && npm run dev -- --host 0.0.0.0 --port $PORT` |
+  | Next.js | `npm install && npm run dev -- -H 0.0.0.0 -p $PORT` |
+  | Go | `go run .` (the app reads `$PORT`) |
+
+  `uv run` installs from `pyproject.toml`; without one, add the packages: `uv run --with streamlit ...`.
+- **Where it runs:** in the tmux session `dev` in the container, with its output also in
+  `/tmp/dev.log`. Watch it with `skyard shell <p>`, then `tmux attach -t dev`; when it stops, the
+  window says so and `tmux respawn-pane -k -t dev` restarts it. pi's house rules know whether it
+  runs, so pi restarts it instead of starting a second one.
+- **The port:** `$PORT` in the container is `dev_port` (default 3000). On the server it is
+  published only on `127.0.0.1`, with a port from `dev_port_range` that a session keeps, so its URL
+  stays the same. The workstation wrapper forwards it to the same port on your machine while the
+  session is open (see [Your workstation](#your-workstation)). `skyard sessions <p>` lists the URLs.
 
 **Sharing it with your VPN.** `skyard run <p> --share`, or `skyard share <p> on` while it runs,
 opens the dev server to every device in your tailnet, at `http://<server's MagicDNS name>:<port>`.
@@ -542,9 +564,17 @@ server reloads at once.
   commits get your name (`editor_git_name`/`editor_git_email`, or your `~/.gitconfig` on the
   server). When the container stops, skyard exports them to the bare repo, as after a run (in
   GitHub mode it also updates the pull request). Uncommitted changes stay in the workspace.
-- **tmux:** `edit` and `shell` run inside tmux in the container, so after a dropped connection the
-  same command brings you back where you were. `--no-tmux` (or `editor_tmux = false`) skips it if
-  it causes trouble with your terminal.
+- **tmux, and leaving a session in the background:** `edit` and `shell` run inside tmux in the
+  container. Detach with `Ctrl-b d` (or lose the connection), and the session container keeps
+  running with your editor, shell and dev server; the same command brings you back where you
+  were. `skyard sessions <p>` shows it as `detached`. It stops by itself after
+  `detached_timeout_minutes` (default 30) without anyone attached, or right away with
+  `skyard close <p>`; that exports commits as usual, and Neovim's swap files survive for unsaved
+  changes. While it runs, headless runs and `drop` treat the session as busy. `--no-tmux` (or
+  `editor_tmux = false`) skips tmux if it causes trouble with your terminal; then closing the
+  terminal ends the session as before.
+- **Suspending locally:** `Ctrl-z` doesn't reach your local shell, since the terminal belongs to
+  the session on the server. Use `Ctrl-b d` as above, or ssh's own escape: Enter, `~`, `Ctrl-z`.
 - `skyard shell <p>` is the same with a shell, for git, lazygit, or starting the dev server
   yourself in a session without pi.
 

@@ -25,6 +25,12 @@ Read README.md first: it explains the components, data flows and network limits.
   each process attached to a session container (pi, editor, shell) holds it shared. Taking and
   giving back these locks, and starting and stopping the container, happen under `session_gate`,
   so whoever leaves last stops the container without racing someone who arrives.
+- **A session container left in tmux counts as in use:** `lock_session` refuses while it runs,
+  even with nobody attached. `leave_session` keeps it while tmux sessions other than `dev` exist;
+  `skyard tidy` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
+- **The dev server is the project's `dev_command`** (owner's `project.toml`, or adopted from
+  deploy-setup's `DEV_COMMAND:` line unless the owner set another), started only with
+  `--dev-server`, in the tmux session `dev`. skyard knows no stacks.
 - **Dev servers stay private unless shared:** published on `127.0.0.1` only, plus the VPN address,
   where `sbin/firewall` drops everything into `br-skyard` except `SKYARD-SHARE` rules from
   `tailscale0`. A container always starts unshared.
