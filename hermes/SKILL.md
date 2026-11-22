@@ -32,6 +32,7 @@ project's repo on the server, you start, follow and report their runs.
 - What is deployed, with URLs: `skyard apps`.
 - What waits for the user's approval: `skyard requests`.
 - Open work of a project: `skyard sessions <project>` and `skyard branches <project>`.
+  `sessions` and `runs` list only current ones; add `-a` when the user asks about older or merged ones.
 - Rename a session when the user asks: `skyard title <project> <session> <new title>`.
 
 ## Starting work
