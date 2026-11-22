@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -1986,22 +1986,35 @@ def print_table(rows, cols):
         print("  ".join(cell(r, c).ljust(w) for c, w in zip(cols, widths)).rstrip())
 
 
-def cmd_runs(a):
-    require_root()
-    if a.name:
-        require_project(a.name)
+def run_rows(name=None, show_all=False):
+    """Runs and deploys, newest first, and how many were left out: by default the running ones
+    and those started in the last RUN_RECENT_HOURS hours (at most 20)."""
     recs = []
     if os.path.isdir(RUNS_DIR):
         for f in os.listdir(RUNS_DIR):
             if f.endswith(".json"):
                 r = read_json(f"{RUNS_DIR}/{f}")
-                if r and (not a.name or r["project"] == a.name):
+                if r and (not name or r["project"] == name):
                     recs.append(r)
     for r in recs:
         if run_is_stale(r):
             r["status"] = "stale"
     recs.sort(key=lambda r: r["started"], reverse=True)
-    recs = recs if a.all else recs[:20]
+    if show_all:
+        return recs, 0
+    shown = [r for r in recs if r["status"] == "running" or age_seconds(r["started"]) < RUN_RECENT_HOURS * 3600][:20]
+    return shown, len(recs) - len(shown)
+
+
+def cmd_runs(a):
+    require_root()
+    if a.name:
+        require_project(a.name)
+    recs, hidden = run_rows(a.name, a.all)
+    if not a.json:
+        if not recs:
+            print("No recent runs." if hidden else "No runs yet.")
+        hidden_note(hidden, "runs")
     if a.json:
         print(json.dumps(recs, indent=2, ensure_ascii=False))
         return
@@ -2066,14 +2079,27 @@ def cmd_stop(a):
     print(f"Stopping run {a.run}.")
 
 
-def cmd_sessions(a):
-    require_root()
-    require_project(a.name)
-    root = f"{STATE}/{a.name}/sessions"
-    metas = [read_json(f"{root}/{s}/meta.json") for s in sorted(os.listdir(root))]
+SESSION_FRESH_DAYS = 3   # sessions without unmerged work stay listed this long after their last use
+RUN_RECENT_HOURS = 24    # finished runs stay listed this long
+
+
+def age_seconds(iso):
+    try:
+        return (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(iso)).total_seconds()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def session_rows(name, show_all=False):
+    """A project's sessions, most recently used first, and how many were left out. Like docker
+    ps, only the relevant ones by default: a running session container, unmerged commits, or
+    used in the last SESSION_FRESH_DAYS days without having been merged."""
+    root = f"{STATE}/{name}/sessions"
+    metas = [read_json(f"{root}/{s}/meta.json") for s in (sorted(os.listdir(root)) if os.path.isdir(root) else [])]
     metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
-    gd = gitdir(a.name)
-    running = {b["session"] for b in running_session_boxes(a.name)}
+    gd = gitdir(name)
+    running = {b["session"] for b in running_session_boxes(name)}
+    rows, hidden = [], 0
     for m in metas:
         r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..refs/heads/{m['branch']}",
                 check=False)
@@ -2085,12 +2111,36 @@ def cmd_sessions(a):
         local, shared = dev_urls(m)
         m["dev"] = (local.replace("http://", "") + (" + shared" if shared else "")) if m["container_running"] else "-"
         m["dev_url"], m["shared_url"] = (local, shared) if m["container_running"] else (None, None)
+        last = read_json(run_path(m["last_run"])) if m.get("last_run") else None
+        m["merged"] = m["ahead"] is None and bool(last and last.get("ahead"))
+        m["relevant"] = (m["container_running"] or (m["ahead"] or 0) > 0
+                         or (age_seconds(m["last_used"]) < SESSION_FRESH_DAYS * 86400 and not m["merged"]))
+        if m["relevant"] or show_all:
+            rows.append(m)
+        else:
+            hidden += 1
+    return rows, hidden
+
+
+def hidden_note(hidden, what):
+    if hidden:
+        print(f"({hidden} older {what} hidden; -a shows all)", file=sys.stderr)
+
+
+def cmd_sessions(a):
+    require_root()
+    require_project(a.name)
+    metas, hidden = session_rows(a.name, getattr(a, "all", False))
     if a.json:
         print(json.dumps(metas, indent=2, ensure_ascii=False))
         return
     rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
-    print_table(rows, ["session", "started", "last_used", "runs", "ahead", "state", "dev", "title"])
+    if rows:
+        print_table(rows, ["session", "started", "last_used", "runs", "ahead", "state", "dev", "title"])
+    else:
+        print("No current sessions." if hidden else "No sessions yet.")
+    hidden_note(hidden, "or merged sessions")
 
 
 def choose_session(a, cfg, purpose):
@@ -2116,27 +2166,29 @@ def choose_session(a, cfg, purpose):
     boxes = running_session_boxes(name)
     if len(boxes) == 1:
         return boxes[0]["session"]
-    root = f"{STATE}/{name}/sessions"
-    metas = [read_json(f"{root}/{s}/meta.json") for s in (os.listdir(root) if os.path.isdir(root) else [])]
-    metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
-    if not metas:
-        die(f"{name} has no sessions yet: start one with skyard run {name}, or without an agent: --new")
-    running = {b["session"] for b in boxes}
-    print(f"Which session of {name}?" + (" Several are running." if len(boxes) > 1 else ""))
-    for i, m in enumerate(metas, 1):
-        state = "running" if m["session"] in running else "       "
-        print(f"  {i:>2}) {m['session']}  {state}  {local_time(m['created'])}  {m['title'][:50]}")
-    print("   n) a new session from the base branch, without an agent")
-    try:
-        choice = input("> ").strip().lower()
-    except EOFError:
-        choice = ""
-    if choice == "n":
-        a.new = True
-        return choose_session(a, cfg, purpose)
-    if choice.isdigit() and 1 <= int(choice) <= len(metas):
-        return metas[int(choice) - 1]["session"]
-    die("no session chosen")
+    show_all = False
+    while True:
+        metas, hidden = session_rows(name, show_all)
+        print(f"Which session of {name}?" + (" Several are running." if len(boxes) > 1 else ""))
+        for i, m in enumerate(metas, 1):
+            state = m["state"] if m["state"] != "-" else ""
+            print(f"  {i:>2}) {m['session']}  {state:8}  {local_time(m['created'])}  {m['title'][:50]}")
+        print("   n) a new session from the base branch, without an agent (Enter)")
+        if hidden:
+            print(f"   a) show all ({hidden} older or merged hidden)")
+        try:
+            choice = input("> ").strip().lower()
+        except EOFError:
+            die("no session chosen")
+        if choice in ("", "n"):
+            a.new = True
+            return choose_session(a, cfg, purpose)
+        if choice == "a" and hidden:
+            show_all = True
+            continue
+        if choice.isdigit() and 1 <= int(choice) <= len(metas):
+            return metas[int(choice) - 1]["session"]
+        die("no session chosen")
 
 
 def warn_if_merged(name, session):
@@ -2233,6 +2285,419 @@ def cmd_tidy(a):
                     stop_session_container(name, session)
             finally:
                 os.close(fd)
+
+
+# --- Terminal UI ---------------------------------------------------------------
+# skyard ui (or just `skyard` at a terminal): projects, sessions, runs and apps at a glance,
+# lazygit style. Every action runs the matching skyard command, so the UI adds no behaviour
+# of its own: interactive ones (pi, edit, shell) take over the terminal, the rest show their
+# output.
+
+UI_PANES = ("projects", "sessions", "runs", "apps")
+UI_KEYS = {
+    "projects": [("enter", "sessions"), ("n", "new session (pi)"), ("N", "new by hand")],
+    "sessions": [("enter", "pi"), ("e", "edit"), ("s", "shell"), ("d", "+dev server"), ("n", "new"),
+                 ("S", "share"), ("c", "close"), ("m", "merge"), ("P", "preview"), ("t", "title"),
+                 ("x", "drop"), ("l", "last log")],
+    "runs": [("enter", "log"), ("i", "status"), ("K", "stop")],
+    "apps": [("enter", "logs"), ("R", "redeploy")],
+}
+UI_GLOBAL = [("tab", "pane"), ("a", "all"), ("r", "refresh"), ("q", "quit")]
+
+
+def self_cmd(*args):
+    return [sys.executable, "-I", os.path.realpath(__file__), *args]
+
+
+class SkyardUI:
+    def __init__(self, workstation=None):
+        self.ws = workstation
+        self.focus = 0
+        self.cur = {p: 0 for p in UI_PANES}
+        self.data = {p: [] for p in UI_PANES}
+        self.hidden = {"sessions": 0, "runs": 0}
+        self.show_all = False
+        self.project = None
+        self.status = "Tab switches panes, ? shows all keys."
+        self.loaded = 0.0
+        self.scr = None
+
+    # -- data ------------------------------------------------------------------------
+    def refresh(self):
+        projs = sorted(p for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
+                       if os.path.isdir(f"{PROJECTS_ETC}/{p}"))
+        self.data["projects"] = projs
+        self.clamp("projects")
+        self.project = projs[self.cur["projects"]] if projs else None
+        if self.project:
+            self.data["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all)
+            self.data["runs"], self.hidden["runs"] = run_rows(self.project, self.show_all)
+            self.data["apps"] = app_rows(self.project)[0]
+        else:
+            self.data.update(sessions=[], runs=[], apps=[])
+        for p in UI_PANES:
+            self.clamp(p)
+        self.loaded = time.monotonic()
+
+    def clamp(self, pane):
+        n = len(self.data[pane])
+        self.cur[pane] = max(0, min(self.cur[pane], n - 1)) if n else 0
+
+    def pane(self):
+        return UI_PANES[self.focus]
+
+    def selected(self, pane=None):
+        pane = pane or self.pane()
+        rows = self.data[pane]
+        return rows[self.cur[pane]] if rows else None
+
+    def row_text(self, pane, r):
+        if pane == "projects":
+            return r
+        if pane == "sessions":
+            state = {"open": "open", "detached": "detached"}.get(r["state"], "")
+            ahead = "" if r["ahead"] is None else f"+{r['ahead']}"
+            return f"{r['session']}  {state:8} {ahead:>4}  {local_time(r['created'])}  {r['title']}"
+        if pane == "runs":
+            task = (r.get("task") or r.get("prompt") or "(interactive)").splitlines()[0]
+            return f"{r['run']}  {r['status']:8} {local_time(r['started'])}  {task}"
+        return f"{r['instance']:18} {r['services']:12} {r['runtime']}"
+
+    def details(self):
+        pane, r = self.pane(), self.selected()
+        if r is None:
+            return ["(nothing here)"] if self.project else ["No projects yet: skyard init <name> --from <repo>"]
+        if pane == "projects":
+            cfg = load_config(r)
+            return [f"project   {r}", f"branch    {cfg['branch']}",
+                    f"github    {gh_repo(cfg) or '-'}", f"dev       {cfg['dev_command'] or '(no dev_command)'}",
+                    f"sessions  {len(self.data['sessions'])} current, {self.hidden['sessions']} hidden",
+                    f"apps      {len(self.data['apps'])}"]
+        if pane == "sessions":
+            out = [f"session   {r['session']}   {r['title']}", f"branch    {r['branch']}  "
+                   f"({'-' if r['ahead'] is None else r['ahead']} ahead of {r['base_branch']})",
+                   f"started   {local_time(r['created'])}   last used {local_time(r['last_used'])}",
+                   f"container {r['state']}" + (f"   dev {r['dev_url']}" if r.get("dev_url") else "")
+                   + (f"   shared {r['shared_url']}" if r.get("shared_url") else "")]
+            last = read_json(run_path(r["last_run"])) if r.get("last_run") else None
+            if last:
+                out.append(f"last run  {last['run']} {last['status']}")
+                out += [f"  {l}" for l in (last.get("message") or "").splitlines()[:8]]
+            if r.get("pr"):
+                out.append(f"pr        {r['pr']['url']}")
+            return out
+        if pane == "runs":
+            out = [f"run       {r['run']}  {r['status']}  ({r.get('kind', 'run')}, session {r.get('session')})",
+                   f"started   {local_time(r['started'])}   ended {local_time(r['ended']) if r.get('ended') else '-'}"]
+            if r.get("url"):
+                out.append(f"url       {r['url']}")
+            text = r.get("task") or r.get("prompt") or ""
+            out += [f"task      {l}" for l in text.splitlines()[:3]]
+            out += [f"  {l}" for l in (r.get("message") or "").splitlines()[:10]]
+            return out
+        return [f"app       {r['instance']}   {r['url']}", f"commit    {r['commit']}   updated {r['updated']}",
+                f"services  {r['services']}   runtime {r['runtime']}"]
+
+    # -- actions ------------------------------------------------------------------------
+    def ws_args(self):
+        return ["--workstation", self.ws] if self.ws else []
+
+    def interactive(self, *args):
+        """Hand the terminal to a skyard command (pi, edit, shell), then come back."""
+        import curses
+        curses.def_prog_mode()
+        curses.endwin()
+        rc = subprocess.run(self_cmd(*args)).returncode
+        if rc not in (0, None):
+            try:
+                input(f"\nskyard {args[0]} ended with exit code {rc}. Enter returns to the UI. ")
+            except EOFError:
+                pass
+        curses.reset_prog_mode()
+        if self.scr:
+            self.scr.clear()
+        self.refresh()
+
+    def quiet(self, *args, title=None):
+        """Run a skyard command and show what it printed."""
+        r = subprocess.run(self_cmd(*args), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        text = (r.stdout + r.stderr).strip()
+        lines = text.splitlines()
+        if len(lines) > 1 or title:
+            self.pager(lines or ["(no output)"], title or "skyard " + " ".join(args[:3]))
+        else:
+            self.status = text or ("done" if r.returncode == 0 else f"failed ({r.returncode})")
+        self.refresh()
+
+    def confirm(self, question):
+        return self.ask(f"{question} [y/N] ", single=True).lower() == "y"
+
+    def handle(self, key):
+        """One key press. Returns False to quit."""
+        pane, r, p = self.pane(), self.selected(), self.project
+        if key in ("q", "Q"):
+            return False
+        if key in ("\t", "KEY_RIGHT"):
+            self.focus = (self.focus + 1) % len(UI_PANES)
+        elif key in ("KEY_BTAB", "KEY_LEFT"):
+            self.focus = (self.focus - 1) % len(UI_PANES)
+        elif key in ("j", "KEY_DOWN"):
+            self.cur[pane] += 1
+            self.clamp(pane)
+            if pane == "projects":
+                self.refresh()
+        elif key in ("k", "KEY_UP"):
+            self.cur[pane] -= 1
+            self.clamp(pane)
+            if pane == "projects":
+                self.refresh()
+        elif key in ("g", "KEY_HOME"):
+            self.cur[pane] = 0
+        elif key in ("G", "KEY_END"):
+            self.cur[pane] = len(self.data[pane]) - 1
+            self.clamp(pane)
+        elif key == "a":
+            self.show_all = not self.show_all
+            self.status = "Showing all sessions and runs." if self.show_all else "Showing current ones only."
+            self.refresh()
+        elif key == "r":
+            self.refresh()
+            self.status = "Refreshed."
+        elif key == "?":
+            lines = []
+            for pn in UI_PANES:
+                lines.append(pn.capitalize())
+                lines += [f"  {k:6} {d}" for k, d in UI_KEYS[pn]]
+            lines.append("Everywhere")
+            lines += [f"  {k:6} {d}" for k, d in UI_GLOBAL + [("j/k", "move"), ("←/→", "pane"), ("?", "keys")]]
+            self.pager(lines, "Keys")
+        elif not p:
+            self.status = "No project yet."
+        elif pane == "projects":
+            if key in ("\n", "KEY_ENTER"):
+                self.focus = UI_PANES.index("sessions")
+            elif key == "n":
+                self.interactive("run", p, *self.ws_args())
+            elif key == "N":
+                self.interactive("edit", p, "--new", *self.ws_args())
+        elif pane == "sessions":
+            if key == "n":
+                self.interactive("run", p, *self.ws_args())
+            elif r is None:
+                self.status = "No session selected."
+            elif key in ("\n", "KEY_ENTER"):
+                self.interactive("run", p, "-s", r["session"], *self.ws_args())
+            elif key == "e":
+                self.interactive("edit", p, "-s", r["session"], *self.ws_args())
+            elif key == "s":
+                self.interactive("shell", p, "-s", r["session"], *self.ws_args())
+            elif key == "d":
+                self.interactive("shell", p, "-s", r["session"], "--dev-server", *self.ws_args())
+            elif key == "S":
+                if not r["container_running"]:
+                    self.status = "Its session container isn't running."
+                else:
+                    self.quiet("share", p, "off" if r.get("shared") else "on", "-s", r["session"])
+            elif key == "c" and self.confirm(f"Stop the session container of {r['session']}?"):
+                self.quiet("close", p, "-s", r["session"])
+            elif key == "m" and self.confirm(f"Merge {r['branch']}?"):
+                self.quiet("merge", p, r["session"], title="merge")
+            elif key == "P":
+                self.quiet("deploy", p, r["session"])
+            elif key == "t":
+                title = self.ask("New title: ")
+                if title.strip():
+                    self.quiet("title", p, r["session"], title)
+            elif key == "x" and self.confirm(f"Drop session {r['session']}, its workspace and branch?"):
+                self.quiet("drop", p, r["session"])
+            elif key == "l":
+                if r.get("last_run"):
+                    self.quiet("logs", r["last_run"], "-n", "500", title=f"run {r['last_run']}")
+                else:
+                    self.status = "This session has no runs yet."
+        elif pane == "runs" and r is not None:
+            if key in ("\n", "KEY_ENTER"):
+                self.quiet("logs", r["run"], "-n", "500", title=f"run {r['run']}")
+            elif key == "i":
+                self.quiet("status", r["run"], title=f"run {r['run']}")
+            elif key == "K" and r["status"] == "running" and self.confirm(f"Stop run {r['run']}?"):
+                self.quiet("stop", r["run"])
+        elif pane == "apps" and r is not None:
+            if key in ("\n", "KEY_ENTER"):
+                self.quiet("app-logs", p, r["instance"], "-n", "300", title=f"{p} {r['instance']}")
+            elif key == "R" and self.confirm(f"Redeploy {p} {r['instance']}?"):
+                self.quiet("redeploy", p, r["instance"], "--yes")
+        return True
+
+    # -- drawing ------------------------------------------------------------------------
+    def put(self, y, x, text, attr=0, width=None):
+        import curses
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and 0 <= x < w:
+            try:
+                self.scr.addnstr(y, x, text, max(0, min(width or w, w - x)), attr)
+            except curses.error:
+                pass
+
+    def box(self, y, x, h, w, title, focused):
+        import curses
+        attr = (curses.color_pair(1) | curses.A_BOLD) if focused else 0
+        self.put(y, x, "┌" + "─" * (w - 2) + "┐", attr)
+        for i in range(1, h - 1):
+            self.put(y + i, x, "│", attr)
+            self.put(y + i, x + w - 1, "│", attr)
+        self.put(y + h - 1, x, "└" + "─" * (w - 2) + "┘", attr)
+        self.put(y, x + 2, f" {title} ", attr)
+
+    def list_pane(self, pane, y, x, h, w, title):
+        import curses
+        focused = self.pane() == pane
+        rows = self.data[pane]
+        more = self.hidden.get(pane)
+        self.box(y, x, h, w, title + (f" ({more} hidden)" if more and not self.show_all else ""), focused)
+        inner = h - 2
+        if inner <= 0:
+            return
+        start = max(0, self.cur[pane] - inner + 1)
+        for i, r in enumerate(rows[start:start + inner]):
+            idx = start + i
+            attr = 0
+            if idx == self.cur[pane]:
+                attr = curses.A_REVERSE if focused else curses.A_BOLD
+            text = self.row_text(pane, r)
+            if pane in ("sessions", "runs"):
+                state = r.get("state") if pane == "sessions" else r.get("status")
+                if state in ("open", "running", "done") and attr == 0:
+                    attr = curses.color_pair(2)
+                elif state in ("failed", "stale", "timeout", "blocked", "detached") and attr == 0:
+                    attr = curses.color_pair(3 if state != "detached" else 4)
+            self.put(y + 1 + i, x + 1, text.ljust(w - 2), attr, w - 2)
+        if not rows:
+            self.put(y + 1, x + 2, "(none)", curses.A_DIM, w - 4)
+
+    def draw(self):
+        import curses
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        if h < 12 or w < 60:
+            self.put(0, 0, "The terminal is too small for skyard ui (60x12 at least).")
+            self.scr.refresh()
+            return
+        body = h - 2
+        lw = max(22, w // 4)
+        rw = w - lw
+        top = body // 2
+        self.list_pane("projects", 0, 0, top, lw, "Projects")
+        self.list_pane("apps", top, 0, body - top, lw, "Apps")
+        sh = max(5, body * 2 // 5)
+        rh = max(4, body // 4)
+        self.list_pane("sessions", 0, lw, sh, rw, f"Sessions: {self.project or '-'}")
+        self.list_pane("runs", sh, lw, rh, rw, "Runs")
+        dy, dh = sh + rh, body - sh - rh
+        self.box(dy, lw, dh, rw, "Details", False)
+        for i, line in enumerate(self.details()[:max(0, dh - 2)]):
+            self.put(dy + 1 + i, lw + 2, line, 0, rw - 4)
+        self.put(h - 2, 0, self.status.ljust(w), curses.color_pair(4), w)
+        keys = UI_KEYS[self.pane()] + UI_GLOBAL
+        self.put(h - 1, 0, "  ".join(f"{k}:{d}" for k, d in keys).ljust(w), curses.A_DIM, w)
+        self.scr.refresh()
+
+    def ask(self, prompt, single=False):
+        import curses
+        h, w = self.scr.getmaxyx()
+        self.put(h - 2, 0, prompt.ljust(w), curses.A_BOLD, w)
+        self.scr.refresh()
+        if single:
+            self.scr.timeout(-1)
+            ch = self.scr.get_wch()
+            self.scr.timeout(1000)
+            return ch if isinstance(ch, str) else ""
+        curses.echo()
+        curses.curs_set(1)
+        self.scr.timeout(-1)
+        try:
+            raw = self.scr.getstr(h - 2, min(len(prompt), w - 1), 200)
+        finally:
+            curses.noecho()
+            curses.curs_set(0)
+            self.scr.timeout(1000)
+        return raw.decode("utf-8", "replace") if raw else ""
+
+    def pager(self, lines, title):
+        import curses
+        top = 0
+        self.scr.timeout(-1)
+        try:
+            while True:
+                self.scr.erase()
+                h, w = self.scr.getmaxyx()
+                self.put(0, 0, f" {title} ".ljust(w), curses.color_pair(1) | curses.A_BOLD, w)
+                view = lines[top:top + h - 2]
+                for i, line in enumerate(view):
+                    self.put(1 + i, 0, line.replace("\t", "    "), 0, w)
+                self.put(h - 1, 0, f" q back  j/k scroll  space/b page  g/G top/end   "
+                         f"{min(top + h - 2, len(lines))}/{len(lines)}".ljust(w), curses.A_DIM, w)
+                self.scr.refresh()
+                ch = self.scr.get_wch()
+                key = ch if isinstance(ch, str) else curses.keyname(ch).decode()
+                page = max(1, h - 3)
+                if key in ("q", "Q", "\x1b"):
+                    break
+                elif key in ("j", "KEY_DOWN"):
+                    top += 1
+                elif key in ("k", "KEY_UP"):
+                    top -= 1
+                elif key in (" ", "KEY_NPAGE"):
+                    top += page
+                elif key in ("b", "KEY_PPAGE"):
+                    top -= page
+                elif key == "g":
+                    top = 0
+                elif key == "G":
+                    top = len(lines) - page
+                top = max(0, min(top, max(0, len(lines) - page)))
+        finally:
+            self.scr.timeout(1000)
+
+    def main(self, scr):
+        import curses
+        self.scr = scr
+        curses.curs_set(0)
+        try:
+            curses.use_default_colors()
+            for i, color in ((1, curses.COLOR_CYAN), (2, curses.COLOR_GREEN), (3, curses.COLOR_RED),
+                             (4, curses.COLOR_YELLOW)):
+                curses.init_pair(i, color, -1)
+        except curses.error:
+            pass
+        scr.keypad(True)
+        scr.timeout(1000)
+        self.refresh()
+        while True:
+            if time.monotonic() - self.loaded > 3:
+                self.refresh()
+            self.draw()
+            try:
+                ch = scr.get_wch()
+            except curses.error:
+                continue   # timeout: refresh and redraw
+            key = ch if isinstance(ch, str) else curses.keyname(ch).decode()
+            if key == "KEY_RESIZE":
+                continue
+            try:
+                if not self.handle(key):
+                    break
+            except SystemExit:
+                self.refresh()
+
+
+def cmd_ui(a):
+    require_root()
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("skyard ui needs a terminal")
+    import curses
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(SkyardUI(getattr(a, "workstation", None)).main)
 
 
 def cmd_share(a):
@@ -4398,13 +4863,11 @@ def runtime_outdated(actual, configured):
     return actual not in ("-", "?", configured)
 
 
-def cmd_apps(a):
-    require_root()
-    if a.name:
-        require_project(a.name)
+def app_rows(name=None, raw_runtime=False):
+    """Deployed apps as table rows, and whether any runs with an outdated runtime."""
     states = container_states()
     rows, outdated = [], False
-    for st, actual, configured in app_runtimes(all_instances(a.name)):
+    for st, actual, configured in app_runtimes(all_instances(name)):
         cont = st.get("containers", {})
         running = sum(1 for c in cont.values() if states.get(c) == "running")
         stale = runtime_outdated(actual, configured)
@@ -4412,9 +4875,17 @@ def cmd_apps(a):
         rows.append({"project": st["project"], "instance": st["instance"],
                      "url": f"https://{st['domain']}" if st.get("domain") else "-",
                      "commit": st["commit"][:10], "services": f"{running}/{len(cont)} running" if cont else "static",
-                     "runtime": f"{actual} -> {configured}" if stale and not a.json else actual,
+                     "runtime": f"{actual} -> {configured}" if stale and not raw_runtime else actual,
                      "runtime_configured": configured,
                      "updated": st["updated"][:16].replace("T", " ")})
+    return rows, outdated
+
+
+def cmd_apps(a):
+    require_root()
+    if a.name:
+        require_project(a.name)
+    rows, outdated = app_rows(a.name, raw_runtime=a.json)
     if a.json:
         print(json.dumps(rows, indent=2))
         return
@@ -5637,6 +6108,8 @@ def cmd_completion(a):
 def main():
     # Called as a normal user: re-run through sudo, with the exact path the
     # sudoers rule names (e.g. "cb ALL=(root) NOPASSWD: /opt/skyard/bin/skyard").
+    if len(sys.argv) == 1 and sys.stdin.isatty() and sys.stdout.isatty():
+        sys.argv.append("ui")   # skyard alone at a terminal: the UI
     first = sys.argv[1] if len(sys.argv) > 1 else ""
     if os.geteuid() != 0 and first not in ("-h", "--help", "--version", "completion"):
         # Completion must never stop to ask for a password: -n fails quietly instead.
@@ -5725,6 +6198,10 @@ def build_parser():
         s.add_argument("--workstation", help=argparse.SUPPRESS)
         s.set_defaults(fn=cmd_edit if kind == "edit" else cmd_shell)
 
+    s = sub.add_parser("ui", help="a terminal UI: projects, sessions, runs and apps (also: skyard alone)")
+    s.add_argument("--workstation", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_ui)
+
     s = sub.add_parser("close", help="stop a session container left running in tmux")
     s.add_argument("name")
     s.add_argument("-s", "--session", help="the session (needed when several are running)")
@@ -5741,7 +6218,7 @@ def build_parser():
 
     s = sub.add_parser("runs", help="list recent runs")
     s.add_argument("name", nargs="?")
-    s.add_argument("-a", "--all", action="store_true", help="show all, not just the last 20")
+    s.add_argument("-a", "--all", action="store_true", help="all runs, not just running and recent ones")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_runs)
 
@@ -5754,8 +6231,9 @@ def build_parser():
     s.add_argument("run")
     s.set_defaults(fn=cmd_stop)
 
-    s = sub.add_parser("sessions", help="list a project's sessions")
+    s = sub.add_parser("sessions", help="list a project's current sessions (-a: all)")
     s.add_argument("name")
+    s.add_argument("-a", "--all", action="store_true", help="also old and merged sessions")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sessions)
 
