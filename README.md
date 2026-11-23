@@ -550,6 +550,7 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 | `e` / `E` | | | edit, + dev server | | |
 | `s` / `S` | | | shell, + dev server | stop the run | |
 | `n` / `N` | | new session: pi / by hand | new session: pi / by hand | | |
+| `t` / `T` | | new session with a task | new session with a task / a task for this session | | |
 | `m` | | | merge… (merge, rebase) | | |
 | `c` | | | container… (share on VPN / stop, close) | | |
 | `D` | | deploy… (staging, prod) | preview… (deploy or update, remove) | | deploy… (again, redeploy, roll back, remove preview) |
@@ -560,6 +561,11 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 
 Merge, drop, close, stop, rename, rollback, redeploy and removing a preview ask first. The mouse
 works too: click a row or a panel, scroll with the wheel.
+
+**Tasks (`t`, `T`)** are headless runs, like `skyard run <p> -p "…"`: you write the task in
+Neovim, as yourself and with your config (the copy the wrapper syncs from your workstation, or
+`~/.config/nvim` on the server). `:wq` sends it, and the run shows up in the Runs panel with its
+live log. Lines starting with `#` are left out; an empty task or `:q!` cancels.
 
 **Through the workstation wrapper,** the UI forwards dev ports, syncs your Neovim config like
 `skyard edit` does, and `o` opens links in your laptop's browser: the wrapper picks them up when
