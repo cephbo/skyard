@@ -6097,7 +6097,8 @@ def cmd_otp_setup(a):
     for _ in range(3):
         code = input("Enter the 6-digit code it shows, to confirm: ").strip()
         step = int(time.time() // 30)
-        if any(hmac.compare_digest(totp(secret, s), code) for s in (step - 1, step, step + 1)):
+        used = next((s for s in (step - 1, step, step + 1) if hmac.compare_digest(totp(secret, s), code)), None)
+        if used is not None:
             break
         print("That code doesn't match. Check the entry and try again.")
     else:
@@ -6106,7 +6107,7 @@ def cmd_otp_setup(a):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     write_json(path, {"secret": secret, "created": now()})
     os.makedirs(APPROVALS_DIR, mode=0o700, exist_ok=True)
-    write_json(otp_state_path(), {"last_step": step + 1, "failures": 0, "locked": False})
+    write_json(otp_state_path(), {"last_step": used, "failures": 0, "locked": False})   # that code is spent
     audit("otp_setup", reset=bool(a.reset))
     print("Authenticator set up. Prod deploys now need a code from it.")
 

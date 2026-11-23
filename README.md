@@ -298,7 +298,10 @@ Keep a console (libvirt or IPMI) at hand the first time. After later edits:
    on-demand TLS, its `ask` URL is `http://<host>:8080/_router/tls-allowed`.
 4. **Logins.** `skyard staging-login` sets the shared login for staging and previews. With
    `skyard auth <project> prod add <user>`, an app gets its own logins.
-5. **Approvals.** `skyard otp-setup` connects your authenticator app. In ntfy:
+5. **Approvals.** `skyard otp-setup` connects your authenticator app (any TOTP app: Aegis, 2FAS,
+   Google Authenticator, 1Password, …). skyard computes the codes itself, with nothing to install;
+   with `qrencode` installed (`pacman -S qrencode`, optional) it shows a QR code to scan, otherwise
+   you type the key it prints into the app. In ntfy:
    - create a user for skyard (e.g. `skyard`), and put its token (`NTFY_TOKEN=…`) into
      `/etc/skyard/secrets/ntfy.env`
    - give that user and your phone's user read and write on the topic `skyard-approvals`, and
