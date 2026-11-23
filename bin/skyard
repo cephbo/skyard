@@ -2470,6 +2470,7 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 UI_OPEN_DIR = f"{STATE}/ui-open"
+MAX_TASK = 100_000
 WS_NAME_RE = re.compile(r"^[a-z0-9-]{1,64}$")
 URL_RE = re.compile(r"^https?://[A-Za-z0-9.:\[\]-]+(/[^\s]*)?$")
 
@@ -2516,14 +2517,36 @@ def ui_act(key, desc, argv=None, how="bg", confirm=None, bar=None, items=None, v
             "items": items or [], "value": value}
 
 
+def ui_tools(p, ws, s=None, bar=True):
+    """The same keys for a session (s) or a new one: i/I interactive pi (+ dev server), p a
+    prompt (headless pi, written in Neovim), e/E edit, s/S shell. Uppercase: + the dev server."""
+    where = ["-s", s] if s else []
+    new = [] if s else ["--new"]
+    what = "" if s else " in a new session"
+    dev = ["--dev-server"]
+    b = (lambda x: x) if bar else (lambda x: None)
+    return [ui_act("i", "interactive pi" + what, ["run", p, *where, *ws], "tty", bar=b("i/I pi")),
+            ui_act("I", "interactive pi + dev server" + what, ["run", p, *where, *dev, *ws], "tty"),
+            ui_act("p", "prompt: headless pi" + what + " (write it in Neovim, :wq sends it)", ["run", p, *where],
+                   "task", bar=b("p prompt")),
+            ui_act("e", "edit (Neovim)" + what, ["edit", p, *where, *new, *ws], "tty", bar=b("e/E edit")),
+            ui_act("E", "edit + dev server" + what, ["edit", p, *where, *new, *dev, *ws], "tty"),
+            ui_act("s", "shell" + what, ["shell", p, *where, *new, *ws], "tty", bar=b("s/S shell")),
+            ui_act("S", "shell + dev server" + what, ["shell", p, *where, *new, *dev, *ws], "tty")]
+
+
+def ui_new_menu(p, ws):
+    items = [dict(a, desc=a["desc"].replace(" in a new session", ""), bar=None) for a in ui_tools(p, ws)]
+    return ui_act("n", "new session", how="menu", bar="n new…", items=items)
+
+
 def ui_actions(ui, pane, r):
     """The actions of a panel for its selected row."""
     p, ws = ui.project, ui.ws_args()
     if not p:
         return []
     if pane == "projects":
-        out = [ui_act("n", "new session with pi", ["run", p, *ws], "tty", bar="n/N new"),
-               ui_act("N", "new session, by hand (editor)", ["edit", p, "--new", *ws], "tty"),
+        out = [*ui_tools(p, ws), ui_new_menu(p, ws),
                ui_act("D", "deploy", how="menu", bar="D deploy…", items=[
                    ui_act("s", "deploy staging (main)", ["deploy", p, "staging"]),
                    ui_act("p", "deploy prod (asks for an approval code)", ["deploy", p, "prod"],
@@ -2536,19 +2559,11 @@ def ui_actions(ui, pane, r):
                 ui_act("y", "copy the project name", how="copy", value=p)]
         return out
     if pane == "sessions":
-        new = [ui_act("n", "new session with pi", ["run", p, *ws], "tty", bar="n/N new"),
-               ui_act("N", "new session, by hand (editor)", ["edit", p, "--new", *ws], "tty")]
         if r is None:
-            return new
+            return [*ui_tools(p, ws), ui_new_menu(p, ws)]
         s = r["session"]
         preview = next((d for d in ui.rows["deployments"] if d["deployment"] == f"preview-{s}"), None)
-        out = [ui_act("p", "pi", ["run", p, "-s", s, *ws], "tty", bar="p/P pi"),
-               ui_act("P", "pi + dev server", ["run", p, "-s", s, "--dev-server", *ws], "tty"),
-               ui_act("e", "edit (Neovim)", ["edit", p, "-s", s, *ws], "tty", bar="e/E edit"),
-               ui_act("E", "edit + dev server", ["edit", p, "-s", s, "--dev-server", *ws], "tty"),
-               ui_act("s", "shell", ["shell", p, "-s", s, *ws], "tty", bar="s/S shell"),
-               ui_act("S", "shell + dev server", ["shell", p, "-s", s, "--dev-server", *ws], "tty"),
-               *new,
+        out = [*ui_tools(p, ws, s), ui_new_menu(p, ws),
                ui_act("m", "merge", how="menu", bar="m merge…", items=[
                    ui_act("m", f"merge into {r['base_branch']}", ["merge", p, s],
                           confirm=f"Merge {r['branch']} into {r['base_branch']}?"),
@@ -2845,6 +2860,10 @@ class SkyardUI:
             if new and new != argv[1] and self.confirm(f"Rename project {argv[1]} to {new}? Its repo, "
                                                        "sessions and deployments are renamed too."):
                 self.run_bg(*argv, new)
+        elif how == "task":
+            text = self.compose_task(argv)
+            if text:
+                self.run_bg(*argv, "-p", text)
         elif how == "open":
             if self.ws and request_open(self.ws, act["value"]):
                 self.note(f"open {act['value']}", "opens in your browser")
@@ -2854,6 +2873,52 @@ class SkyardUI:
             self.copy(act["value"], f"copy {act['value']}")
         else:
             self.run_bg(*argv)
+
+    def compose_task(self, argv):
+        """Write a task in Neovim, as you (your config: the copy from your workstation, or
+        ~/.config/nvim). :wq sends it; lines starting with # are left out; empty or :q! cancels."""
+        import curses
+        user = os.environ.get("SUDO_USER")
+        if not user:
+            self.note("prompt", "needs skyard ui started as your own user", "failed")
+            return None
+        pw = pwd.getpwnam(user)
+        where = (f"session {argv[3]} ({(self.selected('sessions') or {}).get('title', '')})" if "-s" in argv
+                 else "a new session")
+        d = tempfile.mkdtemp(prefix="skyard-task-")
+        path = f"{d}/TASK.md"
+        with open(path, "w") as f:
+            f.write(f"\n\n# The prompt for {where} of {argv[1]}: write it above, then save and quit (:wq).\n"
+                    "# Lines starting with # are left out. An empty prompt, or :q!, cancels.\n")
+        os.chown(d, pw.pw_uid, pw.pw_gid)
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "NVIM", "SUDO_"))}
+        env.update(HOME=pw.pw_dir, USER=user, LOGNAME=user)
+        synced = f"{pw.pw_dir}/.cache/skyard/nvim/{self.ws}" if self.ws else None
+        if synced and os.path.isdir(synced):
+            env.update(XDG_CONFIG_HOME=os.path.dirname(synced), NVIM_APPNAME=self.ws)
+        nvim = shutil.which("nvim") or f"{ensure_editor_tools()}/bin/nvim"
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            subprocess.run(["runuser", "-u", user, "--", nvim, "+1", path], env=env, cwd=d)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # yours, not a link elsewhere
+            with os.fdopen(fd, "rb") as f:
+                raw = f.read(MAX_TASK + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
+            if len(raw) > MAX_TASK:
+                raise OSError(f"the prompt is longer than {MAX_TASK // 1000} kB")
+            text = "\n".join(l for l in raw.decode("utf-8", "replace").splitlines() if not l.startswith("#")).strip()
+        except OSError as e:
+            self.note("prompt", f"no prompt: {e}", "failed")
+            text = ""
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            curses.reset_prog_mode()
+            if self.scr:
+                self.scr.clear()
+        if not text:
+            self.note("prompt", "cancelled (empty prompt)", "failed")
+        return text or None
 
     def note(self, cmd, line, state="ok"):
         """A line in the command log for something the UI did itself."""
@@ -2889,7 +2954,8 @@ class SkyardUI:
 
     def run_bg(self, *args):
         """Queue a skyard command; it runs in the background with its output in the command log."""
-        entry = {"cmd": "skyard " + " ".join(shlex.quote(a) for a in self.shown(args)),
+        shown = [a if len(a) <= 60 else a[:57].replace("\n", " ") + "…" for a in self.shown(args)]
+        entry = {"cmd": "skyard " + " ".join(shlex.quote(a) for a in shown),
                  "lines": [], "state": "queued", "argv": list(args)}
         with self.lock:
             self.cmdlog.append(entry)
@@ -2943,7 +3009,7 @@ class SkyardUI:
             return act["value"]
         if act["how"] == "menu":
             return "…"
-        extra = {"title": " <title>", "rename": " <new name>"}.get(act["how"], "")
+        extra = {"title": " <title>", "rename": " <new name>", "task": " -p <prompt>"}.get(act["how"], "")
         return "skyard " + " ".join(self.shown(act["argv"])) + extra
 
     def menu_lines(self):
@@ -3009,7 +3075,7 @@ class SkyardUI:
             if pick is not None:
                 self.run_action(pick)
         else:
-            key = "p" if key == " " and pane == "sessions" else key
+            key = "i" if key == " " and pane in ("projects", "sessions") else key
             act = next((x for x in self.actions() if x["key"] == key), None)
             if act:
                 self.run_action(act)

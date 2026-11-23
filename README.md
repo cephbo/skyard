@@ -528,7 +528,10 @@ and `]` switch):
 Below that, the command log: actions run in the background, one at a time, with their output,
 a spinner while they run and ✓ or ✗ at the end. pi, the editor and shells take over the terminal
 and return to the UI when you leave them. Every action is the matching skyard command, so the
-UI does nothing the CLI can't. Uppercase means "the same, plus the dev server"; keys marked …
+UI does nothing the CLI can't. The same letters always mean the same tool: `i` interactive pi,
+`p` a prompt (headless pi), `e` edit, `s` shell, and uppercase adds the dev server. In Sessions
+they act on the selected session; `n` and then the letter does it in a new session (`n i`, `n p`),
+and in Projects, where no session is selected, the letters alone start a new one. Keys marked …
 open a menu, whose items have their own letters (`D` then `r` redeploys).
 
 | Key | Everywhere | Projects | Sessions | Runs | Deployments |
@@ -546,11 +549,11 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 | `ctrl+r` | refresh | | | | |
 | `?` | keybindings: local ones with their exact command (enter runs it), and global ones | | | | |
 | `q` | quit | | | | |
-| space / `p`, `P` | | | pi, + dev server | | |
-| `e` / `E` | | | edit, + dev server | | |
-| `s` / `S` | | | shell, + dev server | stop the run | |
-| `n` / `N` | | new session: pi / by hand | new session: pi / by hand | | |
-| `t` / `T` | | new session with a task | new session with a task / a task for this session | | |
+| space / `i`, `I` | | interactive pi, + dev server (new session) | interactive pi, + dev server | | |
+| `p` | | prompt: headless pi (new session) | prompt: headless pi | | |
+| `e` / `E` | | edit, + dev server (new session) | edit, + dev server | | |
+| `s` / `S` | | shell, + dev server (new session) | shell, + dev server | stop the run | |
+| `n` | | new session… (`i I p e E s S`) | new session… (`i I p e E s S`) | | |
 | `m` | | | merge… (merge, rebase) | | |
 | `c` | | | container… (share on VPN / stop, close) | | |
 | `D` | | deploy… (staging, prod) | preview… (deploy or update, remove) | | deploy… (again, redeploy, roll back, remove preview) |
@@ -562,10 +565,10 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 Merge, drop, close, stop, rename, rollback, redeploy and removing a preview ask first. The mouse
 works too: click a row or a panel, scroll with the wheel.
 
-**Tasks (`t`, `T`)** are headless runs, like `skyard run <p> -p "…"`: you write the task in
+**Prompts (`p`)** are headless runs, like `skyard run <p> -p "…"`: you write the prompt in
 Neovim, as yourself and with your config (the copy the wrapper syncs from your workstation, or
 `~/.config/nvim` on the server). `:wq` sends it, and the run shows up in the Runs panel with its
-live log. Lines starting with `#` are left out; an empty task or `:q!` cancels.
+live log. Lines starting with `#` are left out; an empty prompt or `:q!` cancels.
 
 **Through the workstation wrapper,** the UI forwards dev ports, syncs your Neovim config like
 `skyard edit` does, and `o` opens links in your laptop's browser: the wrapper picks them up when
