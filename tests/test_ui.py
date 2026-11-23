@@ -83,8 +83,11 @@ ui.menu = lambda title, acts, lines=None, glob=False: (calls.append(("menu", tit
 ui.handle("2"); print("focus:", ui.pane())
 sel = ui.selected()["session"]
 print("runs follow the session:", [r["run"] for r in ui.data("runs")] == [r["run"] for r in reversed(A.session_runs("app", sel))])
-for k in (" ", "p", "P", "e", "E", "s", "S", "n", "N", "r", "d", "y", "j", "k", "h", "l", "x", "w"):
+ui.compose_task = lambda argv: "Do the thing"
+for k in (" ", "i", "I", "p", "e", "E", "s", "S", "N", "t", "T", "r", "d", "y", "j", "k", "h", "l", "x", "w"):
     ui.handle(k)
+for k in ("i", "I", "p", "e", "E", "s", "S"):
+    picks[:] = [k]; ui.handle("n")
 picks[:] = ["m"]; ui.handle("m")
 picks[:] = ["r"]; ui.handle("m")
 picks[:] = ["d"]; ui.handle("D")
@@ -110,8 +113,30 @@ ui.handle("\x1b"); print("cleared:", len(ui.data("sessions")))
 ui.handle("a"); print("all:", ui.show_all, len(ui.data("sessions")))
 ui.handle("\x12"); print("ctrl+r refreshed:", ui.loaded > 0)
 ui.handle("1"); print("project overview:", ui.main_lines()[0], "| keys:", [a["key"] for a in ui.actions()])
+calls.clear(); ui.handle(" "); ui.handle("p"); print("projects: space and p start new sessions:", calls)
 ui.ask = lambda prompt, value="": "app2"
 ui.handle("r"); print("rename project:", calls[-1])
+import tempfile
+print("--- p: a prompt written in Neovim")
+fake = tempfile.mkdtemp(prefix="fakenvim-"); os.chmod(fake, 0o755)
+open(f"{fake}/nvim", "w").write('#!/bin/sh\nf="$2"; { printf "Fix the login bug\\n\\nand add a test\\n"; cat "$f"; } > "$f.new" && mv "$f.new" "$f"\n')
+os.chmod(f"{fake}/nvim", 0o755); os.environ["PATH"] = fake + ":" + os.environ["PATH"]; os.environ["SUDO_USER"] = "nobody"
+import types
+A.curses_stub = types.SimpleNamespace(def_prog_mode=lambda: None, endwin=lambda: None, reset_prog_mode=lambda: None)
+sys.modules["curses"] = A.curses_stub
+calls.clear(); ui.handle("2")
+real = A.SkyardUI.compose_task
+del ui.compose_task
+print("task text:", repr(real(ui, ["run", "app"])))
+ui.compose_task = lambda argv: "Do the thing"
+ui.handle("p"); picks[:] = ["p"]; ui.handle("n")
+for c in calls: print(" ", c[0], " ".join(c[1:]).replace(ui.selected()["session"], "<sel>"))
+open(f"{fake}/nvim", "w").write('#!/bin/sh\nexit 0\n')
+print("unchanged (:q!) cancels:", real(ui, ["run", "app"]), "|", ui.cmdlog[-1]["lines"])
+open(f"{fake}/nvim", "w").write('#!/bin/sh\nln -sf /etc/shadow "$2.x"; mv -f "$2.x" "$2"\n')
+print("symlink refused:", real(ui, ["run", "app"]), "|", ui.cmdlog[-2]["lines"])
+del sys.modules["curses"]
+
 print("--- deployments: o opens through the workstation wrapper")
 A.UI_OPEN_DIR = f"{R}/ui-open"
 ui.rows["deployments"] = [{"deployment": "staging", "state": "running", "url": "https://staging.app.example", "commit": "abc",
