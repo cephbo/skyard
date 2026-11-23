@@ -91,6 +91,9 @@ picks[:] = ["d"]; ui.handle("D")
 for c in calls:
     print(" ", c[0], " ".join(c[1:]).replace(sel, "<sel>"))
 print("bar:", [a["bar"] for a in ui.actions() if a["bar"]])
+kb = ui.keybindings_rows()
+print("keybindings:", [r[1] for r in kb if r[0] == "head"], "| local:", sum(1 for r in kb if r[0] == "key" and r[4]),
+      "| global:", len(A.UI_GLOBAL), "| a:", next(r[2] for r in kb if r[0] == "key" and r[1] == "a"))
 print("? menu:"); [print("  ", k, "|", d, "|", c.replace(sel, "<sel>")) for k, d, c in ui.menu_lines()]
 calls.clear()
 ui.handle("KEY_DOWN"); print("moved, runs of:", ui.selected("sessions")["session"] != sel)

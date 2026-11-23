@@ -2451,9 +2451,21 @@ def stop_expired_containers():
 UI_PANES = ("projects", "sessions", "runs", "deployments")
 UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Log"),
            "runs": ("Log",), "deployments": ("Logs", "Last deploy", "Info")}
-UI_GLOBAL = [("↑/↓", "move, scroll"), ("←/→ tab", "panel"), ("1-4", "jump to panel"), ("enter", "main view"),
-             ("esc", "back"), ("[ ]", "tab"), ("+", "maximise"), ("/", "filter"), ("a", "all/unfinished"),
-             ("ctrl+r", "refresh"), ("?", "menu"), ("q", "quit")]
+UI_GLOBAL = [("↑ / ↓", "move up / down (scroll in the main view)"),
+             ("← / →", "previous / next panel (also leaves the main view)"),
+             ("tab / shift-tab", "next / previous panel"),
+             ("PgUp / PgDn", "a page up / down"),
+             ("Home / End", "first / last item"),
+             ("1-4", "jump to a panel"),
+             ("enter", "into the main view"),
+             ("esc", "back: leave the main view, clear the filter, end maximise"),
+             ("[ / ]", "previous / next tab of the main view"),
+             ("+", "maximise the main view"),
+             ("/", "filter the panel"),
+             ("a", "show all items (also merged and older ones) / only unfinished ones"),
+             ("ctrl+r", "refresh"),
+             ("?", "this list of keybindings"),
+             ("q", "quit")]
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
@@ -2540,7 +2552,7 @@ def ui_actions(ui, pane, r):
                ui_act("m", "merge", how="menu", bar="m merge…", items=[
                    ui_act("m", f"merge into {r['base_branch']}", ["merge", p, s],
                           confirm=f"Merge {r['branch']} into {r['base_branch']}?"),
-                   ui_act("r", "rebase: the agent brings the branch up to date and resolves conflicts",
+                   ui_act("r", "rebase onto main (the agent resolves conflicts)",
                           ["rebase", p, s])])]
         if r["container_running"]:
             out.append(ui_act("c", "container", how="menu", bar="c container…", items=[
@@ -2850,10 +2862,8 @@ class SkyardUI:
             del self.cmdlog[:-50]
 
     def copy(self, text, cmd):
-        """To the clipboard of the terminal you sit at (OSC 52; through tmux too, if it allows)."""
+        """To the clipboard of the terminal you sit at (OSC 52; in tmux: set -g set-clipboard on)."""
         seq = "\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\a"
-        if os.environ.get("TMUX"):
-            seq = "\x1bPtmux;" + seq.replace("\x1b", "\x1b\x1b") + "\x1b\\"
         try:
             with open("/dev/tty", "w") as tty:
                 tty.write(seq)
@@ -2995,7 +3005,7 @@ class SkyardUI:
                 self.views.clear()
             self.refresh()
         elif key == "?":
-            pick = self.menu(f"{pane.capitalize()}: all keys", self.flat_actions(), self.menu_lines(), glob=True)
+            pick = self.keybindings()
             if pick is not None:
                 self.run_action(pick)
         else:
@@ -3216,24 +3226,27 @@ class SkyardUI:
         finally:
             curses.curs_set(0)
 
-    def menu(self, title, acts, lines=None, glob=False):
+    def menu(self, title, acts):
         """A menu popup: pick with ↑/↓ and enter, or press an item's key. Returns the action."""
         import curses
-        lines = lines or [(a["key"], a["desc"], self.command_text(a)) for a in acts]
+        lines = [(a["key"], a["desc"], self.command_text(a)) for a in acts]
         sel = 0
         while True:
             self.draw()
             kw = max([len(k) for k, _, _ in lines] + [3])
             dw = max([len(d) for _, d, _ in lines] + [10])
             text = [f"{k:{kw}}  {d:{dw}}  {c}" for k, d, c in lines] or ["(nothing to do here)"]
-            if glob:
-                text += ["", "everywhere"] + [f"  {k:8} {d}" for k, d in UI_GLOBAL]
             y, x, h, w = self.popup(title, text)
-            if lines:
-                self.put(y + sel, x - 1, (" " + text[sel]).ljust(w + 1), curses.color_pair(5) | curses.A_BOLD, w + 1)
+            for i, (k, d, c) in enumerate(lines[:h]):
+                hl = curses.color_pair(5) | curses.A_BOLD if i == sel else 0
+                if hl:
+                    self.put(y + i, x - 1, " " * (w + 1), hl, w + 1)
+                self.put(y + i, x, k, hl or (curses.color_pair(1) | curses.A_BOLD), w)
+                self.put(y + i, x + kw + 2, d, hl, w - kw - 2)
+                self.put(y + i, x + kw + dw + 4, c, hl or curses.A_DIM, max(0, w - kw - dw - 4))
             self.scr.refresh()
             k = self.getkey()
-            if k in ("\x1b", "q", "?"):
+            if k in ("\x1b", "q"):
                 return None
             if k == "KEY_DOWN" and acts:
                 sel = (sel + 1) % len(acts)
@@ -3241,10 +3254,62 @@ class SkyardUI:
                 sel = (sel - 1) % len(acts)
             elif k in ("\n", "KEY_ENTER") and acts:
                 return acts[sel]
-            elif not glob:
+            else:
                 hit = next((a for a in acts if a["key"] == k), None)
                 if hit:
                     return hit
+
+    def keybindings_rows(self):
+        """The ? dialog as rows: ("head", text) | ("key", key, description, command, action or None)."""
+        name = {"projects": "Projects", "sessions": "Sessions", "runs": "Runs", "deployments": "Deployments"}[self.pane()]
+        rows = [("head", f"Local ({name})")]
+        local = list(zip(self.menu_lines(), self.flat_actions()))
+        rows += [("key", k, d, c, act) for (k, d, c), act in local] or [("key", "", "(nothing to do here)", "", None)]
+        rows += [("blank",), ("head", "Global")]
+        rows += [("key", k, d, "", None) for k, d in UI_GLOBAL]
+        return rows
+
+    def keybindings(self):
+        """The ? dialog: local keys (with the exact command) and global ones, in aligned columns.
+        ↑/↓ choose a local key, enter runs it."""
+        import curses
+        rows = self.keybindings_rows()
+        keys = [r for r in rows if r[0] == "key"]
+        kw = max(len(r[1]) for r in keys)
+        dw = max(len(r[2]) for r in keys)
+        pickable = [i for i, r in enumerate(rows) if r[0] == "key" and r[4] is not None]
+        sel, top = 0, 0
+        while True:
+            self.draw()
+            text = [(f"{r[1]:{kw}}  {r[2]:{dw}}  {r[3]}" if r[0] == "key" else r[1] if r[0] == "head" else "")
+                    for r in rows]
+            y, x, h, w = self.popup("Keybindings", text)
+            cur = pickable[sel] if pickable else -1
+            if cur >= 0:
+                top = min(max(top, cur - h + 1), cur)
+            top = max(0, min(top, len(rows) - h))
+            for j, r in enumerate(rows[top:top + h]):
+                i = top + j
+                if r[0] == "head":
+                    self.put(y + j, x, r[1], curses.color_pair(2) | curses.A_BOLD, w)
+                elif r[0] == "key":
+                    hl = curses.color_pair(5) | curses.A_BOLD if i == cur else 0
+                    if hl:
+                        self.put(y + j, x - 1, " " * (w + 1), hl, w + 1)
+                    self.put(y + j, x, r[1], hl or (curses.color_pair(1) | curses.A_BOLD), w)
+                    self.put(y + j, x + kw + 2, r[2], hl, max(0, w - kw - 2))
+                    if r[3]:
+                        self.put(y + j, x + kw + dw + 4, r[3], hl or curses.A_DIM, max(0, w - kw - dw - 4))
+            self.scr.refresh()
+            k = self.getkey()
+            if k in ("\x1b", "q", "?"):
+                return None
+            if k == "KEY_DOWN" and pickable:
+                sel = (sel + 1) % len(pickable)
+            elif k == "KEY_UP" and pickable:
+                sel = (sel - 1) % len(pickable)
+            elif k in ("\n", "KEY_ENTER") and pickable:
+                return rows[cur][4]
 
     def mouse(self):
         import curses
