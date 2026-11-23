@@ -544,7 +544,7 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 | `/` | filter the panel | | | | |
 | `a` | all ⇄ unfinished | | | | |
 | `ctrl+r` | refresh | | | | |
-| `?` | every key with its exact command; enter runs it | | | | |
+| `?` | keybindings: local ones with their exact command (enter runs it), and global ones | | | | |
 | `q` | quit | | | | |
 | space / `p`, `P` | | | pi, + dev server | | |
 | `e` / `E` | | | edit, + dev server | | |
@@ -564,7 +564,9 @@ works too: click a row or a panel, scroll with the wheel.
 **Through the workstation wrapper,** the UI forwards dev ports, syncs your Neovim config like
 `skyard edit` does, and `o` opens links in your laptop's browser: the wrapper picks them up when
 it next asks the server for dev ports, within about two seconds. Without the wrapper (plain ssh),
-`o` and `y` copy to your clipboard through the terminal (OSC 52; in tmux, `set -g set-clipboard on`).
+`o` and `y` copy to your clipboard through the terminal (OSC 52). Most terminals allow that
+(kitty, WezTerm, Alacritty, foot, Ghostty; iTerm2 after enabling it); GNOME Terminal doesn't. If
+you run tmux on your laptop, add `set -g set-clipboard on` to `~/.tmux.conf` there.
 
 ## Session titles
 
