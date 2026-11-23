@@ -1,0 +1,186 @@
+' skyard architecture (PlantUML)
+' Render: plantuml -tsvg docs/architecture.puml   (one image per @startuml block)
+' Solid arrows: commands and traffic. Dashed arrows: notifications.
+
+@startuml skyard-system
+title skyard: system architecture
+left to right direction
+skinparam shadowing false
+skinparam defaultFontName sans-serif
+skinparam componentStyle rectangle
+skinparam rectangle {
+  RoundCorner 8
+}
+skinparam node {
+  BackgroundColor #F7F7F7
+}
+
+actor "You\n(workstation)" as you
+actor "You\n(phone: Telegram,\nntfy, authenticator)" as phone
+actor "App users\n(browser)" as users
+
+cloud "Edge proxy\n(separate machine,\nTLS termination)" as edge
+cloud "Model API\n(OpenRouter)" as model
+cloud "GitHub\n(repos, PRs)" as github
+
+node "Your workstation" {
+  component "workstation/skyard\nwrapper (SSH mux,\nport forwards)" as wrapper #White
+}
+
+node "skyard host (Arch Linux + Docker)" as host {
+
+  rectangle "Hermes container\n(Telegram agent)\nnet br-hermes" as hermes #FFF4E0 {
+    component "hermes/skyard\nwrapper + SKILL.md" as hwrap
+  }
+
+  component "skyard-gate\n(forced SSH command,\nallowlist)" as gate #FFE8E8
+  component "skyard CLI\n(Python, root via sudo,\nall state)" as cli #DDEEFF
+  component "ntfy\n(topic skyard-approvals)" as ntfy
+
+  database "/srv/skyard\ngit (bare repos) · workspaces\nreleases · cache · backups" as srv
+  database "/etc/skyard\nskyard.toml · projects/ · secrets/" as etc
+  database "/var/lib/skyard\nruns · sessions · instances · approvals\n\n/var/log/skyard/audit.jsonl" as varlib
+
+  component "Router\nCaddy :8080\n(one site file per app)" as router #E8F5E8
+
+  rectangle "systemd units" as units {
+    component "skyard-approvals.service\n(approvals-listen)" as sApprove
+    component "skyard-autodeploy.timer\n(staging on new main)" as sAuto
+    component "skyard-firewall.service\n(sbin/firewall, iptables)" as sFw
+    component "host-firewall.service\n(nftables host.nft)" as sHostFw
+  }
+
+  rectangle "skyard-net (br-skyard): internet only, gVisor runsc" as agentnet #F3EEFF {
+    component "Agent containers\none per session\nbranch agent/<session>" as agent
+    component "Build containers\n(throwaway, deploy.toml)" as build
+    component "Bundle container\n(no network,\ngit bundle checks)" as bundle
+  }
+
+  rectangle "App networks 10.234.0.0/16, gVisor runsc" as appnet #EEF8EE {
+    component "App containers\npreview · staging · prod\nread-only, 127.0.0.1 ports" as apps
+  }
+}
+
+you --> wrapper : runs locally
+wrapper --> cli : SSH via VPN
+phone <--> hermes : Telegram
+hwrap --> gate : SSH (forced command)
+gate --> cli : sudo, allowed\ncommands only
+
+cli ..> hermes : signed webhooks\n(runs, deploys, approvals)
+cli ..> ntfy : approval request
+phone <..> ntfy : push / reply with code
+ntfy ..> sApprove : replies
+sApprove --> cli
+sAuto --> cli : autodeploy
+sFw ..> agentnet : isolation rules
+sFw ..> appnet : isolation rules
+
+cli -- srv
+cli -- etc
+cli -- varlib
+
+cli --> agent : start sessions,\nmount workspace
+cli --> bundle : pack + verify\nnew commits
+cli --> build : build releases
+cli --> apps : start, health check,\nswitch
+cli --> router : write site file,\nreload
+cli --> github : push branches,\nPRs, merge
+
+agent --> model : prompts
+build --> srv : release output
+
+users --> edge : HTTPS
+edge --> router : HTTP :8080\n(+ tls-allowed ask)
+router --> apps : proxy to\n127.0.0.1 ports
+router --> srv : static files\nfrom releases (ro)
+@enduml
+
+
+@startuml skyard-cli-modules
+title skyard CLI (bin/skyard): internal modules
+skinparam shadowing false
+skinparam defaultFontName sans-serif
+skinparam packageStyle rectangle
+
+package "Entry" {
+  [CLI / argparse\n+ shell completion] as entry
+}
+
+package "Commands" {
+  [projects\nsetup · init · projects] as cProj
+  [runs & sessions\nrun · runs · status · stop\nsessions · edit · shell · share · wait] as cRuns
+  [branches\nbranches · diff · merge · rebase\nrevert · drop · deploy-setup] as cBr
+  [lifecycle\nrm · rename · log(s) · sync · prune\naudit · config · doctor · notify-test] as cLife
+  [deploy\ndeploy · redeploy · rollback · undeploy\napps · app-logs · env · staging-login\nrouter-sync · autodeploy] as cDep
+  [approvals & auth\nrequest · approve · reject · requests\napprovals-listen · otp-setup · auth] as cAppr
+}
+
+package "Core" {
+  [Paths & config\n(skyard.toml, project.toml)] as cfg
+  [Docker helpers\n(runtime runsc/runc, labels)] as docker
+  [Session containers\n& editor tools] as sesc
+  [Sessions & titles] as sess
+  [Runs\n(bundles, import to bare repo)] as runs
+  [GitHub\n(push, PR, merge)] as gh
+  [Notifications\n(signed webhooks, ntfy)] as notify
+  [Audit log] as audit
+}
+
+package "Deploy engine" {
+  [Manifest\n(deploy.toml)] as manifest
+  [Environment files\n(env, inherit)] as envf
+  [Build\n(build containers -> releases)] as dbuild
+  [Instances\n(per env state)] as inst
+  [Containers\n(start, health, switch)] as dcont
+  [Router\n(Caddy site files)] as drouter
+  [Jobs\n(locking, backups)] as jobs
+}
+
+package "Security" {
+  [OTP\n(TOTP secret, codes)] as otp
+  [Approval queue\n(one active request)] as queue
+  [Per-project logins] as logins
+}
+
+entry --> cProj
+entry --> cRuns
+entry --> cBr
+entry --> cLife
+entry --> cDep
+entry --> cAppr
+
+cRuns --> sess
+cRuns --> sesc
+cRuns --> runs
+runs --> docker
+runs --> gh
+runs --> notify
+cBr --> gh
+cBr --> runs
+cProj --> gh
+cProj --> cfg
+
+cDep --> jobs
+jobs --> manifest
+jobs --> dbuild
+jobs --> dcont
+jobs --> drouter
+jobs --> inst
+dcont --> envf
+dbuild --> docker
+dcont --> docker
+cDep --> notify
+
+cAppr --> queue
+queue --> otp
+queue --> notify
+queue ..> cDep : runs approved\nprod deploy
+queue ..> cProj : runs approved\nhost command
+cDep --> logins
+
+cProj --> audit
+cRuns --> audit
+cDep --> audit
+cAppr --> audit
+@enduml
