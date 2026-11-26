@@ -38,7 +38,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.26.1"
+VERSION = "0.26.2"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -4988,6 +4988,8 @@ def cmd_drop(a):
     if os.path.lexists(ws_dir(a.name, a.session)):
         remove_path(ws_dir(a.name, a.session))
     shutil.rmtree(sess_dir(a.name, a.session))
+    for old in session_runs(a.name, a.session, deploys=True):   # like prune: no records of a gone session
+        delete_run_files(old["run"])
     os.close(fd)
     audit("drop", project=a.name, session=a.session, branch_tip=r.stdout.strip() or None)
     print(f"Dropped session {a.session} and its branch.")
@@ -5033,7 +5035,7 @@ def run_is_stale(rec):
         os.close(fd)
         return read_json(run_path(rec["run"]), {}).get("status") == "running"
     if not os.path.isdir(sess_dir(rec["project"], rec["session"])):
-        return False
+        return True    # its session is gone (dropped or removed): nothing can be running
     fd = lock_session(rec["project"], rec["session"])
     if fd is None:
         return False
@@ -5347,7 +5349,7 @@ def prune_runs(names, dry, days=RUNS_KEEP_DAYS):
     for name in names:
         sessions = set(all_session_ids(name))
         for r in project_runs(name):
-            if r["status"] == "running":
+            if r["status"] == "running" and not run_is_stale(r):
                 continue
             gone = (r.get("kind") not in ("deploy", "review") and r.get("session")
                     and r["session"] not in sessions)
