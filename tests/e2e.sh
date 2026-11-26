@@ -105,6 +105,11 @@ echo '<h1>skyard e2e v1</h1>' > "$seed/index.html"
 git -C "$seed" init -q -b main
 git -C "$seed" -c user.name=e2e -c user.email=e2e@localhost add -A
 git -C "$seed" -c user.name=e2e -c user.email=e2e@localhost commit -qm "v1"
+# init clones as the user who ran sudo (their keys): give them the seed repo.
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    chmod 711 "$WORK"
+    chown -R "$SUDO_USER:" "$seed"
+fi
 "$SK" init "$P" --from "$seed"
 "$SK" config "$P" set review true
 "$SK" config "$P" set egress allowlist
