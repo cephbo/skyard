@@ -10,9 +10,12 @@ Read README.md first: it explains the components, data flows and network limits.
   don't add options that chain commands (a `--then-run` was tried and rejected).
 - Commit in small, sensible steps. Bump `VERSION` in `lib/skyard/core.py` with every CLI change,
   and add the change to `CHANGELOG.md`.
-- Run `tests/run.sh` before committing (scenario scripts with a fake docker, no root needed;
-  read their output in `tests/out/`, since a pass only means nothing crashed). Use
-  `shellcheck -S warning` on shell scripts.
+- Run `tests/run.sh` and `tests/check.sh` before committing. run.sh: scenario scripts with a
+  fake docker, no root needed; read their output in `tests/out/`, since a pass only means
+  nothing crashed. check.sh: ruff, pyright (basic) and ShellCheck; keep it at zero findings,
+  and add type hints where pyright can't infer a type (`die()` is `NoReturn`).
+- Changes to containers, networking, the firewall, the proxies or deploys: ask the owner to run
+  `sudo tests/e2e.sh` on the host, since the fake docker can't show those.
 - Instructions for the owner: compose, never `docker run`; zsh; as root on the host.
 
 ## Invariants: don't break these
@@ -149,6 +152,16 @@ Read README.md first: it explains the components, data flows and network limits.
     `gvisor-bin/` sidecars that `runsc` needs. `update.sh` treats the PKGBUILD as a template;
     `install.sh` builds it. `skyard doctor` checks the runtime and the sidecars.
 - **Dropped:** `ControlMaster` lives only in the workstation wrapper, not globally.
+
+## Releases
+
+- Every CLI change bumps `VERSION` in `lib/skyard/core.py`: patch for fixes, minor for features
+  or breaking changes. Commit subject `skyard X.Y.Z: what changed`.
+- `CHANGELOG.md` gets an entry at the top, in the same words as the commit. Breaking changes go
+  under **Breaking** with what to do; there are no aliases for old names.
+- A breaking change that needs anything on existing hosts (a renamed setting, a replaced
+  container) ships with a migration in `migrations/`, so `update.sh` is all the owner runs.
+- Tag the release commit: `git tag -a vX.Y.Z -m "skyard X.Y.Z"` (the owner pushes tags).
 
 ## Checklists
 

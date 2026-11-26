@@ -222,7 +222,7 @@ class SkyardUI:
         self.views = {}          # main view key -> (time loaded, lines)
         self.loading = {}        # main view key -> since when it is being loaded
         self.view_wanted = None
-        self.cmdlog = []         # {"cmd", "lines", "state": queued|running|ok|failed}
+        self.cmdlog: list[dict[str, Any]] = []       # {"cmd", "lines", "state": queued|running|ok|failed}
         self.jobs = []
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -908,7 +908,7 @@ class SkyardUI:
     def keybindings_rows(self):
         """The ? dialog as rows: ("head", text) | ("key", key, description, command, action or None)."""
         name = {"projects": "Projects", "sessions": "Sessions", "runs": "Runs", "deployments": "Deployments"}[self.pane()]
-        rows = [("head", f"Local ({name})")]
+        rows: list[tuple[Any, ...]] = [("head", f"Local ({name})")]
         local = list(zip(self.menu_lines(), self.flat_actions()))
         rows += [("key", k, d, c, act) for (k, d, c), act in local] or [("key", "", "(nothing to do here)", "", None)]
         rows += [("blank",), ("head", "Global")]
