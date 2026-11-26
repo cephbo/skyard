@@ -2961,6 +2961,16 @@ def take_open_requests(ws):
     return [l for l in lines if URL_RE.match(l)]
 
 
+def scroll_position(top, page, total):
+    """Like a pager's: which lines are shown, of how many, and how far down (the last shown
+    line as a share of all): "41-80/230 35%". "All" if everything fits."""
+    if total <= page:
+        return f"{total} line{'s' if total != 1 else ''} · All"
+    bottom = min(total, top + page)
+    pct = 100 if bottom >= total else bottom * 100 // total
+    return f"{top + 1}-{bottom}/{total} {'Top' if top == 0 else 'Bot' if bottom >= total else f'{pct}%'}"
+
+
 def drain_terminal_input(wait=0.15):
     """Neovim and pi ask the terminal things (its name, colours, keyboard modes). Answers that
     arrive after they quit would reach the UI as key presses: the "i" in a terminal's name
@@ -3617,8 +3627,6 @@ class SkyardUI:
         tabs = UI_TABS[pane]
         cur = tabs[self.tab[pane] % len(tabs)]
         title = " ".join(f"[{t}]" if t == cur else t for t in tabs) if len(tabs) > 1 else cur
-        self.box(y, x, h, w, {"projects": "Project", "sessions": "Session", "runs": "Run", "deployments": "Deployment"}[pane]
-                 + " — " + title, self.in_main or self.maximised, "[ ] tabs" if len(tabs) > 1 else "")
         lines = self.main_lines()
         self.main_h = h - 2
         page = max(1, h - 2)
@@ -3626,6 +3634,11 @@ class SkyardUI:
         top = self.scroll.get(vk)
         if top is None:
             top = max(0, len(lines) - page) if self.follows(vk) else 0
+        top = max(0, min(top, max(0, len(lines) - page)))
+        full = {"projects": "Project", "sessions": "Session", "runs": "Run", "deployments": "Deployment"}[pane] + " — " + title
+        pos = scroll_position(top, page, len(lines))
+        right = f"[ ] tabs · {pos}" if len(tabs) > 1 and len(full) + len(pos) + 20 < w else pos
+        self.box(y, x, h, w, full, self.in_main or self.maximised, right)
         diff = vk[2] == "Diff"
         chat = vk[2] in ("Conversation", "Log") and vk[0] in ("sessions", "runs")
         for j, line in enumerate(lines[top:top + page]):
