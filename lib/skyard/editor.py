@@ -97,7 +97,7 @@ def ensure_editor_tools():
             if hashlib.sha256(data).hexdigest() != spec["sha256"]:
                 raise DeployError(f"{tool}: checksum mismatch for {spec['url']}")
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-                kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+                kw: dict[str, Any] = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
                 tf.extractall(f"{new}/{tool}", **kw)
         os.symlink("../nvim/nvim-linux-x86_64/bin/nvim", f"{new}/bin/nvim")
         os.symlink("../lazygit/lazygit", f"{new}/bin/lazygit")
@@ -199,7 +199,7 @@ def write_editor_env(edir, cfg, box):
     lines = [f"export SKYARD_DEV_URL={shlex.quote(dev_urls(require_session(box['project'], box['session']))[0] or '')}"]
     if name:
         for k in ("AUTHOR", "COMMITTER"):
-            lines.append(f"export GIT_{k}_NAME={shlex.quote(name)} GIT_{k}_EMAIL={shlex.quote(email)}")
+            lines.append(f"export GIT_{k}_NAME={shlex.quote(name)} GIT_{k}_EMAIL={shlex.quote(email or '')}")
     path = f"{edir}/env"
     if os.path.lexists(path):
         remove_path(path)

@@ -32,10 +32,11 @@ import tempfile
 import threading
 import time
 import tomllib
+from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
-VERSION = "0.28.0"
+VERSION = "0.29.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -316,7 +317,7 @@ REBASE_PROMPT = (
 
 # --- Small helpers -----------------------------------------------------------
 
-def die(msg, code=1):
+def die(msg, code=1) -> NoReturn:
     print(f"skyard: {msg}", file=sys.stderr)
     sys.exit(code)
 

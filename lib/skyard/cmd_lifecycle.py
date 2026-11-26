@@ -122,7 +122,7 @@ def cmd_rm(a):
         print(f"A mirror of the repo is saved to {a.backup} first.")
     else:
         print("No backup will be made (use --backup <path>). The audit log is kept.")
-    confirm(f"Type the project name to confirm: ", a.name, a.yes)
+    confirm("Type the project name to confirm: ", a.name, a.yes)
 
     if a.backup:
         dest = os.path.abspath(a.backup)
@@ -202,7 +202,7 @@ def cmd_rename(a):
         print(f"Kept under the old name (Docker can't rename volumes): {', '.join(volumes)}. Remove them "
               f"with docker volume rm when you no longer need their data.")
     print("Nothing changes on GitHub: the repo, its branches and pull requests keep their names.")
-    print(f"In your own checkout, if you use one:")
+    print("In your own checkout, if you use one:")
     print(f"  git remote set-url skyard {gitdir(a.new)}")
 
 

@@ -1,0 +1,99 @@
+# Changelog
+
+What changed in each version of skyard. Update a host with `git pull && sudo ./update.sh`: it
+installs the files and runs the one-time migrations each version needs. **Breaking** marks
+what you may have to change yourself (scripts, habits); there are no aliases for old names.
+
+## 0.29.0 (2026-11-26)
+
+- `tests/check.sh`: static checks with ruff, pyright (basic) and ShellCheck, at zero findings.
+  `die()` is typed `NoReturn`, and a few hints help pyright. `gh_publish` now always returns
+  a pair (callers already checked for a repo first).
+- `tests/e2e.sh`: the end-to-end test for the host (real Docker, gVisor, proxies, firewall):
+  init, staging, prod, a headless run, preview, merge through the review gate, rollbacks, and
+  a network probe of the restricted network. See README, "Tests".
+- `CHANGELOG.md` (this file) and a release process in AGENTS.md: version tags, breaking
+  changes only with a migration.
+
+## 0.28.0 (2026-11-26)
+
+- `bin/skyard` is a small loader; the code lives in `lib/skyard/*.py`, 20 parts loaded in order
+  into one namespace. Behaviour is unchanged. `deploy.py` holds the deployment engine.
+- Run as root, the loader refuses parts (and their folders) that aren't root's or are writable
+  by others.
+- The `VERSION` constant said 0.26.2 in 0.27; fixed.
+
+## 0.27 (2026-11-26)
+
+- **Breaking:** the model proxy is now `skyard-llm-proxy`, its setting `llm_proxy` (was
+  `model_proxy`). Migration 0005 replaces the container and renames the setting.
+- `skyard prune` (without a project) removes stopped containers skyard started, and offers to
+  remove unused images (untagged leftovers, older versions of skyard's own images); `--images`
+  removes them without asking. The timer never removes images.
+
+## 0.26.2 (2026-11-26)
+
+- A run whose session was dropped no longer stays "running" forever: it counts as stale, and
+  `drop` removes the session's run records.
+
+## 0.26.1 (2026-11-26)
+
+- `rename` and `rm` handle everything named after the project (releases, build cache, prod data
+  backups, editor data, waiting requests, the egress token).
+- `prune` keeps going when git fails for one session.
+- An unsupported provider no longer hands agents the API key silently.
+
+## 0.26 (2026-11-26): guards against a misled agent
+
+- The model API key no longer enters agent containers: a proxy adds it to each request, and
+  only model endpoints pass.
+- Egress allowlist, per project (`egress = "allowlist"`, `egress_allow`): agents reach only the
+  model proxy and an egress proxy for package registries, GitHub and the listed domains.
+- AI review, per project (`review = true`): a separate reviewer must pass a change before merge
+  and prod; `--skip-review` needs an authenticator code.
+- **Breaking:** Hermes merges only through `skyard request merge`.
+
+## 0.25.1 (2026-11-26)
+
+- UI views no longer hang at "loading…"; conversations are read incrementally.
+- No stray keys after Neovim or pi (a terminal's answer started interactive pi).
+- `--version` completes.
+
+## 0.25 (2026-11-26)
+
+- `skyard logs <run>` shows pi's conversation in that run (`-a`, `--full`, `--thinking`,
+  `--raw`), also for interactive runs.
+- Interactive runs are named by your first message.
+
+## 0.24 (2026-11-26)
+
+- `skyard run <p> -p` without text opens Neovim for the prompt; `:wq` starts the headless run.
+  `-p -` reads the prompt from stdin.
+
+## 0.23 (2026-11-26)
+
+- `skyard config <p> set domain example.com` puts the project's prod on its own domain.
+- Every deployment gets `APP_URL`, its public address.
+
+## 0.22 (2026-11-26)
+
+- Interactive pi runs in tmux in the session container; `ctrl+s d` detaches, `skyard run <p> -s
+  <id>` attaches again. The detach timeout defaults to 24 hours.
+- Only skyard's own tmux sessions (`skyard-*`) keep a session container running; previews
+  deploy after every commit.
+
+## 0.21 (2026-11-22)
+
+- **Breaking:** `skyard apps` is `skyard deployments`, `app-logs` is `logs <p> <deployment>`,
+  `tidy` is gone.
+- UI: a new keymap with menus, arrows only, a Keybindings dialog.
+
+## 0.20 (2026-11-22)
+
+- Sessions are the unit: branches `skyard/<session>`, runs `<session>-<n>`, unique ID prefixes
+  everywhere. `sessions` and `runs` list unfinished work (`-a`: all).
+- `skyard prune` removes finished work; `skyard ui`, a terminal UI.
+
+## Before 0.20
+
+See `git log`.
