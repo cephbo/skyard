@@ -1028,6 +1028,7 @@ def minutes_text(mins):
 
 
 DETACH_HINT = "detach: ctrl+s d"
+USER_TMUX = ("pi", "edit", "shell")   # skyard's own tmux sessions for you; others are background
 
 
 def start_dev_server(name, session, cfg, cname):
@@ -1150,7 +1151,9 @@ def leave_session(box, report=False):
         if fd is None:
             return False   # someone else is still attached
         try:
-            left = [s for s in tmux_sessions(box["container"]) if s != "dev"]
+            # Only what you left there counts (pi, edit, shell, detached with ctrl+s d). tmux
+            # sessions the agent made for servers (like dev) end with the container.
+            left = [s for s in tmux_sessions(box["container"]) if s in USER_TMUX]
             if left:
                 meta = require_session(name, session)
                 meta["detached_since"] = now()

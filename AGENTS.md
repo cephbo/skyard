@@ -26,7 +26,8 @@ Read README.md first: it explains the components, data flows and network limits.
   giving back these locks, and starting and stopping the container, happen under `session_gate`,
   so whoever leaves last stops the container without racing someone who arrives.
 - **A session container left in tmux counts as in use:** `lock_session` refuses while it runs,
-  even with nobody attached. `leave_session` keeps it while tmux sessions other than `dev` exist
+  even with nobody attached. `leave_session` keeps it while skyard's own tmux sessions (`USER_TMUX`:
+  pi, edit, shell) exist; ones the agent starts for servers (`dev` or any other) don't count
   (pi runs in the tmux session `pi`; a detached pi's run has status `detached` until the container stops);
   `skyard prune` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
 - **The dev server is the project's `dev_command`** (owner's `project.toml`, or adopted from
