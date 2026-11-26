@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.22.0"
+VERSION = "0.23.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -89,6 +89,7 @@ DEFAULTS = {
     "github_env": f"{ETC}/secrets/github.env",
     # deploys
     "app_domain": "",
+    "domain": "",                      # per project (project.toml only): prod runs at this domain
     "router_dir": "/var/lib/docker/compose/router",
     "router_service": "router",
     "deploy_subnet_pool": "10.234.0.0/16",
@@ -160,6 +161,7 @@ github_env = "/etc/skyard/secrets/github.env"
 # editor_git_email = ""
 
 # Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
+# (a project's own `domain` in its project.toml moves only prod there: skyard config <p> set domain)
 # app_domain = "app.example.com"
 # router_dir = "/var/lib/docker/compose/router"
 # max_previews = 3
@@ -226,7 +228,8 @@ on another port, and the dev server proxies /api to it.
 - Run it only in the tmux session `dev`, never with `&` from your shell (your tool calls
   would wait for it or end it): `tmux new-session -d -s dev '<command> 2>&1 | tee /tmp/dev.log'`.
   Read /tmp/dev.log when something breaks; restart it with `tmux respawn-pane -k -t dev`.
-- Tell the user when it runs; they open it at the URL skyard showed them.
+- Tell the user when it runs, with its address on their computer: `$APP_URL`
+  (never localhost:{port}, which is only inside this container).
 """
 
 DEV_STATE_RUNNING = "- It is running now, started by skyard: `{command}`. Don't start a second one."
@@ -423,6 +426,8 @@ def load_config(name=None):
             with open(path, "rb") as f:
                 data = tomllib.load(f)
             runtimes = data.pop("runtimes", None)
+            if path == GLOBAL_CONFIG:
+                data.pop("domain", None)   # a project's own domain, only in its project.toml
             cfg.update(data)
             if runtimes:
                 cfg["runtimes"].update(runtimes)
@@ -996,7 +1001,8 @@ def start_session_container(name, session, cfg, workstation):
     args += ["-v", f"{editor_dir(workstation, name)}:/editor"]
     if tools:
         args += ["-v", f"{tools}:/editor-tools:ro"]
-    args += ["-e", f"PORT={cfg['dev_port']}", "-p", f"127.0.0.1:{port}:{cfg['dev_port']}"]
+    args += ["-e", f"PORT={cfg['dev_port']}", "-p", f"127.0.0.1:{port}:{cfg['dev_port']}",
+             "-e", f"APP_URL=http://localhost:{port}"]
     if addr:
         args += ["-p", f"{addr}:{port}:{cfg['dev_port']}",
                  "-e", f"SKYARD_SHARE_HOST={host}", "-e", f"__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS={host}"]
@@ -4286,7 +4292,7 @@ def cmd_audit(a):
 CONFIG_KEYS = {
     "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
     "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
-    "dev_port": int, "dev_command": str, "detached_timeout_minutes": int,
+    "dev_port": int, "dev_command": str, "detached_timeout_minutes": int, "domain": str,
 }
 
 
@@ -4310,7 +4316,22 @@ def config_value(key, raw):
         die("that doesn't look like a model ID")
     if key == "dev_command" and ("\n" in raw or len(raw) > 2000):
         die("dev_command is one line")
+    if key == "domain":
+        raw = raw.strip().lower().rstrip(".")
+        if raw.startswith(("http://", "https://")) or "/" in raw or not DOMAIN_RE.match(raw):
+            die("domain is a host name like example.com or app.example.com (no https://, no path)")
     return raw
+
+
+def check_project_domain(name, domain):
+    """A project's own domain must not clash with app_domain's names or another project."""
+    app = load_config()["app_domain"]
+    if app and (domain == app or domain.endswith("." + app)):
+        die(f"{domain} is under app_domain ({app}), where skyard names deployments itself; "
+            "a project's own domain is one outside it")
+    for other in sorted(os.listdir(PROJECTS_ETC)):
+        if other != name and os.path.isdir(proj_etc(other)) and load_config(other).get("domain") == domain:
+            die(f"project {other} already uses {domain}")
 
 
 def set_project_key(name, key, value):
@@ -4367,11 +4388,19 @@ def cmd_config(a):
         if a.action == "set":
             if a.value is None:
                 die(f"give a value: skyard config {a.name} set {a.key} <value>")
-            set_project_key(a.name, a.key, config_value(a.key, a.value))
+            value = config_value(a.key, a.value)
+            if a.key == "domain":
+                check_project_domain(a.name, value)
+            set_project_key(a.name, a.key, value)
             print(f"{a.name}: {a.key} = {json.dumps(load_config(a.name)[a.key])}")
         else:
             set_project_key(a.name, a.key, None)
             print(f"{a.name}: {a.key} back to the default ({json.dumps(load_config(a.name)[a.key])})")
+        if a.key == "domain":
+            cfg = load_config(a.name)
+            print(f"prod runs at https://{instance_domain(cfg, a.name, 'prod')} from its next deploy"
+                  + (f"; move it now: skyard redeploy {a.name} prod" if instance_state(a.name, "prod") else "")
+                  + ".\nYour DNS and edge proxy must send that name to this host (README: own domains).")
         return
     cfg = load_config(a.name)
     if a.json:
@@ -4729,7 +4758,16 @@ data    = "/data"               # optional: a directory that survives deploys
 - Apps run as a non-root user on a read-only filesystem: write only to /tmp
   or the `data` directory.
 - List every environment variable the app needs in `.env.example` (names with
-  dummy values, never real secrets).
+  dummy values, never real secrets). skyard sets `PORT` and `APP_URL` itself:
+  don't list them.
+- `APP_URL` is the app's public address in each deployment (e.g.
+  `https://staging.<name>.example.com`); every environment has its own. Never
+  hard-code a domain. Read `APP_URL` at runtime, in server code, for absolute
+  links (emails, OAuth callbacks, sitemaps). Frontends use relative URLs or
+  `window.location.origin`: a build moves from staging to prod unchanged, so a
+  URL baked into it would be wrong in prod.
+- Cookies: don't set a `Domain` attribute (cookies stay on the exact host);
+  prefer the `__Host-` prefix for session cookies.
 """
 
 
@@ -4876,14 +4914,18 @@ def repo_file(name, commit, path):
     return r.stdout if r.returncode == 0 else None
 
 
+SKYARD_ENV = {"PORT", "APP_URL"}   # set by skyard for every deployment, never by you
+
+
 def required_env(name, commit, services):
-    """Variable names from .env.example in the repo root and in each service dir."""
+    """Variable names from .env.example in the repo root and in each service dir, without the
+    ones skyard sets itself."""
     names = set()
     dirs = {"."} | {s["dir"] for s in services.values()}
     for d in sorted(dirs):
         text = repo_file(name, commit, ".env.example" if d == "." else f"{d}/.env.example")
         names |= env_names(text)
-    return names
+    return names - SKYARD_ENV
 
 
 # --- Deploy: environment files ------------------------------------------------
@@ -4966,9 +5008,11 @@ def instance_env(inst):
 
 
 def instance_domain(cfg, name, inst):
+    """prod: the project's own `domain` if it has one, else <project>.<app_domain>. Staging and
+    previews always stay under app_domain, so unreviewed code never runs on prod's site."""
     base = f"{name}.{cfg['app_domain']}"
     if inst == "prod":
-        return base
+        return cfg.get("domain") or base
     if inst == "staging":
         return f"staging.{base}"
     return f"{inst.split('-', 1)[1]}.{base}"
@@ -5336,7 +5380,7 @@ def router_remove(cfg, domain):
 
 # --- Deploy: containers -----------------------------------------------------------
 
-def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken, addrs):
+def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken, addrs, app_url=None):
     """addrs: {service: IP} of this release's containers; each one gets its own IP and the
     others' names in /etc/hosts (Docker's name resolution doesn't work under gVisor)."""
     rt = cfg["runtimes"][spec["runtime"]]
@@ -5357,6 +5401,8 @@ def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, take
         args += ["--add-host", f"{other}:{ip}"]
     if os.path.isfile(env_file):
         args += ["--env-file", env_file]
+    if app_url:   # after --env-file, so it wins: skyard knows the address
+        args += ["-e", f"APP_URL={app_url}"]
     port = None
     if spec["type"] == "http":
         port = free_port(cfg, taken)
@@ -5461,7 +5507,7 @@ def run_deploy(rec, say, stopped):
                 continue
             say(f"starting {svc}")
             started[svc], port = start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file,
-                                               ports.values(), addrs)
+                                               ports.values(), addrs, f"https://{domain}" if routed else None)
             if port:
                 ports[svc] = port
         for svc, spec in services.items():
@@ -5481,6 +5527,10 @@ def run_deploy(rec, say, stopped):
         if routed:
             say(f"switching {domain} to release {release}")
             router_apply(cfg, domain, render_router(name, inst, domain, release, rdir, services, ports, auth))
+        old_domain = (old_state or {}).get("domain")
+        if old_domain and old_domain != (domain if routed else None):
+            say(f"removing the old address {old_domain}")
+            router_remove(cfg, old_domain)
     except BaseException:
         remove_containers(list(started.values()))
         raise

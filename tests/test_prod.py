@@ -169,3 +169,24 @@ A.cmd_auth(ns(name="nzb", env="staging", action="add", user="client"))
 f = open(f"{ROUTER}/caddy/skyard/staging.nzb.app.b5r.eu").read()
 print("staging uses project user instead of shared:", "client $2a$" in f and "staging $2a$14$abc" not in f)
 print("audit:", [json.loads(l)["action"] for l in open(A.AUDIT_LOG)][-12:])
+
+print("--- 0.23: a project's own domain for prod")
+def cfgset(key, value):
+    try:
+        A.cmd_config(ns(name="nzb", action="set" if value is not None else "unset", key=key, value=value, json=False)); return "ok"
+    except SystemExit as e:
+        return f"exit {e.code}"
+print("https:// refused:", cfgset("domain", "https://nzb.io"))
+print("under app_domain refused:", cfgset("domain", "x.app.b5r.eu"))
+print("set:", cfgset("domain", "NZB.io."), "->", A.load_config("nzb")["domain"])
+print("domains:", {i: A.instance_domain(A.load_config("nzb"), "nzb", i) for i in ("prod", "staging", "preview-abcdef12")})
+A.cmd_redeploy(ns(name="nzb", target="prod", yes=True, wait=False, all=False, json=False)); finish_spawned()
+print("prod state domain:", A.instance_state("nzb", "prod")["domain"])
+print("router files:", sorted(f for f in os.listdir(f"{ROUTER}/caddy/skyard") if "nzb" in f))
+runs = [l for l in open(os.environ["FAKE_DOCKER_LOG"]).read().splitlines() if "run -d" in l and "skyard.instance=prod" in l]
+print("APP_URL:", [w for w in runs[-1].split() if w.startswith("APP_URL=")])
+st_runs = [l for l in open(os.environ["FAKE_DOCKER_LOG"]).read().splitlines() if "run -d" in l and "skyard.instance=staging" in l]
+print("staging APP_URL:", [w for w in st_runs[-1].split() if w.startswith("APP_URL=")])
+print("required_env leaves out PORT and APP_URL:", A.SKYARD_ENV)
+print("global skyard.toml can't set domain:", A.load_config()["domain"] == "")
+print("unset:", cfgset("domain", None), A.instance_domain(A.load_config("nzb"), "nzb", "prod"))
