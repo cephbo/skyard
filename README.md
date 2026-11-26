@@ -675,17 +675,20 @@ server reloads at once.
   commits get your name (`editor_git_name`/`editor_git_email`, or your `~/.gitconfig` on the
   server). When the container stops, skyard exports them to the bare repo, as after a run (in
   GitHub mode it also updates the pull request). Uncommitted changes stay in the workspace.
-- **tmux, and leaving a session in the background:** `edit` and `shell` run inside tmux in the
-  container. Detach with `Ctrl-b d` (or lose the connection), and the session container keeps
-  running with your editor, shell and dev server; the same command brings you back where you
-  were. `skyard sessions <p>` shows it as `detached`. It stops by itself after
-  `detached_timeout_minutes` (default 30) without anyone attached, or right away with
+- **tmux, and leaving a session in the background:** pi, `edit` and `shell` run inside tmux in the
+  container, with the prefix `ctrl+s` (so a tmux on your own computer keeps `ctrl+b`; `ctrl+s`
+  twice sends `ctrl+s` itself, e.g. to save in LazyVim). Detach with `ctrl+s d` (or lose the
+  connection), and the session container keeps running with pi, your editor, shell and dev
+  server; the same command brings you back where you were (`skyard run <p> -s <id>` back into
+  the same pi, whose run shows as `detached` meanwhile). `skyard sessions <p>` shows the session
+  as `detached`. It stops by itself after `detached_timeout_minutes` (default 1440: 24 hours)
+  without anyone attached, or right away with
   `skyard close <p>`; that exports commits as usual, and Neovim's swap files survive for unsaved
   changes. While it runs, headless runs and `drop` treat the session as busy. `--no-tmux` (or
-  `editor_tmux = false`) skips tmux if it causes trouble with your terminal; then closing the
-  terminal ends the session as before.
+  `editor_tmux = false`, also for pi) skips tmux if it causes trouble with your terminal; then
+  closing the terminal ends the session as before. pi can't be suspended with `ctrl+z` in it.
 - **Suspending locally:** `Ctrl-z` doesn't reach your local shell, since the terminal belongs to
-  the session on the server. Use `Ctrl-b d` as above, or ssh's own escape: Enter, `~`, `Ctrl-z`.
+  the session on the server. Use `ctrl+s d` as above, or ssh's own escape: Enter, `~`, `Ctrl-z`.
 - `skyard shell <p>` is the same with a shell, for git, lazygit, or starting the dev server
   yourself in a session without pi.
 

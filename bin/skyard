@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -75,7 +75,7 @@ DEFAULTS = {
     "shm_size": "1g",
     "dev_port": 3000,                  # dev servers in session containers listen here ($PORT)
     "dev_command": "",                 # starts the dev server (--dev-server); set by deploy-setup or you
-    "detached_timeout_minutes": 30,    # a session container left in tmux stops after this (0: never)
+    "detached_timeout_minutes": 1440,  # a session container left in tmux stops after this (0: never)
     "dev_port_range": [30000, 30999],  # host ports for them, one per session (127.0.0.1)
     "share_interface": "tailscale0",   # skyard share: the VPN interface (must match sbin/firewall)
     "share_address": "",               # its address; empty: from `tailscale status`
@@ -152,7 +152,7 @@ github_env = "/etc/skyard/secrets/github.env"
 # dev_port = 3000
 # dev_port_range = [30000, 30999]
 # dev_command = ""           # per project: started by --dev-server, listens on 0.0.0.0:$PORT
-# detached_timeout_minutes = 30   # left in tmux (Ctrl-b d) and nobody back: stop it (0: never)
+# detached_timeout_minutes = 1440   # left in tmux (Ctrl-s d) and nobody back: stop it (0: never)
 # share_address = ""         # empty: from `tailscale status`
 # share_host = ""            # empty: the MagicDNS name
 # editor_tmux = true         # skyard edit/shell start in tmux; false: never (or --no-tmux once)
@@ -595,7 +595,7 @@ end
 """
 
 EDITOR_TMUX_CONF = """\
-# skyard: tmux for skyard edit and skyard shell. Bypass it with --no-tmux, or editor_tmux = false.
+# skyard: tmux for pi, skyard edit and skyard shell. Bypass it with editor_tmux = false (edit, shell: --no-tmux).
 if-shell 'infocmp tmux-256color >/dev/null 2>&1' 'set -g default-terminal tmux-256color' 'set -g default-terminal screen-256color'
 set -as terminal-features ',*:RGB'
 set -sg escape-time 10
@@ -604,6 +604,11 @@ set -g set-clipboard on
 set -g allow-passthrough on
 set -g mouse on
 set -g history-limit 50000
+# Prefix ctrl+s (for skyard), so it doesn't clash with a tmux on your own computer (ctrl+b).
+# Detach: ctrl+s d. ctrl+s twice sends ctrl+s itself (e.g. to save in LazyVim).
+set -g prefix C-s
+unbind C-b
+bind C-s send-prefix
 """
 
 
@@ -1013,6 +1018,18 @@ def tmux_sessions(cname):
     return r.stdout.split() if r.returncode == 0 else []
 
 
+def tmux_conf_args(cname):
+    return ["-f", "/editor-tools/tmux.conf"] if subprocess.run(
+        ["docker", "exec", cname, "test", "-f", "/editor-tools/tmux.conf"], capture_output=True).returncode == 0 else []
+
+
+def minutes_text(mins):
+    return f"{mins // 60} hours" if mins % 60 == 0 and mins >= 120 else f"{mins} minutes"
+
+
+DETACH_HINT = "detach: ctrl+s d"
+
+
 def start_dev_server(name, session, cfg, cname):
     """Start dev_command in the tmux session `dev` of the session container, unless it runs."""
     cmd = cfg["dev_command"].strip()
@@ -1023,8 +1040,7 @@ def start_dev_server(name, session, cfg, cname):
     if "dev" in tmux_sessions(cname):
         print("The dev server is already running (tmux session dev).")
         return
-    conf = ["-f", "/editor-tools/tmux.conf"] if subprocess.run(
-        ["docker", "exec", cname, "test", "-f", "/editor-tools/tmux.conf"], capture_output=True).returncode == 0 else []
+    conf = tmux_conf_args(cname)
     line = (f"{cmd} 2>&1 | tee /tmp/dev.log; echo; "
             "echo '[the dev server stopped; restart it: tmux respawn-pane -k -t dev]'; exec sleep infinity")
     r = subprocess.run(["docker", "exec", "-d", "-w", "/workspace", cname, "tmux", *conf, "new-session", "-d",
@@ -1141,7 +1157,7 @@ def leave_session(box, report=False):
                 write_json(f"{sess_dir(name, session)}/meta.json", meta)
                 mins = int(load_config(name)["detached_timeout_minutes"])
                 print(f"The session container keeps running (tmux: {', '.join(left)}). Back with the same "
-                      f"command; " + (f"it stops after {mins} minutes nobody is attached, " if mins else "")
+                      f"command; " + (f"it stops after {minutes_text(mins)} nobody is attached, " if mins else "")
                       + f"or now: skyard close {name} -s {session}")
                 return False
             stop_session_container(name, session, report)
@@ -1161,6 +1177,10 @@ def stop_session_container(name, session, report=False):
     meta["shared"] = False
     write_json(f"{sess_dir(name, session)}/meta.json", meta)
     audit("session_container_stop", project=name, session=session)
+    for r in session_runs(name, session):
+        if r["status"] == "detached":   # pi was left running in tmux and ends with the container
+            finish_run(r["run"], 0, timed_out=False, output=None)
+    meta = require_session(name, session)
     warnings = []
     ahead = export_branch(name, session, meta, cfg, warnings)
     if maybe_auto_title(name, session):
@@ -1674,6 +1694,15 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
                 f"container still runs (skyard close {name} -s {session})")
 
     os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
+    detached = None   # a pi left running in tmux (ctrl+s d): attach to it again, same run
+    if box and "pi" in tmux_sessions(box["container"]):
+        detached = next((r for r in reversed(session_runs(name, session)) if r["status"] == "detached"), None)
+    if detached:
+        rec = dict(detached, status="running")
+        write_json(run_path(rec["run"]), rec)
+        audit("run_attach", project=name, session=session, run=rec["run"])
+        print(f"Back in pi ({DETACH_HINT}).")
+        return attach_pi(name, session, meta, box, rec, pi_fd, None, cfg)
     run_id = next_run_id(name, session)
     meta = require_session(name, session)
     resume = meta["runs"] > 0
@@ -1695,26 +1724,48 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
     pi_args = ["--provider", cfg["provider"], "--model", model] + (["-c"] if resume else [])
 
     if interactive:
-        try:
-            rc = exec_in_session(box, ["pi", *pi_args])
-        finally:
-            leave_session(box)
-        try:
-            rec = finish_run(run_id, rc, timed_out=False, output=None)
-        finally:
-            os.close(pi_fd)
-        print(f"\nSession {session}: {rec['ahead'] or 0} commit(s) ahead of "
-              f"{meta['base_branch']} on {meta['branch']}.")
-        if rec.get("warning"):
-            print(f"Warning: {rec['warning']}")
-        print(f"Resume with: skyard run {name} --session {session}")
-        return rec
+        return attach_pi(name, session, meta, box, rec, pi_fd, pi_args, cfg)
 
     # Headless: hand the lock to a detached worker and return right away.
     worker_log = open(run_path(run_id, "worker.log"), "w")
     subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_worker", run_id],
                      start_new_session=True, pass_fds=(lock_fd,),
                      stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT)
+    return rec
+
+
+def attach_pi(name, session, meta, box, rec, pi_fd, pi_args, cfg):
+    """Interactive pi in the tmux session `pi` of the session container (or attach to it again:
+    pi_args None). ctrl+s d detaches: pi keeps running, the run stays "detached"."""
+    tmux = cfg["editor_tmux"]
+    if tmux:
+        if pi_args is not None:
+            print(f"pi runs in tmux ({DETACH_HINT}; back with: skyard run {name} -s {session}).")
+        inner = ["sh", "-c", "stty susp undef 2>/dev/null; exec pi " + shlex.join(pi_args or [])]
+        argv = ["tmux", *tmux_conf_args(box["container"]), "new-session", "-A", "-s", "pi", *inner]
+    else:
+        argv = ["pi", *pi_args]
+    try:
+        rc = exec_in_session(box, argv)
+        still = tmux and "pi" in tmux_sessions(box["container"])
+        if still:
+            rec = dict(load_run(rec["run"]), status="detached")
+            write_json(run_path(rec["run"]), rec)
+            audit("run_detach", project=name, session=session, run=rec["run"])
+    finally:
+        leave_session(box)
+    try:
+        if still:
+            print(f"\npi keeps running in session {session}. Back to it: skyard run {name} -s {session}")
+            return rec
+        rec = finish_run(rec["run"], rc, timed_out=False, output=None)
+    finally:
+        os.close(pi_fd)
+    print(f"\nSession {session}: {rec['ahead'] or 0} commit(s) ahead of "
+          f"{meta['base_branch']} on {meta['branch']}.")
+    if rec.get("warning"):
+        print(f"Warning: {rec['warning']}")
+    print(f"Resume with: skyard run {name} --session {session}")
     return rec
 
 
@@ -2380,6 +2431,8 @@ def attach_tool(a, kind):
         inner = ["/editor-tools/bin/skyard-tool", "edit-clean" if clean else kind]
         tmux = cfg["editor_tmux"] and not a.no_tmux
         argv = ["tmux", "-f", "/editor-tools/tmux.conf", "new-session", "-A", "-s", kind, *inner] if tmux else inner
+        if tmux:
+            print(f"{kind} runs in tmux ({DETACH_HINT}; back with the same command).")
         audit(f"session_{kind}", project=a.name, session=session, workstation=ws)
         rc = exec_in_session(box, argv)
     finally:
