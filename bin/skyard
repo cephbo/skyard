@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -790,6 +790,201 @@ def _user_text(obj, depth=0):
         if r:
             return r
     return None
+
+
+# --- pi's conversation ------------------------------------------------------------
+# pi keeps each conversation as a .jsonl file in the session's pi folder: one JSON object per
+# line, {"type": "message", "id", "parentId", "timestamp", "message": {"role", "content"}}
+# among others (session, model_change, ...). The agent can write to these files, so they are
+# read defensively: no links, regular files only, size caps, and no terminal control
+# characters in what gets printed. Unknown entries are skipped, so a new pi version at worst
+# shows less, never fails.
+
+PI_LOG_MAX = 16 << 20   # bytes read per conversation file
+_ESC_RE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
+
+
+def clean_text(s):
+    """Text from the agent, safe to print: no escape sequences or control characters."""
+    return _CTRL_RE.sub("", _ESC_RE.sub("", str(s))).replace("\t", "    ")
+
+
+def pi_files(name, session):
+    files = []
+    root = f"{sess_dir(name, session)}/pi/sessions"
+    for top, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(top, d))]
+        if top.count(os.sep) - root.count(os.sep) > 2:
+            dirs[:] = []
+        files += [os.path.join(top, n) for n in names if n.endswith(".jsonl")]
+    return sorted(files)
+
+
+def read_jsonl(path, limit=PI_LOG_MAX):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return []
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return []
+        data = f.read(limit)
+    out = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def parse_ts(s):
+    try:
+        d = dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def pi_messages(name, session, since=None, until=None):
+    """[(time, message)] of the session's conversations, oldest first, between since and
+    until (datetimes, or None). Per file only the active branch (pi can rewind and fork):
+    from the last entry back along parentId."""
+    out = []
+    for path in pi_files(name, session):
+        entries = read_jsonl(path)
+        by_id = {e.get("id"): e for e in entries if e.get("id")}
+        path_ids, cur = set(), entries[-1] if entries else None
+        while cur is not None and cur.get("id") not in path_ids and len(path_ids) <= len(entries):
+            path_ids.add(cur.get("id"))
+            cur = by_id.get(cur.get("parentId"))
+        on_path = lambda e: not by_id or e.get("id") in path_ids or len(path_ids) < 2
+        for e in entries:
+            if e.get("type") != "message" or not isinstance(e.get("message"), dict) or not on_path(e):
+                continue
+            when = parse_ts(e.get("timestamp"))
+            if when is None or (since and when < since) or (until and when > until):
+                continue
+            out.append((when, e["message"]))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def content_parts(content):
+    """[(kind, value)] from a message's content: ("text", str), ("thinking", str),
+    ("tool", (name, arguments)), ("result", str)."""
+    if isinstance(content, str):
+        return [("text", content)]
+    parts = []
+    for c in content if isinstance(content, list) else []:
+        if not isinstance(c, dict):
+            continue
+        kind = c.get("type")
+        if kind == "text":
+            parts.append(("text", c.get("text") or ""))
+        elif kind in ("thinking", "reasoning"):
+            parts.append(("thinking", c.get("thinking") or c.get("text") or ""))
+        elif kind in ("toolCall", "tool_use", "toolUse", "tool_call"):
+            args = c.get("arguments", c.get("input", c.get("args", {})))
+            parts.append(("tool", (c.get("name") or "tool", args)))
+        elif kind == "image":
+            parts.append(("text", "[image]"))
+    return parts
+
+
+def tool_summary(name, args):
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return args.splitlines()[0][:120] if args else ""
+    if not isinstance(args, dict):
+        return ""
+    for k in ("command", "path", "file_path", "filePath", "file", "pattern", "query", "url"):
+        if isinstance(args.get(k), str):
+            first = args[k].strip().splitlines()
+            more = " …" if len(first) > 1 else ""
+            return (first[0] if first else "")[:120] + more
+    return json.dumps(args, ensure_ascii=False)[:120]
+
+
+def render_conversation(msgs, full=False, thinking=False):
+    """Lines for pi's conversation: your prompts, pi's answers, one line per tool call (with the
+    result's size, or all of it with full)."""
+    lines = []
+    def block(label, text):
+        rows = clean_text(text).strip().splitlines() or [""]
+        lines.append(f"{label:8} {rows[0]}")
+        lines.extend(f"{'':8} {r}" for r in rows[1:])
+    for _, m in msgs:
+        role = m.get("role")
+        parts = content_parts(m.get("content"))
+        if role == "user":
+            text = "\n".join(v for k, v in parts if k == "text").strip()
+            if text:
+                lines.append("")
+                block("▌you", text)
+        elif role == "assistant":
+            for k, v in parts:
+                if k == "text" and v.strip():
+                    block("  pi", v)
+                elif k == "thinking" and thinking and v.strip():
+                    block("  think", v)
+                elif k == "tool":
+                    lines.append(f"  ▸ {clean_text(v[0])[:12]:6} {clean_text(tool_summary(*v))}")
+        elif role in ("toolResult", "tool", "tool_result"):
+            text = clean_text("\n".join(v for k, v in parts if k == "text")).rstrip()
+            rows = text.splitlines()
+            err = m.get("isError") or m.get("is_error")
+            if full and rows:
+                lines.extend(f"{'':10}│ {r}" for r in rows[:400])
+                if len(rows) > 400:
+                    lines.append(f"{'':10}│ … ({len(rows) - 400} more lines)")
+            elif err:
+                lines.append(f"{'':10}↳ error: {(rows or [''])[0][:100]}")
+            elif len(rows) > 1:
+                lines.append(f"{'':10}↳ {len(rows)} lines")
+    return lines
+
+
+def run_window(rec):
+    since = parse_ts(rec.get("started"))
+    until = parse_ts(rec["ended"]) if rec.get("ended") and rec.get("status") not in ("running", "detached") else None
+    return since, until
+
+
+def run_first_prompt(rec):
+    """The first thing you wrote to pi in an interactive run (for lists), or None."""
+    if rec.get("kind") == "deploy" or rec.get("prompt") or not os.path.isdir(sess_dir(rec["project"], rec["session"])):
+        return None
+    for _, m in pi_messages(rec["project"], rec["session"], *run_window(rec)):
+        if m.get("role") == "user":
+            text = "\n".join(v for k, v in content_parts(m.get("content")) if k == "text")
+            title = clean_title(clean_text(text))
+            if title:
+                return title
+    return None
+
+
+def run_label(rec):
+    """What a run was about, in one line: its prompt, its task, or for an interactive run the
+    first thing you wrote (looked up once it ended, then kept in the run record)."""
+    text = rec.get("task") or rec.get("prompt")
+    if not text and rec.get("kind") == "deploy":
+        text = f"deploy {rec.get('instance', '')}"
+    if not text and rec.get("mode") == "interactive":
+        if "first_prompt" not in rec and rec.get("status") not in ("running", "detached"):
+            rec["first_prompt"] = run_first_prompt(rec)
+            stored = read_json(run_path(rec["run"]))
+            if stored is not None:
+                stored["first_prompt"] = rec["first_prompt"]
+                write_json(run_path(rec["run"]), stored)
+        text = rec.get("first_prompt") or (run_first_prompt(rec) if rec.get("status") in ("running", "detached") else None)
+        text = text or "(interactive)"
+    return ((text or "").splitlines() or [""])[0]
 
 
 def first_pi_message(name, session):
@@ -2355,7 +2550,7 @@ def cmd_runs(a):
         print(json.dumps(recs, indent=2, ensure_ascii=False))
         return
     rows = [{**r, "started": r["started"][:16].replace("T", " "),
-             "task": (r.get("task") or r["prompt"] or "(interactive)").splitlines()[0][:40]} for r in recs]
+             "task": run_label(r)[:40]} for r in recs]
     print_table(rows, ["run", "project", "session", "status", "started", "task"])
 
 
@@ -2663,7 +2858,7 @@ def stop_expired_containers():
 # output in the command log.
 
 UI_PANES = ("projects", "sessions", "runs", "deployments")
-UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Log"),
+UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Conversation", "Commits"),
            "runs": ("Log",), "deployments": ("Logs", "Last deploy", "Info")}
 UI_GLOBAL = [("↑ / ↓", "move up / down (scroll in the main view)"),
              ("← / →", "previous / next panel (also leaves the main view)"),
@@ -2926,9 +3121,7 @@ class SkyardUI:
             done = " merged" if r.get("is_merged") else ""
             return f"{state} {r['session']} {ahead:>4}  {r['title']}{done}"
         if pane == "runs":
-            text = r.get("task") or r.get("prompt") or (
-                f"deploy {r.get('instance', '')}" if r.get("kind") == "deploy" else "(interactive)")
-            task = (text.splitlines() or [""])[0]
+            task = run_label(r)
             label = f"#{r['n']}" if r.get("n") else r["run"]
             return f"{label:>4} {r['status']:8} {local_time(r['started'])[5:]}  {task}"
         url = r["url"].split("://", 1)[-1] if r["url"] != "-" else ""
@@ -2965,8 +3158,10 @@ class SkyardUI:
             return None, 0
         if pane == "sessions" and tab == "Diff":
             return ["diff", p, rid], 5
-        if pane == "sessions" and tab == "Log":
+        if pane == "sessions" and tab == "Commits":
             return ["log", p, "-s", rid, "-n", "100"], 10
+        if pane == "sessions" and tab == "Conversation":
+            return ["logs", rid, "-a", "-n", "3000"], (3 if r["container_running"] else 0)
         if pane == "runs":
             return ["logs", rid, "-n", "2000"], (2 if r["status"] == "running" else 0)
         if pane == "deployments" and tab == "Logs":
@@ -3278,7 +3473,8 @@ class SkyardUI:
 
     def follows(self, vk):
         """Logs follow their end (like tail -f); other views start at the top."""
-        return vk[0] in ("runs", "deployments") and vk[2] in ("Log", "Logs", "Last deploy")
+        return (vk[0] in ("runs", "deployments") and vk[2] in ("Log", "Logs", "Last deploy")
+                or vk[0] == "sessions" and vk[2] == "Conversation")
 
     # -- drawing ------------------------------------------------------------------------
     main_h = 0
@@ -3349,11 +3545,16 @@ class SkyardUI:
         if top is None:
             top = max(0, len(lines) - page) if self.follows(vk) else 0
         diff = vk[2] == "Diff"
+        chat = vk[2] in ("Conversation", "Log") and vk[0] in ("sessions", "runs")
         for j, line in enumerate(lines[top:top + page]):
             attr = 0
             if diff:
                 attr = (curses.color_pair(2) if line.startswith("+") else curses.color_pair(3) if line.startswith("-")
                         else curses.color_pair(1) if line.startswith("@@") else curses.A_BOLD if line.startswith("diff ") else 0)
+            elif chat:
+                attr = (curses.color_pair(1) | curses.A_BOLD if line.startswith("▌you") else
+                        curses.A_DIM if line.startswith(("  ▸", "          ↳", "          │", "  think")) else
+                        curses.color_pair(3) if "↳ error" in line or line.startswith("===== errors") else 0)
             self.put(y + 1 + j, x + 2, line, attr, w - 4)
 
     def command_log(self, y, x, h, w):
@@ -4165,6 +4366,23 @@ def cmd_logs(a):
         a.run = resolve_run_args(a.run)
     rec = load_run(a.run)
     a.run = rec["run"]
+    if rec.get("kind") != "deploy" and not getattr(a, "raw", False):
+        if os.path.isdir(sess_dir(rec["project"], rec["session"])):
+            window = (None, None) if getattr(a, "all_runs", False) else run_window(rec)
+            lines = render_conversation(pi_messages(rec["project"], rec["session"], *window),
+                                        getattr(a, "full", False), getattr(a, "thinking", False))
+            if lines:
+                if lines[0] == "":
+                    lines = lines[1:]
+                print("\n".join(lines[-a.tail:] if a.tail else lines))
+                pth = run_path(a.run, "log")
+                errors = open(pth, encoding="utf-8", errors="replace").read().strip() if os.path.exists(pth) else ""
+                if errors and not getattr(a, "all_runs", False):
+                    print(f"\n===== errors =====\n{clean_text(errors)}")
+                return
+        if rec["mode"] == "interactive":
+            print("(no conversation found for this run in pi's files)")
+            return
     for ext, label in (("out", "output"), ("log", "errors"), ("worker.log", "worker")):
         pth = run_path(a.run, ext)
         if not os.path.exists(pth):
@@ -7443,13 +7661,17 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_log)
 
-    s = sub.add_parser("logs", help="output of a run, or of a deployment")
+    s = sub.add_parser("logs", help="what happened in a run (pi's conversation), or a deployment's output")
     s.add_argument("run", nargs="+", metavar="REF",
                    help="a run, a session (its latest run) or <session>-<n>; or <project> staging|prod|preview-<id> "
                         "(what it prints)")
     s.add_argument("-n", "--tail", type=int, default=0, help="only the last N lines (deployments: default 100)")
     s.add_argument("-s", "--service", help="deployments: this service")
     s.add_argument("--deploy", action="store_true", help="deployments: the log of the last deploy job instead")
+    s.add_argument("-a", "--all-runs", action="store_true", help="runs: the session's whole conversation")
+    s.add_argument("--full", action="store_true", help="runs: with every tool's complete output")
+    s.add_argument("--thinking", action="store_true", help="runs: with pi's thinking")
+    s.add_argument("--raw", action="store_true", help="runs: pi's printed output and errors, not the conversation")
     s.set_defaults(fn=cmd_logs)
 
     s = sub.add_parser("wait", help="wait until a run, deploy or approval request finishes "
