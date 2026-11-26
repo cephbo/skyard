@@ -172,7 +172,7 @@ container on its `127.0.0.1` port.
 
 | From | Can reach | Cannot reach |
 |---|---|---|
-| Agent containers | the internet (with `egress = "allowlist"`: only package registries, GitHub and listed domains), the model proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
+| Agent containers | the internet (with `egress = "allowlist"`: only package registries, GitHub and listed domains), the LLM proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
 | Build containers | the internet | the host, LAN, VPN, other containers, credentials |
 | App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
 | Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
@@ -186,14 +186,14 @@ An agent reads web pages, issues and dependencies, any of which can carry instru
 (prompt injection), and `npm install` runs code nobody looked at. So skyard assumes an agent
 can be misled, and limits what that can cost:
 
-- **The model API key never enters an agent container.** A small proxy (`skyard-model-proxy`,
+- **The model API key never enters an agent container.** A small proxy (`skyard-llm-proxy`,
   Caddy) on the agents' network holds it and adds it to each request; agents get a dummy key, and
   pi's `models.json` points at the proxy. The proxy only passes the model endpoints (not key
   management). Set a credit limit on the key at OpenRouter as well; `skyard doctor` warns
-  without one. `model_proxy = false` turns the proxy off.
+  without one. `llm_proxy = false` turns the proxy off.
 - **Optional egress allowlist** per project: `skyard config <p> set egress allowlist`. Its
   agent containers then run on their own network (`skyard-restricted`), where the firewall lets
-  them reach only the model proxy and an egress proxy (`skyard-egress-proxy`) that allows npm,
+  them reach only the LLM proxy and an egress proxy (`skyard-egress-proxy`) that allows npm,
   PyPI, Go modules, GitHub and the domains in `egress_allow`
   (`skyard config <p> set egress_allow "api.stripe.com, .example.org"`). Tools find the proxy
   through `HTTPS_PROXY`; anything else simply can't connect. Deploy builds keep normal internet
@@ -620,6 +620,12 @@ Neither touches GitHub: the repo there, its branches and pull requests keep thei
 `-a` also removes sessions without a single commit that nobody used for `--days` (default 30).
 Sessions with unmerged commits are never pruned: merge or drop them. `-n` only shows what would
 go. `skyard sessions prune [<p>]` and `skyard runs prune [<p>]` do just their part.
+
+`skyard prune` without a project also cleans up Docker: stopped containers skyard started are
+removed every time. At a terminal it then lists unused images (untagged leftovers of updates, and
+older versions of the images skyard uses that no container needs) and asks before removing them;
+`--images` removes them without asking. Images of your other containers are never touched, and
+the timer never removes images.
 
 ## The terminal UI
 
