@@ -34,7 +34,23 @@ A.cmd_runs(ns(name="alpha", all=False, json=False))
 A.cmd_log(ns(name="alpha", n=5, all_commits=False, session=None, json=False))
 A.cmd_merge(ns(name="alpha", session=s))
 A.cmd_log(ns(name="alpha", n=5, all_commits=False, session=None, json=False))
+# 0.26.1: everything named after the project moves along (releases, cache, backups, editor data)
+for root in ("RELEASES", "CACHE_ROOT", "BACKUPS_ROOT"):
+    setattr(A, root, f"{R}/{root.lower()}")
+A.EDITOR_ROOT = f"{R}/editor"
+for d, f in ((f"{A.RELEASES}/alpha/r1", "x"), (f"{A.CACHE_ROOT}/alpha", "c"), (f"{A.BACKUPS_ROOT}/alpha", "prod.tar.gz"),
+             (f"{A.EDITOR_ROOT}/laptop/alpha", "init.lua"), (f"{A.EDITOR_ROOT}/tools", "nvim")):
+    os.makedirs(d, exist_ok=True); open(f"{d}/{f}", "w").write("x")
+os.makedirs(A.APPROVALS_DIR, exist_ok=True)
+A.write_json(A.approval_path("abc123"), {"id": "abc123", "status": "pending", "project": "alpha", "argv": ["drop", "alpha", s2]})
+try: A.cmd_rename(ns(name="alpha", new="beta"))
+except SystemExit as e: print("rename with a waiting request: exit", e.code)
+A.write_json(A.approval_path("abc123"), {"id": "abc123", "status": "rejected", "project": "alpha", "argv": []})
 A.cmd_rename(ns(name="alpha", new="beta"))
+print("moved:", {k: os.path.exists(v) for k, v in (("releases", f"{A.RELEASES}/beta/r1/x"), ("cache", f"{A.CACHE_ROOT}/beta/c"),
+      ("backups", f"{A.BACKUPS_ROOT}/beta/prod.tar.gz"), ("editor", f"{A.EDITOR_ROOT}/laptop/beta/init.lua"))},
+      "| old gone:", not any(os.path.exists(f"{r}/alpha") for r in (A.RELEASES, A.CACHE_ROOT, A.BACKUPS_ROOT, f"{A.EDITOR_ROOT}/laptop")),
+      "| tools untouched:", os.path.exists(f"{A.EDITOR_ROOT}/tools/nvim"))
 A.cmd_sessions(ns(name="beta", json=False))
 print("runs project:", A.read_json(A.run_path(rid))["project"])
 A.cmd_config(ns(name="beta", json=False, action=None, key=None, value=None))
@@ -47,3 +63,4 @@ A.cmd_prune(ns(name="beta", days=30, dry_run=False, all=True))
 A.cmd_audit(ns(name="beta", n=6, json=False))
 A.cmd_rm(ns(name="beta", backup=f"{R}/backup.git", yes=True))
 print("left:", [p for p in [A.gitdir('beta'), A.proj_etc('beta'), A.WS_ROOT+'/beta', A.STATE+'/beta'] if os.path.exists(p)], "backup branches:", sh(f"git --git-dir={R}/backup.git branch").split())
+print("rm took releases, cache, backups, editor data:", not any(os.path.exists(f"{r}/beta") for r in (A.RELEASES, A.CACHE_ROOT, A.BACKUPS_ROOT, f"{A.EDITOR_ROOT}/laptop")))
