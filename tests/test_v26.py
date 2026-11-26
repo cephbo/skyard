@@ -186,3 +186,14 @@ A.write_json(A.approval_path(sid[:6]), {"id": sid[:6], "status": "pending", "pro
 try: A.cmd_wait(ns(run=[sid[:6]], timeout=1, json=False))
 except SystemExit as e: print("ambiguous: exit", e.code)
 os.remove(A.approval_path(sid[:6]))
+
+print("--- 0.26.2: runs of a session that no longer exists")
+ghost = {"run": "deadbeef-1", "project": "app", "session": "deadbeef", "mode": "interactive", "status": "running",
+         "started": A.now(), "ended": None, "prompt": None, "model": "m"}
+A.write_json(A.run_path("deadbeef-1"), ghost)
+print("stale (session gone):", A.run_is_stale(ghost))
+print("runs prune removes it:", A.prune_runs(["app"], False) >= 1, not os.path.exists(A.run_path("deadbeef-1")))
+s7 = A.create_session("app", A.load_config("app"), "to drop", auto_title=True)[0]
+A.write_json(A.run_path(f"{s7}-1"), dict(ghost, run=f"{s7}-1", session=s7, status="done"))
+A.cmd_drop(ns(name="app", session=s7, yes=True))
+print("drop removes its run records:", not os.path.exists(A.run_path(f"{s7}-1")))
