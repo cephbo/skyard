@@ -1,0 +1,1015 @@
+# skyard: cmd_lifecycle - Commands: lifecycle (doctor, prune, rm, rename, config, wait ...).
+# Part of the skyard CLI: bin/skyard loads lib/skyard/*.py in order into one namespace,
+# so every part sees everything defined in the parts before it (and, at run time, after it).
+
+# --- Commands: lifecycle -----------------------------------------------------
+
+def busy_sessions(name):
+    """Sessions of a project that currently hold a run lock."""
+    root = f"{STATE}/{name}/sessions"
+    busy = []
+    for s in (os.listdir(root) if os.path.isdir(root) else []):
+        if not ID_RE.match(s) or not os.path.isdir(f"{root}/{s}"):
+            continue
+        fd = lock_session(name, s)
+        if fd is None:
+            busy.append(s)
+        else:
+            os.close(fd)
+    return busy
+
+
+def run_is_stale(rec):
+    """A run marked running whose session lock nobody holds (worker died)."""
+    if rec["status"] != "running":
+        return False
+    if rec.get("kind") == "review":
+        try:
+            fd = os.open(run_path(rec["run"], "lock"), os.O_RDWR)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True    # nobody holds it: the worker is gone
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    if rec.get("kind") == "deploy":
+        fd = deploy_lock(rec["project"], rec["instance"])
+        if fd is None:
+            return False
+        os.close(fd)
+        return read_json(run_path(rec["run"]), {}).get("status") == "running"
+    if not os.path.isdir(sess_dir(rec["project"], rec["session"])):
+        return True    # its session is gone (dropped or removed): nothing can be running
+    fd = lock_session(rec["project"], rec["session"])
+    if fd is None:
+        return False
+    os.close(fd)
+    return read_json(run_path(rec["run"]), {}).get("status") == "running"
+
+
+def project_runs(name):
+    out = []
+    if os.path.isdir(RUNS_DIR):
+        for f in os.listdir(RUNS_DIR):
+            if f.endswith(".json"):
+                r = read_json(f"{RUNS_DIR}/{f}")
+                if r and r.get("project") == name:
+                    out.append(r)
+    return out
+
+
+def delete_run_files(run_id):
+    for ext in ("json", "out", "log", "worker.log", "stop", "lock"):
+        try:
+            os.unlink(run_path(run_id, ext))
+        except FileNotFoundError:
+            pass
+
+
+def confirm(prompt, expected, assume_yes):
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        die("refusing without a terminal; pass --yes to confirm")
+    if input(prompt).strip() != expected:
+        die("aborted")
+
+
+def project_paths(name):
+    """Every place named after the project. rename moves them all, rm deletes them all: prune
+    only walks projects that exist, so anything left under an old name would stay forever."""
+    paths = [gitdir(name), proj_etc(name), f"{WS_ROOT}/{name}", f"{STATE}/{name}",
+             f"{RELEASES}/{name}", f"{CACHE_ROOT}/{name}", f"{BACKUPS_ROOT}/{name}"]
+    for ws in sorted(os.listdir(EDITOR_ROOT)) if os.path.isdir(EDITOR_ROOT) else []:
+        if ws != "tools" and os.path.isdir(f"{EDITOR_ROOT}/{ws}"):
+            paths.append(f"{EDITOR_ROOT}/{ws}/{name}")   # editor data per workstation
+    return paths
+
+
+def project_volumes(name):
+    r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{name}-", check=False)
+    return [v for v in r.stdout.split() if v.startswith(f"skyard-{name}-")]
+
+
+def requests_naming(name):
+    """Approval requests still waiting that name the project (they'd run with the old name)."""
+    return [r for r in all_requests() if r.get("status") in ("queued", "pending") and r.get("project") == name]
+
+
+def cmd_rm(a):
+    require_root()
+    require_project(a.name)
+    busy = busy_sessions(a.name)
+    if busy:
+        die(f"sessions still running: {', '.join(busy)}; stop them first (skyard runs {a.name})")
+    paths = project_paths(a.name)
+    runs = project_runs(a.name)
+    print(f"This permanently deletes project '{a.name}':")
+    for pth in paths:
+        if os.path.lexists(pth):
+            print(f"  {pth}" + ("   (prod data backups)" if pth.startswith(BACKUPS_ROOT) else ""))
+    print(f"  {len(runs)} run record(s) in {RUNS_DIR}")
+    volumes = project_volumes(a.name)
+    if volumes:
+        print(f"  Docker volumes: {', '.join(volumes)}")
+    deployed = all_instances(a.name)
+    if deployed:
+        print(f"  deployments: {', '.join(s['instance'] for s in deployed)} (containers, data, router entries)")
+    if a.backup:
+        print(f"A mirror of the repo is saved to {a.backup} first.")
+    else:
+        print("No backup will be made (use --backup <path>). The audit log is kept.")
+    confirm(f"Type the project name to confirm: ", a.name, a.yes)
+
+    if a.backup:
+        dest = os.path.abspath(a.backup)
+        if os.path.exists(dest):
+            die(f"{dest} already exists")
+        subprocess.run(["git", "-c", f"safe.directory={gitdir(a.name)}", "clone", "-q", "--mirror",
+                        gitdir(a.name), dest], check=True)
+        user = os.environ.get("SUDO_USER")
+        if user and user != "root":
+            pw = pwd.getpwnam(user)
+            lchown_tree(dest, pw.pw_uid, pw.pw_gid)
+        print(f"Backup written to {dest}")
+    cfg = load_config(a.name)
+    for st in all_instances(a.name):
+        try:
+            undeploy_instance(cfg, a.name, st["instance"], purge=True)
+        except DeployError as e:
+            print(f"skyard: warning: {st['instance']}: {e}", file=sys.stderr)
+    leftovers = project_volumes(a.name)
+    if leftovers:
+        docker("volume", "rm", *leftovers, check=False)
+    for pth in paths:
+        if os.path.lexists(pth):
+            remove_path(pth)
+    for req in requests_naming(a.name):   # they'd only fail later
+        req.update({"status": "rejected", "rejected": now(), "reason": "project removed"})
+        write_json(approval_path(req["id"]), req)
+    drop_egress_token(a.name)
+    for r in runs:
+        delete_run_files(r["run"])
+    audit("project_rm", project=a.name, backup=a.backup, runs=len(runs))
+    print(f"Project '{a.name}' removed.")
+
+
+def cmd_rename(a):
+    require_root()
+    require_project(a.name)
+    check_name(a.new)
+    if a.new == "prune":
+        die("'prune' is a reserved word; choose another project name")
+    pairs = list(zip(project_paths(a.name), project_paths(a.new)))
+    if os.path.isdir(proj_etc(a.new)) or any(os.path.lexists(new) for _, new in pairs):
+        die(f"'{a.new}' is already taken")
+    waiting = requests_naming(a.name)
+    if waiting:
+        die(f"approval requests for {a.name} are still waiting: {', '.join(r['id'] for r in waiting)}; "
+            "approve or reject them first (they would run with the old name)")
+    busy = busy_sessions(a.name)
+    if busy:
+        die(f"sessions still running: {', '.join(busy)}; stop them first")
+    if all_instances(a.name):
+        die(f"{a.name} has deployments; remove them first (skyard undeploy), since their names "
+            f"and URLs contain the project name")
+    volumes = project_volumes(a.name)
+    for old, new in pairs:
+        if os.path.lexists(old):
+            os.rename(old, new)
+    rename_egress_token(a.name, a.new)
+    root = f"{STATE}/{a.new}/sessions"
+    for s in (os.listdir(root) if os.path.isdir(root) else []):
+        meta = read_json(f"{root}/{s}/meta.json")
+        if meta:
+            meta["project"] = a.new
+            write_json(f"{root}/{s}/meta.json", meta)
+    runs = project_runs(a.name)
+    for r in runs:
+        r["project"] = a.new
+        write_json(run_path(r["run"]), r)
+    toml_path = f"{proj_etc(a.new)}/project.toml"
+    with open(toml_path, encoding="utf-8") as f:
+        text = f.read()
+    with open(toml_path, "w", encoding="utf-8") as f:
+        f.write(text.replace(f'# Project "{a.name}".', f'# Project "{a.new}".', 1))
+    audit("project_rename", project=a.new, old=a.name, runs=len(runs))
+    print(f"Renamed '{a.name}' to '{a.new}' (sessions, branches and history kept).")
+    if volumes:
+        print(f"Kept under the old name (Docker can't rename volumes): {', '.join(volumes)}. Remove them "
+              f"with docker volume rm when you no longer need their data.")
+    print("Nothing changes on GitHub: the repo, its branches and pull requests keep their names.")
+    print(f"In your own checkout, if you use one:")
+    print(f"  git remote set-url skyard {gitdir(a.new)}")
+
+
+def cmd_log(a):
+    require_root()
+    require_project(a.name)
+    cfg = load_config(a.name)
+    sync_base(a.name, cfg)
+    args = ["log", f"-n{a.n}", "--format=%H%x1f%cs%x1f%an%x1f%s"]
+    if a.session:
+        branch_tip(gitdir(a.name), a.session)
+        rev = [f"refs/heads/{cfg['branch']}..{branch_ref(gitdir(a.name), a.session)}"]
+    else:
+        rev = [f"refs/heads/{cfg['branch']}"]
+        if not a.all_commits:
+            args.append("--first-parent")
+    out = git(gitdir(a.name), *args, *rev).stdout
+    rows = [dict(zip(["commit", "date", "author", "subject"], line.split("\x1f")))
+            for line in out.splitlines() if line]
+    if a.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    for r in rows:
+        print(f"{r['commit'][:10]}  {r['date']}  {r['author'][:18]:18}  {r['subject']}")
+
+
+def cmd_logs(a):
+    require_root()
+    dep = deployment_ref(a.run)
+    if dep and not getattr(a, "deploy", False):
+        return deployment_logs(*dep, getattr(a, "service", None), a.tail or 100)
+    if getattr(a, "deploy", False) and not dep:
+        die("--deploy goes with <project> staging|prod|preview-<session>")
+    if getattr(a, "service", None):
+        die("--service goes with <project> staging|prod|preview-<session>")
+    if isinstance(a.run, list):
+        a.run = resolve_run_args(a.run)
+    rec = load_run(a.run)
+    a.run = rec["run"]
+    if rec.get("kind") not in ("deploy", "review") and not getattr(a, "raw", False):
+        lines = run_conversation_lines(rec, getattr(a, "all_runs", False), getattr(a, "full", False),
+                                       getattr(a, "thinking", False))
+        if lines:
+            print("\n".join(lines[-a.tail:] if a.tail else lines))
+            return
+        if rec["mode"] == "interactive":
+            print("(no conversation found for this run in pi's files)")
+            return
+    for ext, label in (("out", "output"), ("log", "errors"), ("worker.log", "worker")):
+        pth = run_path(a.run, ext)
+        if not os.path.exists(pth):
+            continue
+        with open(pth, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+        if not lines:
+            continue
+        print(f"===== {label} ({len(lines)} lines) =====")
+        print("\n".join(lines[-a.tail:] if a.tail else lines))
+    if rec["mode"] == "interactive":
+        print("(interactive runs keep no output log)")
+
+
+def cmd_sync(a):
+    require_root()
+    require_project(a.name)
+    meta = require_session(a.name, a.session)
+    fd = lock_session(a.name, a.session)
+    if fd is None:
+        die(f"session {a.session} is busy with a run; its branch is exported when the run ends")
+    try:
+        ahead = export_branch(a.name, a.session, meta, load_config(a.name))
+    finally:
+        os.close(fd)
+    if ahead is None:
+        die("export failed (see the warning above)")
+    print(f"{meta['branch']}: {ahead} commit(s) ahead of {meta['base_branch']}.")
+    cfg = load_config(a.name)
+    if ahead and gh_repo(cfg):
+        last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
+        rec = last or {"run": "-", "status": "manual", "prompt": meta["title"], "message": ""}
+        pr, err = gh_publish(a.name, a.session, meta, rec, cfg)
+        if pr is None:
+            die(err)
+        print(f"Pull request: {pr['url']}")
+
+
+def remove_session(name, session):
+    """Remove a session completely: preview, branch, workspace, its run records (caller holds it)."""
+    gd = gitdir(name)
+    subprocess.run(["docker", "rm", "-f", session_container(name, session)], capture_output=True)
+    try:
+        drop_preview(name, session)
+    except DeployError as e:
+        print(f"skyard: warning: could not remove the preview of {session}: {e}", file=sys.stderr)
+    ref = branch_ref(gd, session)
+    if ref:
+        git(gd, "update-ref", "-d", ref)
+    if os.path.lexists(ws_dir(name, session)):
+        remove_path(ws_dir(name, session))
+    for r in session_runs(name, session, deploys=True):
+        delete_run_files(r["run"])
+    shutil.rmtree(sess_dir(name, session))
+
+
+def prune_sessions(names, aggressive, dry, days=IDLE_EMPTY_DAYS):
+    """Merged sessions after MERGED_KEEP_DAYS; with aggressive (-a) also sessions without any
+    commit unused for `days`. Never sessions with unmerged commits, nor busy ones."""
+    removed, kept = [], []
+    for name in names:
+        gd, cfg = gitdir(name), load_config(name)
+        root = f"{STATE}/{name}/sessions"
+        for s in sorted(os.listdir(root) if os.path.isdir(root) else []):
+            meta = read_json(f"{root}/{s}/meta.json")
+            if not meta:
+                continue
+            merged = session_merged(gd, meta, cfg["branch"])
+            ref = branch_ref(gd, s)
+            r = git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}", check=False) if ref else None
+            if r is not None and r.returncode != 0:
+                kept.append(f"{name} {s} (git: {r.stderr.strip()[:80]}; try again later)")
+                continue   # unknown: keep it, and go on with the others
+            ahead = int(r.stdout.strip()) if r is not None else 0
+            idle = age_seconds(meta["last_used"])
+            if merged:
+                due = idle >= MERGED_KEEP_DAYS * 86400
+            elif ahead:
+                if aggressive and idle >= days * 86400:
+                    kept.append(f"{name} {s} ({ahead} unmerged commit(s): merge or drop it)")
+                continue
+            else:
+                due = aggressive and idle >= days * 86400
+            if not due:
+                continue
+            fd = lock_session(name, s)
+            if fd is None:
+                continue
+            try:
+                if not dry:
+                    remove_session(name, s)
+            finally:
+                os.close(fd)
+            removed.append(f"{name} {s}  {meta['title'][:50]}" + ("  (merged)" if merged else "  (no commits)"))
+    if removed and not dry:
+        audit("prune_sessions", sessions=removed)
+    return removed, kept
+
+
+def prune_runs(names, dry, days=RUNS_KEEP_DAYS):
+    """Finished run records older than `days`, and those of sessions that no longer exist."""
+    n = 0
+    for name in names:
+        sessions = set(all_session_ids(name))
+        for r in project_runs(name):
+            if r["status"] == "running" and not run_is_stale(r):
+                continue
+            gone = (r.get("kind") not in ("deploy", "review") and r.get("session")
+                    and r["session"] not in sessions)
+            if gone or age_seconds(r.get("ended") or r["started"]) >= days * 86400:
+                if not dry:
+                    delete_run_files(r["run"])
+                n += 1
+    return n
+
+
+def prune_releases(names, dry, days=RUNS_KEEP_DAYS):
+    removed = []
+    for name in names:
+        keep = set()
+        for st in all_instances(name):
+            keep |= set(st.get("history", [])) | {st["release"]}
+        rroot = f"{RELEASES}/{name}"
+        for rel in sorted(os.listdir(rroot)) if os.path.isdir(rroot) else []:
+            if rel not in keep and time.time() - os.path.getmtime(f"{rroot}/{rel}") >= days * 86400:
+                if not dry:
+                    remove_path(f"{rroot}/{rel}")
+                removed.append(f"{name}/{rel}")
+    return removed
+
+
+def prune_names(name):
+    if name:
+        require_project(name)
+        return [name]
+    return sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []
+
+
+def report_sessions(removed, kept, dry):
+    verb = "Would remove" if dry else "Removed"
+    print(f"{verb} {len(removed)} session(s).")
+    for s in removed:
+        print(f"  - {s}")
+    for s in kept:
+        print(f"  kept {s}")
+
+
+def cmd_prune(a):
+    """skyard prune: everything that is finished. The timer runs it too."""
+    require_root()
+    names = prune_names(a.name)
+    if not a.dry_run:
+        stop_expired_containers()
+    removed, kept = prune_sessions(names, a.all, a.dry_run, a.days)
+    runs = prune_runs(names, a.dry_run)
+    releases = prune_releases(names, a.dry_run)
+    report_sessions(removed, kept, a.dry_run)
+    verb = "Would remove" if a.dry_run else "Removed"
+    print(f"{verb} {runs} run record(s) and {len(releases)} unused release(s).")
+    if a.name:
+        return   # Docker leftovers belong to no single project
+    leftovers = docker_leftovers()
+    if leftovers and not a.dry_run:
+        subprocess.run(["docker", "rm", *[cid for cid, _ in leftovers]], capture_output=True)
+    if leftovers:
+        print(f"{verb} {len(leftovers)} stopped skyard container(s): {', '.join(n for _, n in leftovers[:5])}"
+              + (" …" if len(leftovers) > 5 else ""))
+    images = unused_images()
+    if not images:
+        return
+    size = human_size(sum(i["size"] for i in images))
+    what = f"{len(images)} unused Docker image(s) ({size})"
+    if a.dry_run:
+        print(f"Would remove {what} with --images (or when asked at a terminal):")
+        for i in images:
+            print(f"  {i['name']}")
+        return
+    go = getattr(a, "images", False)
+    if not go and sys.stdin.isatty() and sys.stdout.isatty():
+        for i in images:
+            print(f"  {i['name']}  {human_size(i['size'])}")
+        go = input(f"Also remove {what}? [y/N] ").strip().lower() in ("y", "yes")
+    if go:
+        gone = [i for i in images if subprocess.run(["docker", "image", "rm", i["ref"]],
+                                                    capture_output=True).returncode == 0]
+        audit("prune_images", images=[i["name"] for i in gone])
+        print(f"Removed {len(gone)} Docker image(s) ({human_size(sum(i['size'] for i in gone))}).")
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def docker_leftovers():
+    """Stopped containers skyard started (they carry its labels); never running ones, never others."""
+    r = subprocess.run(["docker", "ps", "-a", "--filter", "status=exited", "--filter", "status=created",
+                        "--filter", "status=dead", "--format", "{{.ID}}\t{{.Names}}\t{{.Labels}}"],
+                       capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        cid, _, rest = line.partition("\t")
+        name, _, labels = rest.partition("\t")
+        if any(l.startswith("skyard.") for l in labels.split(",")):
+            out.append((cid, name))
+    return out
+
+
+def skyard_image_refs():
+    """The images skyard is configured to use: agents, runtimes, proxies (globally and per project)."""
+    cfgs = [load_config()] + [load_config(p) for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
+                              if os.path.isdir(proj_etc(p))]
+    refs = set()
+    for c in cfgs:
+        refs |= {c["image"], c["proxy_image"], c["egress_proxy_image"]}
+        for rt in c["runtimes"].values():
+            refs |= {v for k, v in rt.items() if k in ("build", "run") and isinstance(v, str)}
+    return refs
+
+
+def image_repo(ref):
+    """repo of repo:tag (registry ports kept): ghcr.io/x/y:t -> ghcr.io/x/y, localhost:5000/x -> itself."""
+    last = ref.rsplit("/", 1)[-1]
+    return ref[: len(ref) - len(last)] + last.split(":", 1)[0].split("@", 1)[0]
+
+
+def unused_images():
+    """Images prune may remove: untagged leftovers of updates, and other versions of the images
+    skyard uses that no container needs. Never the images of your other containers."""
+    refs = skyard_image_refs()
+    repos = {image_repo(r) for r in refs}
+    def ids(names):
+        if not names:
+            return set()
+        r = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", *names], capture_output=True, text=True)
+        return set(r.stdout.split())
+    keep = ids(sorted(refs))
+    r = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)
+    keep |= ids(sorted(set(r.stdout.split())))
+    r = subprocess.run(["docker", "images", "--no-trunc", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}"],
+                       capture_output=True, text=True)
+    out, seen = [], set()
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        iid, repo, tag = (line.split("\t") + ["", ""])[:3]
+        dangling = repo == "<none>"
+        if iid in keep or iid in seen or not (dangling or repo in repos):
+            continue
+        seen.add(iid)
+        size = subprocess.run(["docker", "image", "inspect", "-f", "{{.Size}}", iid], capture_output=True, text=True)
+        out.append({"ref": iid if dangling or tag == "<none>" else f"{repo}:{tag}",
+                    "name": f"{repo}:{tag}" if not dangling else f"<untagged> {iid.split(':')[-1][:12]}",
+                    "size": int(size.stdout.strip() or 0) if size.returncode == 0 else 0})
+    return out
+
+
+def cmd_audit(a):
+    require_root()
+    if a.name:
+        check_name(a.name)
+    if not os.path.exists(AUDIT_LOG):
+        return
+    with open(AUDIT_LOG, encoding="utf-8") as f:
+        entries = [json.loads(line) for line in f if line.strip()]
+    if a.name:
+        names = {a.name}
+        for e in reversed(entries):   # follow renames back to earlier names
+            if e.get("action") == "project_rename" and e.get("project") in names:
+                names.add(e.get("old"))
+        entries = [e for e in entries if e.get("project") in names]
+    entries = entries[-a.n:]
+    if a.json:
+        print(json.dumps(entries, indent=2, ensure_ascii=False))
+        return
+    for e in entries:
+        details = {k: v for k, v in e.items() if k not in ("ts", "actor", "action", "prompt")}
+        extra = " ".join(f"{k}={v}" for k, v in details.items() if v is not None)
+        print(f"{e['ts'][:19].replace('T', ' ')}  {e['actor']:10}  {e['action']:15}  {extra}")
+
+
+CONFIG_KEYS = {
+    "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
+    "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
+    "dev_port": int, "dev_command": str, "detached_timeout_minutes": int, "domain": str,
+    "egress": str, "egress_allow": str, "review": bool, "review_model": str,
+}
+
+
+def config_value(key, raw):
+    kind = CONFIG_KEYS[key]
+    if kind is bool:
+        if raw.lower() in ("true", "on", "yes", "1"):
+            return True
+        if raw.lower() in ("false", "off", "no", "0"):
+            return False
+        die(f"{key} is true or false")
+    if kind is int:
+        if not re.fullmatch(r"\d{1,6}", raw) or (int(raw) < 1 and key != "detached_timeout_minutes"):
+            die(f"{key} is a positive number")
+        return int(raw)
+    if key == "memory" and not re.fullmatch(r"\d+[mg]", raw):
+        die("memory looks like 512m or 4g")
+    if key == "cpus" and not re.fullmatch(r"\d+(\.\d+)?", raw):
+        die("cpus is a number, e.g. 2 or 1.5")
+    if key == "model" and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
+        die("that doesn't look like a model ID")
+    if key == "dev_command" and ("\n" in raw or len(raw) > 2000):
+        die("dev_command is one line")
+    if key == "egress" and raw not in ("open", "allowlist"):
+        die("egress is open (agents reach the internet) or allowlist (only package registries, "
+            "GitHub and egress_allow)")
+    if key == "egress_allow":
+        items = [d.strip().lower() for d in re.split(r"[,\s]+", raw) if d.strip()]
+        bad = [d for d in items if not EGRESS_RE.match(d)]
+        if bad:
+            die(f"not a domain: {', '.join(bad)} (use example.com, or .example.com for its subdomains too)")
+        raw = ", ".join(items)
+    if key == "review_model" and raw and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
+        die("that doesn't look like a model ID")
+    if key == "domain":
+        raw = raw.strip().lower().rstrip(".")
+        if raw.startswith(("http://", "https://")) or "/" in raw or not DOMAIN_RE.match(raw):
+            die("domain is a host name like example.com or app.example.com (no https://, no path)")
+    return raw
+
+
+def check_project_domain(name, domain):
+    """A project's own domain must not clash with app_domain's names or another project."""
+    app = load_config()["app_domain"]
+    if app and (domain == app or domain.endswith("." + app)):
+        die(f"{domain} is under app_domain ({app}), where skyard names deployments itself; "
+            "a project's own domain is one outside it")
+    for other in sorted(os.listdir(PROJECTS_ETC)):
+        if other != name and os.path.isdir(proj_etc(other)) and load_config(other).get("domain") == domain:
+            die(f"project {other} already uses {domain}")
+
+
+def set_project_key(name, key, value):
+    """Set (value) or remove (None) a top-level key in project.toml, keeping everything else."""
+    path = f"{proj_etc(name)}/project.toml"
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    end = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
+    active = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    commented = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+    new = None
+    if value is not None:
+        new = f"{key} = " + ("true" if value is True else "false" if value is False
+                             else str(value) if isinstance(value, int) else json.dumps(value))
+    idx = next((i for i in range(end) if active.match(lines[i])), None)
+    if idx is None and new is not None:
+        idx = next((i for i in range(end) if commented.match(lines[i])), None)
+        if idx is None:
+            keyline = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
+            last = max((i for i in range(end) if keyline.match(lines[i])), default=None)
+            if last is not None:
+                lines.insert(last + 1, new)
+            else:
+                while end > 0 and not lines[end - 1].strip():
+                    end -= 1
+                lines.insert(end, new)
+        else:
+            lines[idx] = new
+    elif idx is not None:
+        if new is None:
+            del lines[idx]
+        else:
+            lines[idx] = new
+    text = "\n".join(lines) + "\n"
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        die(f"refusing to write an invalid project.toml: {e}")
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    audit("config_set" if value is not None else "config_unset", project=name, key=key,
+          value=value if key != "model" or value is None else value)
+
+
+def cmd_config(a):
+    require_root()
+    require_project(a.name)
+    if a.action:
+        if a.key not in CONFIG_KEYS:
+            die(f"settable keys: {', '.join(sorted(CONFIG_KEYS))}")
+        if a.action == "set":
+            if a.value is None:
+                die(f"give a value: skyard config {a.name} set {a.key} <value>")
+            value = config_value(a.key, a.value)
+            if a.key == "domain":
+                check_project_domain(a.name, value)
+            set_project_key(a.name, a.key, value)
+            print(f"{a.name}: {a.key} = {json.dumps(load_config(a.name)[a.key])}")
+        else:
+            set_project_key(a.name, a.key, None)
+            print(f"{a.name}: {a.key} back to the default ({json.dumps(load_config(a.name)[a.key])})")
+        if a.key in ("egress", "egress_allow"):
+            cfg = load_config(a.name)
+            ensure_proxies(cfg, need_egress=cfg["egress"] == "allowlist")   # also tidies up when off
+            if cfg["egress"] == "allowlist":
+                ensure_proxies(cfg, need_egress=True)
+                print(f"Agents of {a.name} reach: {', '.join(egress_list(cfg))} (and the model). Running "
+                      f"session containers keep their old access until they restart (skyard close).")
+        if a.key == "domain":
+            cfg = load_config(a.name)
+            print(f"prod runs at https://{instance_domain(cfg, a.name, 'prod')} from its next deploy"
+                  + (f"; move it now: skyard redeploy {a.name} prod" if instance_state(a.name, "prod") else "")
+                  + ".\nYour DNS and edge proxy must send that name to this host (README: own domains).")
+        return
+    cfg = load_config(a.name)
+    if a.json:
+        print(json.dumps(cfg, indent=2))
+        return
+    for k in sorted(cfg):
+        print(f"{k:16} = {json.dumps(cfg[k])}")
+
+
+def cmd_wait(a):
+    """Block until a run, deploy or approval request finishes.
+    Exit 0 done (or approved), 2 blocked, 1 otherwise, 124 on wait timeout."""
+    require_root()
+    if isinstance(a.run, list):
+        ref = a.run[0] if len(a.run) == 1 else ""
+        kind, _, val = ref.partition(":") if ref.startswith(("request:", "run:")) else ("", "", ref)
+        if kind == "request":
+            a.run = val
+            return wait_request(a)
+        if kind == "run":
+            a.run = [val]
+        elif re.fullmatch(r"[0-9a-f]{6}", ref) and os.path.exists(approval_path(ref)):
+            if any(s.startswith(ref) for s in all_session_ids()):
+                die(f"'{ref}' is both an approval request and the start of a session ID; say which: "
+                    f"skyard wait request:{ref}  or  skyard wait run:{ref}")
+            a.run = ref
+            return wait_request(a)
+        a.run = resolve_run_args(a.run)
+    if re.fullmatch(r"[0-9a-f]{6}", a.run or ""):
+        return wait_request(a)
+    rec = load_run(a.run)
+    a.run = rec["run"]
+    deadline = time.monotonic() + a.timeout if a.timeout else None
+    while rec["status"] == "running":
+        if run_is_stale(rec):
+            rec["status"] = "stale"
+            break
+        if deadline and time.monotonic() > deadline:
+            print(f"run {a.run} still running after {a.timeout}s", file=sys.stderr)
+            sys.exit(124)
+        time.sleep(2)
+        rec = load_run(a.run)
+    if a.json:
+        print(json.dumps(rec, indent=2, ensure_ascii=False))
+    else:
+        print(f"run {a.run}: {rec['status']}")
+        if rec.get("message"):
+            print(rec["message"])
+    sys.exit({"done": 0, "blocked": 2}.get(rec["status"], 1))
+
+
+def wait_request(a):
+    """`skyard wait <request>`: until it is approved and carried out, rejected or expired."""
+    cfg = load_config()
+    try:
+        req = read_request(a.run)
+    except ApprovalError as e:
+        die(str(e))
+    deadline = time.monotonic() + a.timeout if a.timeout else None
+    last_advance = 0.0
+    # "approved" is final for prod requests (the deploy has started); a command is still running.
+    while req["status"] in ("queued", "pending") or (req["status"] == "approved" and req["kind"] == "command"):
+        if deadline and time.monotonic() > deadline:
+            print(f"request {a.run} still {req['status']} after {a.timeout}s", file=sys.stderr)
+            sys.exit(124)
+        if time.monotonic() - last_advance > 10:     # expiry works even without the listener
+            queue_advance(cfg)
+            last_advance = time.monotonic()
+        time.sleep(2)
+        req = read_request(a.run)
+    if a.json:
+        print(json.dumps({k: v for k, v in req.items() if k != "body"}, indent=2, ensure_ascii=False))
+    else:
+        print(f"request {a.run}: {req['status']} ({req.get('title', '')})")
+        if req.get("deploy"):
+            print(f"Deploy {req['deploy']} started; follow it with: skyard wait {req['deploy']}")
+        if req.get("result"):
+            print(req["result"])
+    sys.exit(0 if req["status"] in ("done", "approved") else 1)
+
+
+def cmd_notify_test(a):
+    require_root()
+    cfg = load_config()
+    payload = {"event": "test", "run": "00000000", "project": "test", "session": "00000000",
+               "branch": "agent/00000000", "status": "done", "ahead": 0,
+               "task": "Webhook test from `skyard notify-test`",
+               "message": "If you can read this in Telegram, notifications work.",
+               "started": now(), "ended": now()}
+    routes = notify_routes(cfg)
+    failed = False
+    if not routes.get("runs"):
+        print("runs     (no [notify.runs] in skyard.toml: webhooks off)")
+    for name, kind in (("runs", "run"), ("deploys", "deploy"), ("approvals", "approval")):
+        if name not in routes:
+            continue
+        ok, info = notify(cfg, {**payload, "route": name}, kind)
+        audit("notify_test", route=name, ok=ok, info=info)
+        print(f"{name:8} {'OK' if ok else 'FAILED'}: {info}")
+        failed |= not ok
+    for name in ("deploys", "approvals"):
+        if routes.get("runs") and name not in routes:
+            print(f"{name:8} (no [notify.{name}]: these events use the runs route)")
+    # The prod approval push goes straight to your phone via ntfy (not through Hermes).
+    if os.path.isfile(cfg["approval_ntfy_env"]):
+        where = f"{cfg['approval_ntfy_url'].rstrip('/')}/{cfg['approval_ntfy_topic']}"
+        err = ntfy_push(cfg, "skyard test", "If this arrives on your phone, prod approval pushes work.",
+                        priority="default", tags="white_check_mark")
+        audit("notify_test", route="approvals", ok=not err, info=err or where)
+        print(f"approvals {'FAILED: ' + err if err else 'OK: sent to ' + where + ' (check your phone)'}")
+        failed |= bool(err)
+    else:
+        print(f"approvals (no {cfg['approval_ntfy_env']}: prod approval pushes off)")
+    sys.exit(1 if failed else 0)
+
+
+def cmd_doctor(a):
+    require_root()
+    cfg = load_config()
+    problems = 0
+
+    def check(ok, label, hint=""):
+        nonlocal problems
+        print(f"{'ok  ' if ok else 'FAIL'}  {label}" + (f"\n      -> {hint}" if not ok and hint else ""))
+        problems += 0 if ok else 1
+
+    def warn(label):
+        print(f"warn  {label}")
+
+    def out(cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return r.returncode, r.stdout.strip()
+
+    rc, ver = out(["git", "--version"])
+    m = re.search(r"(\d+)\.(\d+)", ver)
+    check(rc == 0 and m and (int(m[1]), int(m[2])) >= (2, 40), f"git {ver.split()[-1] if ver else '?'} (need 2.40+)")
+
+    rc, server = out(["docker", "info", "--format", "{{.ServerVersion}}"])
+    check(rc == 0, f"docker daemon reachable ({server or 'no'})", "is docker running?")
+    if rc == 0:
+        rc, runtimes = out(["docker", "info", "--format", "{{json .Runtimes}}"])
+        runtimes = json.loads(runtimes) if rc == 0 else {}
+        check(cfg["runtime"] in runtimes, f"runtime '{cfg['runtime']}' available",
+              "install gVisor (README: gVisor) or set runtime = \"runc\"" if cfg["runtime"] == "runsc"
+              else "install it or set runtime = \"runc\"")
+        if cfg["runtime"] == "runsc" and "runsc" in runtimes:
+            path = runtimes["runsc"].get("path") or "runsc"
+            path = shutil.which(path) or path
+            sentry = os.path.join(os.path.dirname(path), "gvisor-bin", "gvisor_sentry")
+            check(os.path.isfile(sentry), f"gVisor sidecars next to {path}",
+                  f"{sentry} is missing (the AUR packages lack it): install packaging/gvisor")
+        stale = [f"{st['project']} {st['instance']} ({actual}, config: {configured})"
+                 for st, actual, configured in app_runtimes(all_instances()) if runtime_outdated(actual, configured)]
+        if stale:
+            warn(f"deployments not on their configured runtime: {', '.join(stale)}\n"
+                 "      -> skyard redeploy <project> <target>, or all of them: skyard redeploy --all")
+        rc, pulled = out(["docker", "image", "inspect", cfg["image"], "--format", "{{.Metadata.LastTagTime}}"])
+        check(rc == 0, f"image {cfg['image']} present", f"sudo docker pull {cfg['image']}")
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", pulled or "")
+        if rc == 0 and m and not m[1].startswith("0001"):
+            age = (dt.date.today() - dt.date.fromisoformat(m[1])).days
+            if age > 30:
+                warn(f"image last pulled {age} days ago; consider: sudo docker pull {cfg['image']}")
+        rc, bridge = out(["docker", "network", "inspect", cfg["network"], "--format",
+                          '{{index .Options "com.docker.network.bridge.name"}}'])
+        check(rc == 0, f"network {cfg['network']} exists", "run install.sh from the skyard repo")
+        if rc == 0:
+            ipt = lambda *r: subprocess.run(["iptables", "-C", *r], capture_output=True).returncode == 0
+            fw = ipt("INPUT", "-j", "SKYARD-IN") and ipt("DOCKER-USER", "-j", "SKYARD-FWD") \
+                and ipt("SKYARD-IN", "-i", bridge, "-j", "DROP")
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"):
+                fw = fw and ipt("SKYARD-FWD", "-i", bridge, "-d", net, "-j", "DROP")
+            check(fw, f"firewall rules for {bridge} active",
+                  "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            check(ipt("SKYARD-FWD", "-i", cfg["share_interface"], "-o", bridge, "-j", SHARE_CHAIN)
+                  and ipt("SKYARD-FWD", "-o", bridge, "!", "-i", bridge, "-j", "DROP"),
+                  f"firewall: dev servers reachable only shared, through {cfg['share_interface']}",
+                  "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            if ipt("SKYARD-IN", "-i", "br-hermes", "-j", "DROP"):
+                print("ok    firewall rules for br-hermes active")
+            else:
+                warn("no firewall rules for br-hermes (fine if Hermes uses host networking)")
+
+    env_ok = os.path.isfile(cfg["env_file"])
+    if env_ok:
+        st = os.stat(cfg["env_file"])
+        with open(cfg["env_file"], encoding="utf-8") as f:
+            has_key = any(line.startswith("OPENROUTER_API_KEY=") for line in f)
+        check(has_key, f"{cfg['env_file']} has OPENROUTER_API_KEY")
+        check(st.st_uid == 0 and not st.st_mode & 0o077, f"{cfg['env_file']} readable by root only",
+              f"sudo chown root: {cfg['env_file']} && sudo chmod 600 {cfg['env_file']}")
+    else:
+        check(False, f"{cfg['env_file']} exists")
+
+    # The audit log: append-only, where the filesystem supports it
+    if os.path.exists(AUDIT_LOG) and shutil.which("lsattr"):
+        rc_attr, attrs = out(["lsattr", AUDIT_LOG])
+        if rc_attr == 0:
+            check("a" in attrs.split()[0] if attrs.split() else False, "audit log is append-only (chattr +a)",
+                  f"sudo chattr +a {AUDIT_LOG}  (if the filesystem can't, the log is a plain file)")
+        else:
+            warn(f"can't read the attributes of {AUDIT_LOG}: the filesystem may not support append-only")
+
+    # The LLM proxy: the API key stays out of agent containers
+    if not cfg["llm_proxy"]:
+        warn("llm_proxy = false: agent containers get the model API key itself")
+    elif cfg["provider"] not in LLM_UPSTREAMS:
+        check(False, f"provider {cfg['provider']} has a LLM proxy",
+              "agents won't start: there is no proxy for it yet; set llm_proxy = false to give them the key itself")
+    elif env_ok and shutil.which("docker"):
+        try:
+            px = ensure_proxies(cfg)
+            check(bool(px["llm"]), f"LLM proxy running ({LLM_PROXY}); agents never see the API key",
+                  f"docker logs {LLM_PROXY}")
+        except (DeployError, SystemExit) as e:
+            check(False, "LLM proxy starts", str(e))
+        rc_allow, _ = out(["iptables", "-n", "-L", ALLOW_CHAIN])
+        check(rc_allow == 0, f"firewall chain {ALLOW_CHAIN} (agents to the proxies)",
+              "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+        limit = key_limit(cfg)
+        if limit is None:
+            warn("couldn't ask OpenRouter about the key's credit limit")
+        elif limit == "none":
+            warn("the OpenRouter key has no credit limit: set one at https://openrouter.ai/settings/keys, "
+                 "so a runaway agent can't spend without bounds")
+        else:
+            print(f"ok    OpenRouter key: {limit}")
+    if any_egress_allowlist():
+        check(restricted_exists(cfg), f"network {cfg['restricted_network']} (egress allowlist)")
+        check(container_networks(EGRESS_PROXY) is not None, f"egress proxy running ({EGRESS_PROXY})",
+              f"docker logs {EGRESS_PROXY}")
+
+    try:
+        gid = grp.getgrnam(GIT_GROUP).gr_gid
+        st = os.stat(GIT_ROOT)
+        check(st.st_uid == 0 and st.st_gid == gid and not st.st_mode & 0o007,
+              f"{GIT_ROOT} owned by root:{GIT_GROUP}, closed to others")
+    except (KeyError, FileNotFoundError):
+        warn(f"group '{GIT_GROUP}' or {GIT_ROOT} missing (created by the first skyard init)")
+
+    for name in (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []):
+        pcfg = load_config(name)
+        gd = gitdir(name)
+        ok = os.path.isdir(gd) and git(gd, "config", "core.hooksPath", check=False).stdout.strip() == "/dev/null" \
+            and git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{pcfg['branch']}", check=False).returncode == 0
+        check(ok, f"project {name}: repo hardened, branch {pcfg['branch']} exists")
+
+    stale = []
+    if os.path.isdir(RUNS_DIR):
+        for f in os.listdir(RUNS_DIR):
+            if f.endswith(".json"):
+                r = read_json(f"{RUNS_DIR}/{f}")
+                if r and run_is_stale(r):
+                    stale.append(r)
+    for r in stale:
+        if a.fix:
+            r.update({"status": "failed", "ended": now(), "message": "worker died (marked by skyard doctor)"})
+            write_json(run_path(r["run"]), r)
+            audit("run_stale_fixed", project=r["project"], run=r["run"])
+    check(not stale or a.fix, f"no stale runs ({len(stale)} found{', marked failed' if a.fix and stale else ''})",
+          "sudo skyard doctor --fix")
+
+    gh_projects = [(nm, gh_repo(load_config(nm))) for nm in
+                   (sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else [])]
+    gh_projects = [(nm, repo) for nm, repo in gh_projects if repo]
+    if gh_projects:
+        tok_file = cfg["github_env"]
+        ok = os.path.isfile(tok_file)
+        check(ok, f"{tok_file} exists")
+        if ok:
+            st = os.stat(tok_file)
+            check(st.st_uid == 0 and not st.st_mode & 0o077, f"{tok_file} readable by root only",
+                  f"sudo chown root: {tok_file} && sudo chmod 600 {tok_file}")
+            token = gh_token(cfg)
+            for nm, repo in gh_projects:
+                pcfg = load_config(nm)
+                code, data = gh_api(token, "GET", f"/repos/{repo}")
+                push = code == 200 and (data.get("permissions") or {}).get("push")
+                check(push, f"project {nm}: token can push to github.com/{repo}",
+                      "check the token's repository access and Contents: read and write")
+                if code == 200:
+                    code, b = gh_api(token, "GET", f"/repos/{repo}/branches/{pcfg['branch']}")
+                    if code == 200 and not b.get("protected"):
+                        warn(f"project {nm}: {pcfg['branch']} on GitHub is not protected (require pull requests)")
+                    if data.get("visibility") == "public" or data.get("private") is False:
+                        warn(f"project {nm}: public repo, so agent pull requests are public too")
+
+    if cfg.get("app_domain"):
+        check(bool(DOMAIN_RE.match(cfg["app_domain"])), f"app_domain {cfg['app_domain']}")
+        adir = f"{cfg['router_dir']}/caddy/skyard"
+        check(os.path.isdir(adir), f"router directory {adir} exists")
+        r = subprocess.run(["docker", "compose", "--project-directory", cfg["router_dir"], "exec", "-T",
+                            cfg["router_service"], "test", "-d", RELEASES], capture_output=True)
+        check(r.returncode == 0, f"router container sees {RELEASES}",
+              f"mount {RELEASES}:{RELEASES}:ro into the router service")
+        check(read_staging_auth(cfg) is not None, "staging login is set", "skyard staging-login")
+        ipt = lambda *r: subprocess.run(["iptables", "-C", *r], capture_output=True).returncode == 0
+        pool = cfg["deploy_subnet_pool"]
+        check(ipt("SKYARD-FWD", "-s", pool, "-d", "10.0.0.0/8", "-j", "DROP"),
+              f"firewall rules for app networks ({pool}) active",
+              "install the current /opt/skyard/sbin/firewall, then: systemctl restart skyard-firewall")
+        if otp_secret(cfg):
+            st = read_json(otp_state_path(), {})
+            check(not st.get("locked"), "prod approvals not locked", "skyard otp-unlock")
+        else:
+            warn("no authenticator set up; prod deploys need: skyard otp-setup")
+        token = read_env(cfg["approval_ntfy_env"]).get("NTFY_TOKEN")
+        check(bool(token), f"{cfg['approval_ntfy_env']} has NTFY_TOKEN")
+        if token:
+            for label, auth, want in (("the skyard user can read", token, True),
+                                      ("anonymous users cannot read", None, False)):
+                ok, info = ntfy_can_read(cfg, auth)
+                if ok is None:
+                    warn(f"ntfy topic {cfg['approval_ntfy_topic']}: cannot check ({info})")
+                    break
+                check(ok == want, f"ntfy topic {cfg['approval_ntfy_topic']}: {label}",
+                      "replies need read and write for the skyard user and your phone's user, nothing for "
+                      f"anyone else: ntfy access skyard {cfg['approval_ntfy_topic']} rw; "
+                      "auth-default-access: deny-all")
+        rc, _ = out(["systemctl", "is-active", "--quiet", "skyard-approvals.service"])
+        if rc == 0:
+            check(True, "skyard-approvals.service is running (replies in the ntfy topic work)")
+        else:
+            warn("skyard-approvals.service is not running: codes only work through skyard approve "
+                 "(systemctl enable --now skyard-approvals)")
+        waiting = [r for r in all_requests() if r["status"] in ("pending", "queued")]
+        if waiting:
+            warn(f"{len(waiting)} request(s) waiting for approval: skyard requests")
+    else:
+        warn("deploys off (no app_domain in skyard.toml)")
+
+    routes = notify_routes(cfg)
+    if routes.get("runs"):
+        base = routes["runs"]["url"].split("/webhooks/")[0]
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+                check(r.status == 200, f"webhook receiver {base} healthy")
+        except (urllib.error.URLError, OSError) as e:
+            check(False, f"webhook receiver {base} reachable", str(e))
+        for name, r in routes.items():
+            check(os.path.isfile(r["secret_file"]), f"[notify.{name}] secret file exists",
+                  f"secret_file = {r['secret_file']!r}")
+        if any(r["where"].startswith("notify (old") for r in routes.values()):
+            warn("[notify] uses the old flat keys (still work); new layout: [notify.runs] url + secret_file, "
+                 "optional [notify.deploys] url + secret_file")
+    else:
+        warn("notifications off (no [notify.runs] in skyard.toml)")
+
+    print(f"\n{'All good.' if not problems else f'{problems} problem(s).'}")
+    sys.exit(1 if problems else 0)

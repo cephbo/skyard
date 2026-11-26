@@ -63,6 +63,10 @@ FILES=(
   "systemd/host-firewall.service|/etc/systemd/system/host-firewall.service|644|reload"
   "systemd/skyard-approvals.service|/etc/systemd/system/skyard-approvals.service|644|reload,restart:skyard-approvals.service"
 )
+# The CLI's code: every part in lib/skyard/ (bin/skyard loads them).
+for f in "$REPO"/lib/skyard/*.py; do
+  FILES+=("lib/skyard/$(basename "$f")|/opt/skyard/lib/skyard/$(basename "$f")|644|cli,restart:skyard-approvals.service")
+done
 # Units added to systemd/ later, and not listed above, are installed with a daemon-reload
 # and a note; a migration enables them if they should run.
 for f in "$REPO"/systemd/*; do
@@ -128,7 +132,7 @@ save_done() {
                 "templates": dict(l.split("\t") for l in lines(env["TPL"]))}'
 }
 # The completion script your workstation got from the server: changes when commands or options do.
-completion_sha() { python3 -I "$REPO/bin/skyard" completion zsh 2>/dev/null | sha256sum | cut -d' ' -f1; }
+completion_sha() { /opt/skyard/bin/skyard completion zsh 2>/dev/null | sha256sum | cut -d' ' -f1; }   # the installed CLI (run as root, it only loads root-owned parts)
 
 if ((MARK)); then
   save_migrations "${MIGRATIONS[@]}"

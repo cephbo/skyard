@@ -227,7 +227,8 @@ can be misled, and limits what that can cost:
 ## This repo
 
 ```
-bin/skyard, bin/skyard-gate      CLI and SSH gate
+bin/skyard, bin/skyard-gate      CLI (a small loader) and SSH gate
+lib/skyard/                      the CLI's code, split by topic (deploy.py: the deployment engine)
 sbin/firewall                    container firewall (iptables)
 systemd/                         skyard-firewall, skyard-autodeploy (timer), host-firewall
 nftables/host.nft                host inbound policy (template, adjust before enabling)
@@ -484,7 +485,7 @@ sudo ./update.sh
 
 | Changed in the repo | What update.sh does |
 |---|---|
-| `bin/skyard` | installs it, runs `skyard setup` and `skyard router-sync`, refreshes the shell completion |
+| `bin/skyard`, `lib/skyard/*.py` | installs them, runs `skyard setup` and `skyard router-sync`, refreshes the shell completion |
 | `bin/skyard-gate`, `hermes/skyard` | installs them (they apply right away) |
 | `sbin/firewall` | installs it, restarts `skyard-firewall` |
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |

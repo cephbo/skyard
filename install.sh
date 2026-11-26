@@ -100,6 +100,8 @@ fi
 say "Files in /opt/skyard"
 install -d -m 755 /opt/skyard/bin /opt/skyard/sbin /opt/skyard/hermes/bin /opt/skyard/hermes/skills/skyard
 install -m 755 -o root -g root "$REPO/bin/skyard" "$REPO/bin/skyard-gate" /opt/skyard/bin/
+install -d -m 755 -o root -g root /opt/skyard/lib /opt/skyard/lib/skyard
+install -m 644 -o root -g root "$REPO"/lib/skyard/*.py /opt/skyard/lib/skyard/
 install -m 755 -o root -g root "$REPO/sbin/firewall" /opt/skyard/sbin/firewall
 install -m 755 -o root -g root "$REPO/hermes/skyard" /opt/skyard/hermes/bin/skyard
 install -m 644 -o root -g root "$REPO/hermes/SKILL.md" /opt/skyard/hermes/skills/skyard/SKILL.md
