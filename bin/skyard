@@ -32,12 +32,13 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.25.0"
+VERSION = "0.25.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -821,24 +822,42 @@ def pi_files(name, session):
     return sorted(files)
 
 
+_PI_CACHE = {}            # path -> {"ino", "off", "rest", "entries"}: what was read so far
+_PI_LOCK = threading.Lock()
+
+
 def read_jsonl(path, limit=PI_LOG_MAX):
+    """The JSON objects of a .jsonl file pi writes. Kept between calls and only the new end is
+    read (pi only appends), so a live view of a long session stays cheap. A file bigger than
+    limit is read from its last limit bytes."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return []
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+    with os.fdopen(fd, "rb") as f, _PI_LOCK:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
             return []
-        data = f.read(limit)
-    out = []
-    for line in data.decode("utf-8", "replace").splitlines():
-        try:
-            obj = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(obj, dict):
-            out.append(obj)
-    return out
+        c = _PI_CACHE.get(path)
+        if not c or c["ino"] != st.st_ino or st.st_size < c["off"]:
+            start = max(0, st.st_size - limit)
+            c = {"ino": st.st_ino, "off": start, "rest": b"", "entries": [], "cut": start > 0}
+        f.seek(c["off"])
+        data = c["rest"] + f.read(min(limit, st.st_size - c["off"]))
+        c["off"] += len(data) - len(c["rest"])
+        lines = data.split(b"\n")
+        c["rest"] = lines.pop()   # an unfinished last line: next time
+        if c.pop("cut", False) and lines:
+            lines = lines[1:]     # started in the middle of a line
+        for line in lines:
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(obj, dict):
+                c["entries"].append(obj)
+        _PI_CACHE[path] = c
+        return list(c["entries"])
 
 
 def parse_ts(s):
@@ -956,6 +975,27 @@ def run_window(rec):
     return since, until
 
 
+def run_conversation_lines(rec, all_runs=False, full=False, thinking=False):
+    """pi's conversation in a run (or the whole session), plus a headless run's errors. None if
+    pi's files have nothing for it."""
+    if not os.path.isdir(sess_dir(rec["project"], rec["session"])):
+        return None
+    window = (None, None) if all_runs else run_window(rec)
+    lines = render_conversation(pi_messages(rec["project"], rec["session"], *window), full, thinking)
+    if not lines:
+        return None
+    if lines[0] == "":
+        lines = lines[1:]
+    pth = run_path(rec["run"], "log")
+    errors = ""
+    if not all_runs and os.path.exists(pth):
+        with open(pth, encoding="utf-8", errors="replace") as f:
+            errors = f.read(200_000).strip()
+    if errors:
+        lines += ["", "===== errors ====="] + clean_text(errors).splitlines()
+    return lines
+
+
 def run_first_prompt(rec):
     """The first thing you wrote to pi in an interactive run (for lists), or None."""
     if rec.get("kind") == "deploy" or rec.get("prompt") or not os.path.isdir(sess_dir(rec["project"], rec["session"])):
@@ -982,8 +1022,15 @@ def run_label(rec):
             if stored is not None:
                 stored["first_prompt"] = rec["first_prompt"]
                 write_json(run_path(rec["run"]), stored)
-        text = rec.get("first_prompt") or (run_first_prompt(rec) if rec.get("status") in ("running", "detached") else None)
-        text = text or "(interactive)"
+        if not rec.get("first_prompt") and rec.get("status") in ("running", "detached"):
+            found = run_first_prompt(rec)
+            if found:   # keep it once there is one; until then it's looked up again
+                rec["first_prompt"] = found
+                stored = read_json(run_path(rec["run"]))
+                if stored is not None:
+                    stored["first_prompt"] = found
+                    write_json(run_path(rec["run"]), stored)
+        text = rec.get("first_prompt") or "(interactive)"
     return ((text or "").splitlines() or [""])[0]
 
 
@@ -2914,6 +2961,18 @@ def take_open_requests(ws):
     return [l for l in lines if URL_RE.match(l)]
 
 
+def drain_terminal_input(wait=0.15):
+    """Neovim and pi ask the terminal things (its name, colours, keyboard modes). Answers that
+    arrive after they quit would reach the UI as key presses: the "i" in a terminal's name
+    started interactive pi. Wait a moment, then throw away whatever is waiting."""
+    import termios
+    try:
+        time.sleep(wait)
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (OSError, termios.error, ValueError):
+        pass
+
+
 def self_cmd(*args):
     return [sys.executable, "-I", os.path.realpath(__file__), *args]
 
@@ -3045,6 +3104,7 @@ class SkyardUI:
         self.rects = {}          # panel -> (y, x, h, w), for the mouse
         self.scroll = {}         # main view key -> first line (None: follow the end)
         self.views = {}          # main view key -> (time loaded, lines)
+        self.loading = {}        # main view key -> since when it is being loaded
         self.view_wanted = None
         self.cmdlog = []         # {"cmd", "lines", "state": queued|running|ok|failed}
         self.jobs = []
@@ -3053,7 +3113,8 @@ class SkyardUI:
         self.dirty = False
         self.tick = 0
         threading.Thread(target=self.job_worker, daemon=True).start()
-        threading.Thread(target=self.view_worker, daemon=True).start()
+        self.viewer = threading.Thread(target=self.view_worker, daemon=True)
+        self.viewer.start()
 
     # -- data ------------------------------------------------------------------------
     def refresh(self):
@@ -3161,9 +3222,16 @@ class SkyardUI:
         if pane == "sessions" and tab == "Commits":
             return ["log", p, "-s", rid, "-n", "100"], 10
         if pane == "sessions" and tab == "Conversation":
-            return ["logs", rid, "-a", "-n", "3000"], (3 if r["container_running"] else 0)
+            last = read_json(run_path(r["last_run"])) if r.get("last_run") else None
+            rec = last or {"project": p, "session": rid, "run": "-", "started": None}
+            return (lambda: run_conversation_lines(rec, all_runs=True) or ["(no conversation yet)"]), (
+                3 if r["container_running"] else 0)
         if pane == "runs":
-            return ["logs", rid, "-n", "2000"], (2 if r["status"] == "running" else 0)
+            if r.get("kind") == "deploy":
+                return ["logs", rid, "-n", "2000"], (2 if r["status"] == "running" else 0)
+            rec = dict(r)
+            return (lambda: (run_conversation_lines(rec) or self.cli_lines(["logs", rid, "--raw", "-n", "2000"]))[-3000:]), (
+                2 if r["status"] in ("running", "detached") else 0)
         if pane == "deployments" and tab == "Logs":
             return ["logs", p, rid, "-n", "500"], 3
         if pane == "deployments" and tab == "Last deploy":
@@ -3185,8 +3253,13 @@ class SkyardUI:
             got = self.views.get(key)
             if got is None or (every and time.monotonic() - got[0] > every):
                 self.view_wanted = (key, argv)
+                self.loading.setdefault(key, time.monotonic())
                 self.wake.set()
-        return got[1] if got else ["loading…"]
+            since = self.loading.get(key)
+        if got:
+            return got[1]
+        secs = int(time.monotonic() - since) if since else 0
+        return [f"loading… ({secs}s)" if secs >= 2 else "loading…"]
 
     def view_worker(self):
         while True:
@@ -3198,13 +3271,20 @@ class SkyardUI:
                 continue
             key, argv = want
             try:
-                r = subprocess.run(self_cmd(*argv), capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                   timeout=60)
-                lines = (r.stdout + r.stderr).rstrip("\n").replace("\t", "    ").splitlines() or ["(empty)"]
-            except subprocess.TimeoutExpired:
-                lines = ["(timed out)"]
+                lines = argv() if callable(argv) else self.cli_lines(argv)
+            except Exception as e:   # never let the worker die: every later view would stay "loading…"
+                lines = [f"(could not load this view: {type(e).__name__}: {e})"]
             with self.lock:
-                self.views[key] = (time.monotonic(), lines)
+                self.views[key] = (time.monotonic(), lines or ["(empty)"])
+                self.loading.pop(key, None)
+
+    def cli_lines(self, argv):
+        try:
+            r = subprocess.run(self_cmd(*argv), capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=60)
+        except subprocess.TimeoutExpired:
+            return ["(timed out)"]
+        return [clean_text(l) for l in (r.stdout + r.stderr).rstrip("\n").splitlines()] or ["(empty)"]
 
     def details(self, pane, r):
         if pane == "projects":
@@ -3314,7 +3394,9 @@ class SkyardUI:
                 input(f"\nskyard {args[0]} ended with exit code {rc}. Enter returns to the UI. ")
             except EOFError:
                 pass
+        drain_terminal_input()
         curses.reset_prog_mode()
+        curses.flushinp()
         if self.scr:
             self.scr.clear()
         self.refresh()
@@ -3796,6 +3878,9 @@ class SkyardUI:
         scr.timeout(150)
         self.refresh()
         while True:
+            if not self.viewer.is_alive():   # should not happen; if it does, views would hang
+                self.viewer = threading.Thread(target=self.view_worker, daemon=True)
+                self.viewer.start()
             if self.dirty or time.monotonic() - self.loaded > 3:
                 self.refresh()
             self.tick += 1
@@ -4367,19 +4452,11 @@ def cmd_logs(a):
     rec = load_run(a.run)
     a.run = rec["run"]
     if rec.get("kind") != "deploy" and not getattr(a, "raw", False):
-        if os.path.isdir(sess_dir(rec["project"], rec["session"])):
-            window = (None, None) if getattr(a, "all_runs", False) else run_window(rec)
-            lines = render_conversation(pi_messages(rec["project"], rec["session"], *window),
-                                        getattr(a, "full", False), getattr(a, "thinking", False))
-            if lines:
-                if lines[0] == "":
-                    lines = lines[1:]
-                print("\n".join(lines[-a.tail:] if a.tail else lines))
-                pth = run_path(a.run, "log")
-                errors = open(pth, encoding="utf-8", errors="replace").read().strip() if os.path.exists(pth) else ""
-                if errors and not getattr(a, "all_runs", False):
-                    print(f"\n===== errors =====\n{clean_text(errors)}")
-                return
+        lines = run_conversation_lines(rec, getattr(a, "all_runs", False), getattr(a, "full", False),
+                                       getattr(a, "thinking", False))
+        if lines:
+            print("\n".join(lines[-a.tail:] if a.tail else lines))
+            return
         if rec["mode"] == "interactive":
             print("(no conversation found for this run in pi's files)")
             return
@@ -7355,7 +7432,12 @@ def render_zsh(cmds):
         out.append("    " + zsh_quote(f"{c['name']}:{c['help']}"))
     out += ["  )",
             "  if (( CURRENT == 2 )); then",
-            "    _describe -t commands 'skyard command' cmds",
+            "    if [[ $words[2] == -* ]]; then",
+            "      local -a opts; opts=('--version:show the version' '--help:show the help')",
+            "      _describe -t options 'skyard option' opts",
+            "    else",
+            "      _describe -t commands 'skyard command' cmds",
+            "    fi",
             "    return",
             "  fi",
             "  local cmd=$words[2]",
@@ -7411,7 +7493,7 @@ def render_bash(cmds):
            "_skyard() {",
            '  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} cmd=${COMP_WORDS[1]} list=""',
            "  if (( COMP_CWORD == 1 )); then",
-           '    COMPREPLY=($(compgen -W "' + " ".join(c["name"] for c in cmds) + '" -- "$cur")); return',
+           '    COMPREPLY=($(compgen -W "' + " ".join(c["name"] for c in cmds) + ' --version --help" -- "$cur")); return',
            "  fi",
            "  local flags=\"\" _skyard_vflags=\"\"",
            "  case $cmd in"]
