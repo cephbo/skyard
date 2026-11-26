@@ -65,8 +65,8 @@ DEFAULTS = {
     "image": "ghcr.io/hambn/pi-agent:ubuntu-browser",
     "runtime": "runsc",                # gVisor; "runc" = Docker's default runtime
     "network": "skyard-net",
-    "model_proxy": True,               # agents reach the model API through a proxy holding the key
-    "proxy_image": "caddy:2-alpine",   # the model proxy (Caddy)
+    "llm_proxy": True,               # agents reach the model API through a proxy holding the key
+    "proxy_image": "caddy:2-alpine",   # the LLM proxy (Caddy)
     "egress": "open",                  # per project: "allowlist" limits agents to egress_allow
     "egress_allow": "",                # per project: extra domains for egress = "allowlist"
     "egress_proxy_image": "python:3.13-alpine",
@@ -143,7 +143,7 @@ env_file = "/etc/skyard/secrets/openrouter.env"
 
 provider = "openrouter"
 model = "deepseek/deepseek-v4.1-flash-1017"
-# model_proxy = true         # agents reach the model through a proxy that holds the key; they never see it
+# llm_proxy = true         # agents reach the model through a proxy that holds the key; they never see it
 
 # Guards, usually set per project (skyard config <p> set ...):
 # egress = "open"            # "allowlist": agents reach only package registries, GitHub and egress_allow
@@ -1171,39 +1171,39 @@ def session_volumes(cfg, name, session):
                    "-e", "PI_CODING_AGENT_DIR=/pi"] + agent_access(cfg, name, f"{sess_dir(name, session)}/pi")
 
 
-# --- Agent network access: the model proxy and the egress allowlist -----------------------
-# The model API key never enters an agent container. A small Caddy container (MODEL_PROXY) on
+# --- Agent network access: the LLM proxy and the egress allowlist -----------------------
+# The model API key never enters an agent container. A small Caddy container (LLM_PROXY) on
 # the agents' networks holds it and adds it to every request; agents get a dummy key and, in
 # pi's models.json, the proxy as the provider's address. A prompt-injected agent or a poisoned
 # package can then use the model through the proxy, but can't take the key elsewhere.
 #
 # With egress = "allowlist" (per project), agent containers run on RESTRICTED_NET, where the
-# firewall lets them reach only the two proxies: the model proxy, and EGRESS_PROXY, an HTTP
+# firewall lets them reach only the two proxies: the LLM proxy, and EGRESS_PROXY, an HTTP
 # CONNECT proxy that allows the domains in that project's list (package registries, GitHub,
 # and egress_allow). Each project has its own token in the proxy URL, so lists stay apart.
 
-MODEL_PROXY, MODEL_PROXY_PORT = "skyard-model-proxy", 8080
+LLM_PROXY, LLM_PROXY_PORT = "skyard-llm-proxy", 8080
 EGRESS_PROXY, EGRESS_PROXY_PORT = "skyard-egress-proxy", 3128
 ALLOW_CHAIN = "SKYARD-ALLOW"     # sbin/firewall jumps here first; skyard fills it
 AGENTS_IF, RESTRICTED_IF = "br-skyard", "br-skyard-r"
-MODEL_UPSTREAMS = {"openrouter": "openrouter.ai"}
-MODEL_PROXY_PATHS = "/api/v1/chat/* /api/v1/completions* /api/v1/responses* /api/v1/messages* /api/v1/models* /api/v1/generation*"
+LLM_UPSTREAMS = {"openrouter": "openrouter.ai"}
+LLM_PROXY_PATHS = "/api/v1/chat/* /api/v1/completions* /api/v1/responses* /api/v1/messages* /api/v1/models* /api/v1/generation*"
 EGRESS_DEFAULT = ["registry.npmjs.org", "registry.yarnpkg.com", "repo.yarnpkg.com", "nodejs.org",
                   "pypi.org", "files.pythonhosted.org", "proxy.golang.org", "sum.golang.org",
                   "github.com", "codeload.github.com", ".githubusercontent.com"]
 EGRESS_RE = re.compile(r"^(\*\.|\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 
 
-def model_proxy_caddyfile(cfg):
-    up = MODEL_UPSTREAMS[cfg["provider"]]
-    return f"""# skyard: the model proxy. Agents send requests here with a dummy key; this adds the real one.
+def llm_proxy_caddyfile(cfg):
+    up = LLM_UPSTREAMS[cfg["provider"]]
+    return f"""# skyard: the LLM proxy. Agents send requests here with a dummy key; this adds the real one.
 {{
 	admin off
 	auto_https off
 	persist_config off
 }}
-:{MODEL_PROXY_PORT} {{
-	@api path {MODEL_PROXY_PATHS}
+:{LLM_PROXY_PORT} {{
+	@api path {LLM_PROXY_PATHS}
 	handle @api {{
 		reverse_proxy https://{up} {{
 			header_up Host {up}
@@ -1213,14 +1213,14 @@ def model_proxy_caddyfile(cfg):
 		}}
 	}}
 	handle {{
-		respond "not allowed through the skyard model proxy" 403
+		respond "not allowed through the skyard LLM proxy" 403
 	}}
 }}
 """
 
 
 def net_ips(net):
-    """(subnet, model proxy IP, egress proxy IP) of a Docker network: its last two addresses."""
+    """(subnet, LLM proxy IP, egress proxy IP) of a Docker network: its last two addresses."""
     r = subprocess.run(["docker", "network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", net],
                        capture_output=True, text=True)
     sub = (r.stdout.split() or [None])[0] if r.returncode == 0 else None
@@ -1307,9 +1307,9 @@ def restricted_exists(cfg):
 
 
 def ensure_proxies(cfg, need_egress=False):
-    """Start what agents need to get out: the model proxy (unless model_proxy = false) and, for
+    """Start what agents need to get out: the LLM proxy (unless llm_proxy = false) and, for
     allowlist projects, the restricted network and the egress proxy. Returns
-    {"model": {net: ip}, "egress": {net: ip}} of what runs."""
+    {"llm": {net: ip}, "egress": {net: ip}} of what runs."""
     os.makedirs(STATE, exist_ok=True)
     fd = os.open(f"{STATE}/proxy.lock", os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)   # two runs starting at once must not both (re)start them
@@ -1320,29 +1320,29 @@ def ensure_proxies(cfg, need_egress=False):
 
 
 def _ensure_proxies(cfg, need_egress):
-    out = {"model": {}, "egress": {}}
+    out = {"llm": {}, "egress": {}}
     if need_egress:
         ensure_restricted_network(cfg)
     restricted = need_egress or restricted_exists(cfg)
     _, m_ip, e_ip = net_ips(cfg["network"])
     _, rm_ip, re_ip = net_ips(cfg["restricted_network"]) if restricted else (None, None, None)
     rules = []
-    if cfg["model_proxy"] and cfg["provider"] in MODEL_UPSTREAMS and m_ip:
+    if cfg["llm_proxy"] and cfg["provider"] in LLM_UPSTREAMS and m_ip:
         nets = {cfg["network"]: m_ip, **({cfg["restricted_network"]: rm_ip} if rm_ip else {})}
         conf = f"{STATE}/proxy/Caddyfile"
         with open(cfg["env_file"], "rb") as f:   # a new key needs a restart too
-            text = model_proxy_caddyfile(cfg) + f"# key {hashlib.sha256(f.read()).hexdigest()[:16]}\n"
+            text = llm_proxy_caddyfile(cfg) + f"# key {hashlib.sha256(f.read()).hexdigest()[:16]}\n"
         changed = not os.path.isfile(conf) or open(conf).read() != text
         if changed:
             write_state_file(conf, text)
-        running = container_networks(MODEL_PROXY)
+        running = container_networks(LLM_PROXY)
         if changed or running is None or not set(nets) <= running:
-            start_proxy(cfg, MODEL_PROXY, cfg["proxy_image"], [(conf, "/etc/caddy/Caddyfile")],
+            start_proxy(cfg, LLM_PROXY, cfg["proxy_image"], [(conf, "/etc/caddy/Caddyfile")],
                         ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
-                        nets, env_file=cfg["env_file"], label="model")
-            audit("model_proxy_start", networks=sorted(nets))
-        out["model"] = nets
-        rules += [(AGENTS_IF, m_ip, MODEL_PROXY_PORT)] + ([(RESTRICTED_IF, rm_ip, MODEL_PROXY_PORT)] if rm_ip else [])
+                        nets, env_file=cfg["env_file"], label="llm")
+            audit("llm_proxy_start", networks=sorted(nets))
+        out["llm"] = nets
+        rules += [(AGENTS_IF, m_ip, LLM_PROXY_PORT)] + ([(RESTRICTED_IF, rm_ip, LLM_PROXY_PORT)] if rm_ip else [])
     if restricted and not (need_egress or any_egress_allowlist()):
         if container_networks(EGRESS_PROXY) is not None:   # nobody needs it any more
             subprocess.run(["docker", "rm", "-f", EGRESS_PROXY], capture_output=True)
@@ -1441,7 +1441,7 @@ def agent_network(cfg):
 
 
 def write_pi_models(pi_dir, base_url):
-    """pi's models.json in the session's pi folder: the provider goes through the model proxy.
+    """pi's models.json in the session's pi folder: the provider goes through the LLM proxy.
     The folder is the agent's, so the file is replaced, never written through."""
     path = f"{pi_dir}/models.json"
     if os.path.lexists(path):
@@ -1454,18 +1454,18 @@ def write_pi_models(pi_dir, base_url):
 
 def agent_access(cfg, name, pi_dir):
     """Environment of an agent container for the model API and the internet."""
-    if cfg["model_proxy"] and cfg["provider"] not in MODEL_UPSTREAMS:
-        die(f"there is no model proxy for provider {cfg['provider']} yet, so agents would get the API key "
-            "itself. If that's what you want, set model_proxy = false (skyard.toml or project.toml).")
+    if cfg["llm_proxy"] and cfg["provider"] not in LLM_UPSTREAMS:
+        die(f"there is no LLM proxy for provider {cfg['provider']} yet, so agents would get the API key "
+            "itself. If that's what you want, set llm_proxy = false (skyard.toml or project.toml).")
     egress = cfg["egress"] == "allowlist"
     px = ensure_proxies(cfg, need_egress=egress)
     net = agent_network(cfg)
-    model_ip = px["model"].get(net)
+    model_ip = px["llm"].get(net)
     if os.path.isdir(pi_dir):
-        write_pi_models(pi_dir, f"http://{MODEL_PROXY}:{MODEL_PROXY_PORT}/api/v1" if model_ip else None)
+        write_pi_models(pi_dir, f"http://{LLM_PROXY}:{LLM_PROXY_PORT}/api/v1" if model_ip else None)
     if model_ip:
         args = ["-e", f"{cfg['provider'].upper()}_API_KEY=key-is-added-by-the-skyard-proxy",
-                "--add-host", f"{MODEL_PROXY}:{model_ip}"]
+                "--add-host", f"{LLM_PROXY}:{model_ip}"]
     else:
         args = ["--env-file", cfg["env_file"]]
     if egress:
@@ -1473,7 +1473,7 @@ def agent_access(cfg, name, pi_dir):
         if not ip:
             die("the egress proxy didn't start; see: skyard doctor")
         url = f"http://{name}:{egress_token(name)}@{EGRESS_PROXY}:{EGRESS_PROXY_PORT}"
-        no = f"{MODEL_PROXY},localhost,127.0.0.1"
+        no = f"{LLM_PROXY},localhost,127.0.0.1"
         args += ["--add-host", f"{EGRESS_PROXY}:{ip}"]
         for k, v in (("HTTPS_PROXY", url), ("HTTP_PROXY", url), ("https_proxy", url), ("http_proxy", url),
                      ("NO_PROXY", no), ("no_proxy", no), ("NODE_USE_ENV_PROXY", "1")):
@@ -2027,8 +2027,8 @@ def prepare_pi_dir(name, session, meta, box=None):
         if entry.name != "sessions":
             remove_path(entry.path)
     pcfg = load_config(name)
-    model_ip = ensure_proxies(pcfg, need_egress=pcfg["egress"] == "allowlist")["model"].get(agent_network(pcfg))
-    write_pi_models(pi, f"http://{MODEL_PROXY}:{MODEL_PROXY_PORT}/api/v1" if model_ip else None)
+    model_ip = ensure_proxies(pcfg, need_egress=pcfg["egress"] == "allowlist")["llm"].get(agent_network(pcfg))
+    write_pi_models(pi, f"http://{LLM_PROXY}:{LLM_PROXY_PORT}/api/v1" if model_ip else None)
     src = f"{proj_etc(name)}/AGENTS.md"
     if os.path.exists(src):
         with open(src, encoding="utf-8") as f:
@@ -5403,6 +5403,102 @@ def cmd_prune(a):
     report_sessions(removed, kept, a.dry_run)
     verb = "Would remove" if a.dry_run else "Removed"
     print(f"{verb} {runs} run record(s) and {len(releases)} unused release(s).")
+    if a.name:
+        return   # Docker leftovers belong to no single project
+    leftovers = docker_leftovers()
+    if leftovers and not a.dry_run:
+        subprocess.run(["docker", "rm", *[cid for cid, _ in leftovers]], capture_output=True)
+    if leftovers:
+        print(f"{verb} {len(leftovers)} stopped skyard container(s): {', '.join(n for _, n in leftovers[:5])}"
+              + (" …" if len(leftovers) > 5 else ""))
+    images = unused_images()
+    if not images:
+        return
+    size = human_size(sum(i["size"] for i in images))
+    what = f"{len(images)} unused Docker image(s) ({size})"
+    if a.dry_run:
+        print(f"Would remove {what} with --images (or when asked at a terminal):")
+        for i in images:
+            print(f"  {i['name']}")
+        return
+    go = getattr(a, "images", False)
+    if not go and sys.stdin.isatty() and sys.stdout.isatty():
+        for i in images:
+            print(f"  {i['name']}  {human_size(i['size'])}")
+        go = input(f"Also remove {what}? [y/N] ").strip().lower() in ("y", "yes")
+    if go:
+        gone = [i for i in images if subprocess.run(["docker", "image", "rm", i["ref"]],
+                                                    capture_output=True).returncode == 0]
+        audit("prune_images", images=[i["name"] for i in gone])
+        print(f"Removed {len(gone)} Docker image(s) ({human_size(sum(i['size'] for i in gone))}).")
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def docker_leftovers():
+    """Stopped containers skyard started (they carry its labels); never running ones, never others."""
+    r = subprocess.run(["docker", "ps", "-a", "--filter", "status=exited", "--filter", "status=created",
+                        "--filter", "status=dead", "--format", "{{.ID}}\t{{.Names}}\t{{.Labels}}"],
+                       capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        cid, _, rest = line.partition("\t")
+        name, _, labels = rest.partition("\t")
+        if any(l.startswith("skyard.") for l in labels.split(",")):
+            out.append((cid, name))
+    return out
+
+
+def skyard_image_refs():
+    """The images skyard is configured to use: agents, runtimes, proxies (globally and per project)."""
+    cfgs = [load_config()] + [load_config(p) for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
+                              if os.path.isdir(proj_etc(p))]
+    refs = set()
+    for c in cfgs:
+        refs |= {c["image"], c["proxy_image"], c["egress_proxy_image"]}
+        for rt in c["runtimes"].values():
+            refs |= {v for k, v in rt.items() if k in ("build", "run") and isinstance(v, str)}
+    return refs
+
+
+def image_repo(ref):
+    """repo of repo:tag (registry ports kept): ghcr.io/x/y:t -> ghcr.io/x/y, localhost:5000/x -> itself."""
+    last = ref.rsplit("/", 1)[-1]
+    return ref[: len(ref) - len(last)] + last.split(":", 1)[0].split("@", 1)[0]
+
+
+def unused_images():
+    """Images prune may remove: untagged leftovers of updates, and other versions of the images
+    skyard uses that no container needs. Never the images of your other containers."""
+    refs = skyard_image_refs()
+    repos = {image_repo(r) for r in refs}
+    def ids(names):
+        if not names:
+            return set()
+        r = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", *names], capture_output=True, text=True)
+        return set(r.stdout.split())
+    keep = ids(sorted(refs))
+    r = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)
+    keep |= ids(sorted(set(r.stdout.split())))
+    r = subprocess.run(["docker", "images", "--no-trunc", "--format", "{{.ID}}\t{{.Repository}}\t{{.Tag}}"],
+                       capture_output=True, text=True)
+    out, seen = [], set()
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        iid, repo, tag = (line.split("\t") + ["", ""])[:3]
+        dangling = repo == "<none>"
+        if iid in keep or iid in seen or not (dangling or repo in repos):
+            continue
+        seen.add(iid)
+        size = subprocess.run(["docker", "image", "inspect", "-f", "{{.Size}}", iid], capture_output=True, text=True)
+        out.append({"ref": iid if dangling or tag == "<none>" else f"{repo}:{tag}",
+                    "name": f"{repo}:{tag}" if not dangling else f"<untagged> {iid.split(':')[-1][:12]}",
+                    "size": int(size.stdout.strip() or 0) if size.returncode == 0 else 0})
+    return out
 
 
 def cmd_audit(a):
@@ -5763,19 +5859,19 @@ def cmd_doctor(a):
         else:
             warn(f"can't read the attributes of {AUDIT_LOG}: the filesystem may not support append-only")
 
-    # The model proxy: the API key stays out of agent containers
-    if not cfg["model_proxy"]:
-        warn("model_proxy = false: agent containers get the model API key itself")
-    elif cfg["provider"] not in MODEL_UPSTREAMS:
-        check(False, f"provider {cfg['provider']} has a model proxy",
-              "agents won't start: there is no proxy for it yet; set model_proxy = false to give them the key itself")
+    # The LLM proxy: the API key stays out of agent containers
+    if not cfg["llm_proxy"]:
+        warn("llm_proxy = false: agent containers get the model API key itself")
+    elif cfg["provider"] not in LLM_UPSTREAMS:
+        check(False, f"provider {cfg['provider']} has a LLM proxy",
+              "agents won't start: there is no proxy for it yet; set llm_proxy = false to give them the key itself")
     elif env_ok and shutil.which("docker"):
         try:
             px = ensure_proxies(cfg)
-            check(bool(px["model"]), f"model proxy running ({MODEL_PROXY}); agents never see the API key",
-                  f"docker logs {MODEL_PROXY}")
+            check(bool(px["llm"]), f"LLM proxy running ({LLM_PROXY}); agents never see the API key",
+                  f"docker logs {LLM_PROXY}")
         except (DeployError, SystemExit) as e:
-            check(False, "model proxy starts", str(e))
+            check(False, "LLM proxy starts", str(e))
         rc_allow, _ = out(["iptables", "-n", "-L", ALLOW_CHAIN])
         check(rc_allow == 0, f"firewall chain {ALLOW_CHAIN} (agents to the proxies)",
               "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
@@ -8665,6 +8761,9 @@ def build_parser():
                    help="also sessions without any commit, unused for --days (never unmerged work)")
     s.add_argument("--days", type=int, default=IDLE_EMPTY_DAYS, help=f"for -a (default {IDLE_EMPTY_DAYS})")
     s.add_argument("-n", "--dry-run", action="store_true", help="only show what would be removed")
+    s.add_argument("--images", action="store_true",
+                   help="also remove unused Docker images without asking (old versions of skyard's images, "
+                        "untagged leftovers)")
     s.set_defaults(fn=cmd_prune)
 
     s = sub.add_parser("audit", help="show the audit log")

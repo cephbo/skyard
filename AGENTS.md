@@ -58,9 +58,9 @@ Read README.md first: it explains the components, data flows and network limits.
 - **pi's conversation files are agent-writable:** read them only through `read_jsonl`/`pi_messages`
   (no links, size caps, active branch along parentId) and print agent text through `clean_text`.
   Unknown entry types are skipped, never an error.
-- **No secrets in agent containers:** the model key lives only in `skyard-model-proxy`
+- **No secrets in agent containers:** the model key lives only in `skyard-llm-proxy`
   (`agent_access`, `ensure_proxies`). Never pass `env_file` to an agent container again; new
-  providers need an entry in `MODEL_UPSTREAMS`. Files skyard writes into the agent-writable pi
+  providers need an entry in `LLM_UPSTREAMS`. Files skyard writes into the agent-writable pi
   folder go through `write_pi_models`-style replace-don't-follow writes.
 - **Egress allowlist:** agents of such projects run on `skyard-restricted` (bridge `br-skyard-r`);
   `sbin/firewall` drops everything from it except `SKYARD-ALLOW`, which `allow_set` fills with
