@@ -598,6 +598,16 @@ the times pi worked in it, numbered per session: `d0dc62df-1`, `d0dc62df-2`, …
   `skyard deployments` lists them with a state: running, deploying, failed (the last deploy
   failed; an older release may still be up), degraded or stopped.
 
+### Renaming and removing a project
+
+`skyard rename <p> <new>` moves everything named after the project: repo, settings, sessions,
+workspaces, releases, build cache, prod data backups and editor data. It refuses while sessions
+run, while the project is deployed (URLs contain its name), or while approval requests for it
+are waiting. Docker can't rename volumes, so data volumes of earlier deploys stay under the old
+name; skyard tells you which. `skyard rm <p>` deletes all of it, including the prod data backups
+in `/srv/skyard/backups/<p>` and those volumes, and lists everything before you confirm.
+Neither touches GitHub: the repo there, its branches and pull requests keep their names.
+
 ### Cleaning up
 
 `skyard sessions` and `skyard runs` show what is unfinished, like `docker ps`; `-a` shows all.
