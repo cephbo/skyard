@@ -529,6 +529,26 @@ can come from three places:
   before Neovim opens whether the run could start (session busy, stale base), so you don't
   write a prompt for nothing.
 
+### What happened in a run
+
+`skyard logs <run>` (or a session for its latest run) shows pi's conversation in that run, for
+interactive and headless runs alike, read from pi's own session files:
+
+```
+▌you     fix the login bug and add a test
+  pi     I'll look at the auth module first.
+  ▸ bash   npm test -- auth
+          ↳ error: FAIL auth
+  ▸ edit   src/auth/login.ts
+  pi     Fixed: the token expiry was compared in seconds …
+```
+
+`-a` shows the session's whole conversation, `--full` every tool's complete output,
+`--thinking` pi's thinking, `--raw` only what a headless pi printed (and its errors). Lists name
+an interactive run by the first thing you wrote in it. The files come from the agent's
+container, so skyard reads them carefully (no links, size limits) and strips terminal escape
+sequences; entries it doesn't know (a newer pi) are left out rather than failing.
+
 ### Sessions, runs and their IDs
 
 The session is what you work with: one task, one branch (`skyard/<session>`; sessions from before
@@ -570,8 +590,8 @@ and `]` switch):
 | Selected | Tabs |
 |---|---|
 | Project | Overview |
-| Session | Overview (branch, container, commits, last run), Diff, Log |
-| Run | Log (follows the end while it runs) |
+| Session | Overview (branch, container, commits, last run), Diff, Conversation (pi's, all runs), Commits |
+| Run | Log: pi's conversation in that run (follows the end while it runs) |
 | Deployment | Logs (what it prints, live), Last deploy (its deploy job), Info |
 
 Below that, the command log: actions run in the background, one at a time, with their output,

@@ -55,6 +55,9 @@ Read README.md first: it explains the components, data flows and network limits.
   (project.toml only; ignored in skyard.toml) moves prod alone; staging and previews stay under
   `app_domain` on purpose (unreviewed code off prod's site). Services get `APP_URL` (after
   `--env-file`, so it wins); `SKYARD_ENV` names are never "missing" from the env.
+- **pi's conversation files are agent-writable:** read them only through `read_jsonl`/`pi_messages`
+  (no links, size caps, active branch along parentId) and print agent text through `clean_text`.
+  Unknown entry types are skipped, never an error.
 - **Previews follow commits** (`maybe_preview`): after every run with new commits (interactive
   too) and when a session container stops with new commits; skipped if the preview already runs
   that commit or its last deploy of it failed.
