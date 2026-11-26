@@ -47,3 +47,43 @@ out = "\n".join(A.render_conversation(A.pi_messages("app", s)))
 print("ESC in output:", "\x1b" in out, "| BEL:", "\x07" in out)
 print("--- --raw: the old files")
 open(A.run_path(r1, "out"), "w").write("printed by pi\n"); logs(r1, raw=True)
+
+print("--- 0.25.1: pi files are read incrementally, and from the end when huge")
+big = f"{pd}/big.jsonl"
+open(big, "w").write(json.dumps({"type": "message", "id": "b1", "parentId": None, "timestamp": "2026-11-26T12:00:00Z",
+                                  "message": {"role": "user", "content": "first"}}) + "\n")
+print("first read:", len(A.read_jsonl(big)))
+with open(big, "a") as f:
+    f.write(json.dumps({"type": "message", "id": "b2", "parentId": "b1", "timestamp": "2026-11-26T12:00:01Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "second"}]}}) + "\n")
+    f.write('{"type": "message", "id": "b3"')   # pi is still writing this line
+print("appended (half line waits):", len(A.read_jsonl(big)), "| cached offset:", A._PI_CACHE[big]["off"] < os.path.getsize(big) or "rest kept")
+with open(big, "a") as f:
+    f.write(', "parentId": "b2", "timestamp": "2026-11-26T12:00:02Z", "message": {"role": "user", "content": "third"}}\n')
+print("line finished:", [e["id"] for e in A.read_jsonl(big)])
+huge = f"{R}/huge.jsonl"
+with open(huge, "w") as f:
+    for i in range(3000):
+        f.write(json.dumps({"type": "message", "id": f"h{i}", "parentId": f"h{i-1}" if i else None,
+                            "timestamp": "2026-11-26T13:00:00Z", "message": {"role": "user", "content": "x" * 200}}) + "\n")
+got = A.read_jsonl(huge, limit=50_000)
+print("huge file: read from its end:", got[-1]["id"] == "h2999", "| fewer than all:", len(got) < 3000, "| whole lines only:", all("id" in e for e in got))
+
+import time
+print("--- the UI's view worker survives a failing view")
+ui = A.SkyardUI()
+ui.view_wanted = (("runs", "x", "Log"), lambda: 1 / 0); ui.wake.set()
+for _ in range(50):
+    if ("runs", "x", "Log") in ui.views: break
+    time.sleep(0.05)
+print("view:", ui.views[("runs", "x", "Log")][1], "| worker alive:", ui.viewer.is_alive())
+ui.view_wanted = (("runs", "y", "Log"), lambda: ["fine"]); ui.wake.set()
+for _ in range(50):
+    if ("runs", "y", "Log") in ui.views: break
+    time.sleep(0.05)
+print("next view loads:", ui.views[("runs", "y", "Log")][1])
+
+print("--- completion: skyard --<TAB>")
+cm = A.completion_model()
+print("zsh:", "--version:show the version" in A.render_zsh(cm), "| bash:", "--version --help" in A.render_bash(cm))
+print("drain helper:", callable(A.drain_terminal_input))
