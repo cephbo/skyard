@@ -239,7 +239,9 @@ packaging/gvisor/PKGBUILD        gVisor package (the AUR ones lack its sidecar b
 install.sh                       set up a host from scratch (Arch Linux)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
-tests/                           scenario scripts with a fake docker (tests/run.sh)
+tests/                           scenario scripts with a fake docker (run.sh), static checks
+                                 (check.sh), end-to-end test on a real host (e2e.sh)
+CHANGELOG.md                     what changed in each version, and what to do when updating
 ```
 
 ## Install from scratch (Arch Linux)
@@ -813,3 +815,25 @@ tests/run.sh
 
 Scenario scripts that run the CLI against a fake `docker`. No root and no Docker needed. Each
 script prints what happened (`tests/out/<name>.txt`), and a non-zero exit means it crashed.
+
+```zsh
+tests/check.sh
+```
+
+Static checks: syntax, ruff (likely bugs, unused and undefined names), pyright in basic mode
+(types) and ShellCheck. A tool that isn't installed is skipped with a note (`pip install ruff
+pyright`, `pacman -S shellcheck`).
+
+```zsh
+sudo tests/e2e.sh [--model <model>] [--no-prod] [--keep]
+```
+
+The end-to-end test, on the host itself, with real Docker, gVisor, Caddy, the proxies and the
+firewall. It creates a throwaway project (`e2e-<date>`) and takes it through init, staging,
+prod, a headless agent run, its preview, a merge through the review gate, staging and prod
+again and a rollback of both. On the way it probes the restricted network from a gVisor
+container: no direct internet, the LLM proxy answers and refuses other paths, the egress proxy
+wants its token and allows only the allowlist. The three prod steps need your approval on the
+phone; `--no-prod` leaves them out. The agent run and the reviews cost a few cents. The project
+is removed at the end (`--keep` keeps it). Run it after updates that touch containers,
+networking, the firewall or deploys.

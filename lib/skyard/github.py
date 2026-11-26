@@ -47,7 +47,7 @@ def gh_git_env(token):
     return env
 
 
-def gh_api(token, method, path, body=None):
+def gh_api(token, method, path, body=None) -> tuple[int, Any]:
     """Returns (status, parsed JSON or text)."""
     req = urllib.request.Request(
         f"https://api.github.com{path}", method=method,
@@ -119,11 +119,11 @@ def gh_open_pr(token, repo, branch):
     return None
 
 
-def gh_publish(name, session, meta, rec, cfg):
+def gh_publish(name, session, meta, rec, cfg) -> tuple[Any, Any]:
     """Push the session branch to GitHub and open or update its pull request."""
     repo = gh_repo(cfg)
     if not repo:
-        return None
+        return None, "this project has no GitHub repo"
     token = gh_token(cfg)
     branch = meta["branch"]
     r = git(gitdir(name), "push", "-q", "--force", gh_url(repo),

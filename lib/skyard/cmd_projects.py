@@ -173,7 +173,7 @@ def cmd_init(a):
     print(f"  repo:   {gd}")
     print(f"  config: {pe}/project.toml and {pe}/AGENTS.md")
     print(f"Start a session:     sudo skyard run {name}")
-    print(f"Optional, in a checkout of your own:")
+    print("Optional, in a checkout of your own:")
     print(f"  git remote add skyard {gd}")
 
 
