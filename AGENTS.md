@@ -26,9 +26,10 @@ Read README.md first: it explains the components, data flows and network limits.
   giving back these locks, and starting and stopping the container, happen under `session_gate`,
   so whoever leaves last stops the container without racing someone who arrives.
 - **A session container left in tmux counts as in use:** `lock_session` refuses while it runs,
-  even with nobody attached. `leave_session` keeps it while skyard's own tmux sessions (`USER_TMUX`:
-  pi, edit, shell) exist; ones the agent starts for servers (`dev` or any other) don't count
-  (pi runs in the tmux session `pi`; a detached pi's run has status `detached` until the container stops);
+  even with nobody attached. `leave_session` keeps it while skyard's own tmux sessions exist: all
+  named `skyard-*` (`TMUX_PREFIX`: skyard-pi, -edit, -shell). Ones the agent starts for servers
+  (`dev` or any other name) don't count. A detached pi's run has status `detached` until the
+  container stops;
   `skyard prune` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
 - **The dev server is the project's `dev_command`** (owner's `project.toml`, or adopted from
   deploy-setup's `DEV_COMMAND:` line unless the owner set another), started only with
@@ -50,6 +51,11 @@ Read README.md first: it explains the components, data flows and network limits.
 - **No aliases:** the owner has no scripts depending on the CLI; rename commands outright.
 - **Deployments** (staging, prod, `preview-<id>`) are the running things; a deploy job is a run with
   `kind = deploy`. `deployment_ref` turns `<project> <target>` into one for logs/status.
+- **Previews follow commits** (`maybe_preview`): after every run with new commits (interactive
+  too) and when a session container stops with new commits; skipped if the preview already runs
+  that commit or its last deploy of it failed.
+- **skyard's own status lines go through `say()`** (blank line before a group, coloured label,
+  bold; plain without a terminal or with NO_COLOR), so they stand out after pi, Neovim or a shell.
 - **Unfinished means not merged** (`session_merged`: `meta["merged"]` from merge, an ancestor of the
   base branch, or a branch removed after commits). Lists show unfinished by default; `prune`
   never removes a session with unmerged commits.
