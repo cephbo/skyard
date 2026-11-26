@@ -1,4 +1,4 @@
-# skyard 0.26: the model proxy (the key stays out of agents), the egress allowlist
+# skyard 0.26: the LLM proxy (the key stays out of agents), the egress allowlist
 exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_devserver.py")).read().split('print("--- --dev-server without a dev_command")')[0])
 import subprocess as sp
 sp.run(["docker", "network", "create", "--driver", "bridge", "--subnet", "172.30.0.0/24", "skyard-net"])
@@ -9,16 +9,16 @@ def cont(name):
 def argval(args, flag):
     return [args[i + 1] for i, a in enumerate(args) if a == flag]
 
-print("--- the model proxy")
+print("--- the LLM proxy")
 cfg = A.load_config("app")
 px = A.ensure_proxies(cfg)
-p = cont(A.MODEL_PROXY)
-print("running:", px["model"], "| image:", p["args"][-5] if "caddy" in p["args"][-5] else [a for a in p["args"] if "caddy" in a][:1])
+p = cont(A.LLM_PROXY)
+print("running:", px["llm"], "| image:", p["args"][-5] if "caddy" in p["args"][-5] else [a for a in p["args"] if "caddy" in a][:1])
 print("only the proxy gets the key file:", argval(p["args"], "--env-file") == [cfg["env_file"]], "| read-only:", "--read-only" in p["args"],
       "| user:", argval(p["args"], "--user"), "| caps:", "--cap-drop=ALL" in p["args"])
 print("firewall exceptions:", RULES[-1])
 print("Caddyfile:", sorted(os.listdir(f"{A.STATE}/proxy")))
-again = A.ensure_proxies(cfg); print("second call keeps it:", cont(A.MODEL_PROXY)["args"] == p["args"])
+again = A.ensure_proxies(cfg); print("second call keeps it:", cont(A.LLM_PROXY)["args"] == p["args"])
 
 print("--- agent containers: a dummy key and the proxy")
 s = A.create_session("app", cfg, "proxy test", auto_title=True)[0]
@@ -37,9 +37,9 @@ os.remove(f"{pi}/models.json"); os.symlink(target, f"{pi}/models.json")
 A.write_pi_models(pi, "http://x/api/v1")
 print("target untouched:", open(target).read(), "| models.json is a file:", not os.path.islink(f"{pi}/models.json"))
 
-print("--- model_proxy = false: the key file, as before")
+print("--- llm_proxy = false: the key file, as before")
 _lc = A.load_config
-A.load_config = lambda *a: dict(_lc(*a), model_proxy=False)
+A.load_config = lambda *a: dict(_lc(*a), llm_proxy=False)
 args = A.pi_container_args(A.load_config("app"), "app", s, f"{s}-2")
 print("key file:", "--env-file" in args, "| models.json without proxy:", json.load(open(f"{pi}/models.json")))
 A.load_config = _lc
@@ -55,7 +55,7 @@ print("extra domains:", cfgset("egress_allow", "api.stripe.com, .example.org"))
 print("on:", cfgset("egress", "allowlist"))
 nets = json.load(open(STATE_FILE))["networks"]
 print("restricted network:", "skyard-restricted" in nets, nets.get("skyard-restricted"))
-print("model proxy also on it:", cont(A.MODEL_PROXY).get("connected"))
+print("LLM proxy also on it:", cont(A.LLM_PROXY).get("connected"))
 e = cont(A.EGRESS_PROXY)
 print("egress proxy:", argval(e["args"], "--network"), e.get("connected"), "| no key:", "--env-file" not in e["args"])
 print("firewall exceptions:", RULES[-1])
@@ -158,9 +158,9 @@ print("--- 0.26.1: fixes from the review")
 _lc = A.load_config
 A.load_config = lambda *a: dict(_lc(*a), provider="anthropic")
 try: A.agent_access(A.load_config("app"), "app", pi)
-except SystemExit as e: print("unknown provider with model_proxy: exit", e.code)
-A.load_config = lambda *a: dict(_lc(*a), provider="anthropic", model_proxy=False)
-print("... with model_proxy = false: key file:", "--env-file" in A.agent_access(A.load_config("app"), "app", pi))
+except SystemExit as e: print("unknown provider with llm_proxy: exit", e.code)
+A.load_config = lambda *a: dict(_lc(*a), provider="anthropic", llm_proxy=False)
+print("... with llm_proxy = false: key file:", "--env-file" in A.agent_access(A.load_config("app"), "app", pi))
 A.load_config = _lc
 print("egress on:", cfgset("egress", "allowlist"), "| proxy:", cont(A.EGRESS_PROXY) is not None)
 print("egress off:", cfgset("egress", "open"), "| proxy stopped:", cont(A.EGRESS_PROXY) is None,
@@ -197,3 +197,38 @@ s7 = A.create_session("app", A.load_config("app"), "to drop", auto_title=True)[0
 A.write_json(A.run_path(f"{s7}-1"), dict(ghost, run=f"{s7}-1", session=s7, status="done"))
 A.cmd_drop(ns(name="app", session=s7, yes=True))
 print("drop removes its run records:", not os.path.exists(A.run_path(f"{s7}-1")))
+
+print("--- prune: Docker leftovers and unused images")
+print("repos:", [A.image_repo(r) for r in ("caddy:2-alpine", "ghcr.io/hambn/pi-agent:ubuntu-browser", "localhost:5000/x/y:1", "node@sha256:ab")])
+_run = A.subprocess.run
+def canned(argv, *a, **kw):
+    if argv[:2] == ["docker", "images"]:
+        out = "sha256:old\tcaddy\t2.8-alpine\nsha256:cur\tcaddy\t2-alpine\nsha256:dang\t<none>\t<none>\nsha256:mine\tpostgres\t16\nsha256:used\tnode\t20\n"
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+    if argv[:3] == ["docker", "image", "inspect"]:
+        if "{{.Size}}" in argv:
+            return types.SimpleNamespace(returncode=0, stdout="200000000\n", stderr="")
+        known = {"caddy:2-alpine": "sha256:cur", "node:20": "sha256:used"}
+        return types.SimpleNamespace(returncode=0, stdout="\n".join(known.get(n, "") for n in argv[5:] if known.get(n)), stderr="")
+    if argv[:3] == ["docker", "ps", "-a"] and "{{.Image}}" in argv:
+        return types.SimpleNamespace(returncode=0, stdout="node:20\n", stderr="")
+    return _run(argv, *a, **kw)
+A.subprocess.run = canned
+imgs = A.unused_images()
+A.subprocess.run = _run
+print("candidates:", [i["name"] for i in imgs], "| sizes:", A.human_size(sum(i["size"] for i in imgs)))
+removed_imgs, removed_ctrs = [], []
+A.docker_leftovers = lambda: [("c1", "skyard-1234abcd")]
+A.unused_images = lambda: [{"ref": "caddy:2.8-alpine", "name": "caddy:2.8-alpine", "size": 200_000_000}]
+def recorder(argv, *a, **kw):
+    if argv[:2] == ["docker", "rm"]: removed_ctrs.append(argv[2:]); return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    if argv[:3] == ["docker", "image", "rm"]: removed_imgs.append(argv[3]); return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    return _run(argv, *a, **kw)
+A.subprocess.run = recorder
+_stdin = sys.stdin; sys.stdin = types.SimpleNamespace(isatty=lambda: False)
+A.cmd_prune(ns(name=None, all=False, dry_run=True, days=30, images=False))
+A.cmd_prune(ns(name=None, all=False, dry_run=False, days=30, images=False))
+print("timer (no terminal): containers removed:", removed_ctrs, "| images kept:", removed_imgs == [])
+A.cmd_prune(ns(name=None, all=False, dry_run=False, days=30, images=True))
+print("--images:", removed_imgs)
+sys.stdin = _stdin; A.subprocess.run = _run

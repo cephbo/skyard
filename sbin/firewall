@@ -45,7 +45,7 @@ iptables -N SKYARD-ALLOW 2>/dev/null || true
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 
-# Agents to the model proxy and the egress proxy (the only containers they may reach).
+# Agents to the LLM proxy and the egress proxy (the only containers they may reach).
 iptables -A SKYARD-FWD -j SKYARD-ALLOW
 
 # Into the agent containers: nothing from outside, except the dev servers of interactive
