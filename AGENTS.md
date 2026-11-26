@@ -8,7 +8,8 @@ Read README.md first: it explains the components, data flows and network limits.
   Bug fixes inside an agreed design are fine.
 - Keep the CLI simple and conventional. Compose small commands through IDs and `skyard wait`;
   don't add options that chain commands (a `--then-run` was tried and rejected).
-- Commit in small, sensible steps. Bump `VERSION` in `bin/skyard` with every CLI change.
+- Commit in small, sensible steps. Bump `VERSION` in `lib/skyard/core.py` with every CLI change,
+  and add the change to `CHANGELOG.md`.
 - Run `tests/run.sh` before committing (scenario scripts with a fake docker, no root needed;
   read their output in `tests/out/`, since a pass only means nothing crashed). Use
   `shellcheck -S warning` on shell scripts.
@@ -103,8 +104,20 @@ Read README.md first: it explains the components, data flows and network limits.
 
 ## Decisions worth knowing
 
-- **One file, standard library only.** `bin/skyard` is a single Python file. It re-runs itself
-  through `sudo` with its real path, which must match `/etc/sudoers.d/skyard`.
+- **Standard library only, one namespace.** `bin/skyard` is a small loader: it runs the parts
+  in `lib/skyard/` (listed in `PARTS`, in order) in its own namespace, so they behave like one
+  file and tests can patch anything on the module. Run as root, it refuses parts that aren't
+  root's or are writable by others. It re-runs itself through `sudo` with its real path, which
+  must match `/etc/sudoers.d/skyard`. Where things live:
+  - `core` (config, helpers, Docker basics), `editor`, `conversation` (pi's files), `access`
+    (agent mounts, LLM proxy, egress), `session_containers`, `sessions`, `github`, `runs`,
+    `review`, `notify`;
+  - `deploy`: the deployment engine. Starting, checking, routing and stopping deployments goes
+    through it, so another backend (a second server, Podman, Kubernetes) replaces this part;
+  - `cmd_*`: the commands; `ui`; `approvals`; `logins`; `cli` (completion, parser, `main`).
+  - A new part goes into `PARTS` (order matters only for code that runs at load time, such as
+    default arguments and constants), and into `install.sh`'s copy (update.sh picks up
+    `lib/skyard/*.py` by itself).
 - **Names:**
   - `skyard` is the system, the CLI and the directories (`/etc`, `/srv`, `/var/lib`,
     `/var/log`, `/opt`).
