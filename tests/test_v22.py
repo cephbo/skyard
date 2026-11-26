@@ -27,6 +27,15 @@ print("runs:", [(r["run"][9:], r["status"]) for r in A.session_runs("app", s)])
 A.cmd_close(ns(name="app", session=s))
 print("runs:", [(r["run"][9:], r["status"]) for r in A.session_runs("app", s)])
 
+print("--- a tmux session the agent started (a backend server) doesn't keep the container")
+os.environ["FAKE_TMUX_EXIT"] = "1"
+_start = A.start_session_container
+def start_with_room(*a, **k):
+    _start(*a, **k); fake_tmux(s, ["room", "pi"])   # the agent's server, and pi itself
+A.start_session_container = start_with_room
+print("exit:", run(session=s)); del os.environ["FAKE_TMUX_EXIT"]; A.start_session_container = _start
+print("container stopped:", not A.container_running(A.session_container("app", s)))
+
 print("--- editor_tmux = false: pi directly, as before")
 _lc = A.load_config; A.load_config = lambda *a: dict(_lc(*a), editor_tmux=False)
 print("exit:", run(session=s)); print("argv:", last("exec -it").split(f"skyard-sess-app-{s} ")[1])
