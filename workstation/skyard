@@ -29,12 +29,31 @@ if [[ "${SKYARD_SSH_MUX:-1}" != 0 ]]; then
   mux=(-o ControlMaster=auto -o "ControlPath=$HOME/.ssh/skyard-%C" -o ControlPersist=10m)
 fi
 
-interactive_session() {   # run/edit/shell at a terminal, without -p (headless)
+interactive_session() {   # run/edit/shell/ui at a terminal; run -p only without text (Neovim)
   [[ $tty == -t ]] || return 1
   case "${1:-}" in run|edit|shell|ui) ;; *) return 1 ;; esac
-  local a
-  for a in "$@"; do case "$a" in -p|--prompt|--prompt=*) return 1 ;; esac; done
+  local i next
+  for ((i = 1; i <= $#; i++)); do
+    case "${!i}" in
+      --prompt=*) return 1 ;;
+      -p|--prompt)
+        next=$((i + 1))
+        [[ $next -le $# && ${!next} != -?* ]] && return 1 ;;   # text (or - for stdin) follows: headless
+    esac
+  done
   return 0
+}
+
+edits_prompt() {   # skyard run ... -p (without text): Neovim on the server, with your config
+  [[ ${1:-} == run ]] || return 1
+  local i next
+  for ((i = 1; i <= $#; i++)); do
+    if [[ ${!i} == -p || ${!i} == --prompt ]]; then
+      next=$((i + 1))
+      [[ $next -gt $# || ${!next} == -?* ]] && return 0
+    fi
+  done
+  return 1
 }
 
 forward_dev_ports() {   # every 2 s: forward new dev ports, and open URLs that skyard ui asks for
@@ -62,7 +81,7 @@ open_url() {   # in this computer's browser
 
 sync_nvim_config() {   # skyard edit: copy the Neovim config to the server, unless told not to
   local a src="${SKYARD_NVIM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/nvim}"
-  [[ ${1:-} == edit || ${1:-} == ui ]] || return 0
+  [[ ${1:-} == edit || ${1:-} == ui ]] || edits_prompt "$@" || return 0
   for a in "$@"; do case "$a" in --no-sync|--clean) return 0 ;; esac; done
   if [[ ! -d $src ]]; then
     echo "skyard: no Neovim config in $src (set SKYARD_NVIM_CONFIG, or use --clean)" >&2
