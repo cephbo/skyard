@@ -83,7 +83,6 @@ ui.menu = lambda title, acts, lines=None, glob=False: (calls.append(("menu", tit
 ui.handle("2"); print("focus:", ui.pane())
 sel = ui.selected()["session"]
 print("runs follow the session:", [r["run"] for r in ui.data("runs")] == [r["run"] for r in reversed(A.session_runs("app", sel))])
-ui.compose_task = lambda argv: "Do the thing"
 for k in (" ", "i", "I", "p", "e", "E", "s", "S", "N", "t", "T", "r", "d", "y", "j", "k", "h", "l", "x", "w"):
     ui.handle(k)
 for k in ("i", "I", "p", "e", "E", "s", "S"):
@@ -117,25 +116,51 @@ calls.clear(); ui.handle(" "); ui.handle("p"); print("projects: space and p star
 ui.ask = lambda prompt, value="": "app2"
 ui.handle("r"); print("rename project:", calls[-1])
 import tempfile
-print("--- p: a prompt written in Neovim")
+print("--- p: a prompt written in Neovim (skyard run -p without text)")
 fake = tempfile.mkdtemp(prefix="fakenvim-"); os.chmod(fake, 0o755)
-open(f"{fake}/nvim", "w").write('#!/bin/sh\nf="$2"; { printf "Fix the login bug\\n\\nand add a test\\n"; cat "$f"; } > "$f.new" && mv "$f.new" "$f"\n')
-os.chmod(f"{fake}/nvim", 0o755); os.environ["PATH"] = fake + ":" + os.environ["PATH"]; os.environ["SUDO_USER"] = "nobody"
-import types
-A.curses_stub = types.SimpleNamespace(def_prog_mode=lambda: None, endwin=lambda: None, reset_prog_mode=lambda: None)
-sys.modules["curses"] = A.curses_stub
-calls.clear(); ui.handle("2")
-real = A.SkyardUI.compose_task
-del ui.compose_task
-print("task text:", repr(real(ui, ["run", "app"])))
-ui.compose_task = lambda argv: "Do the thing"
-ui.handle("p"); picks[:] = ["p"]; ui.handle("n")
-for c in calls: print(" ", c[0], " ".join(c[1:]).replace(ui.selected()["session"], "<sel>"))
-open(f"{fake}/nvim", "w").write('#!/bin/sh\nexit 0\n')
-print("unchanged (:q!) cancels:", real(ui, ["run", "app"]), "|", ui.cmdlog[-1]["lines"])
-open(f"{fake}/nvim", "w").write('#!/bin/sh\nln -sf /etc/shadow "$2.x"; mv -f "$2.x" "$2"\n')
-print("symlink refused:", real(ui, ["run", "app"]), "|", ui.cmdlog[-2]["lines"])
-del sys.modules["curses"]
+def fake_nvim(script):
+    open(f"{fake}/nvim", "w").write("#!/bin/sh\n" + script + "\n"); os.chmod(f"{fake}/nvim", 0o755)
+fake_nvim('f="$2"; cp "$f" /tmp/skyard-test-template.txt; { printf "Fix the login bug\\n\\nand add a test\\n"; cat "$f"; } > "$f.new" && mv "$f.new" "$f"')
+os.environ["PATH"] = fake + ":" + os.environ["PATH"]; os.environ["SUDO_USER"] = "nobody"
+sel = ui.selected("sessions")["session"]
+m = A.require_session("app", sel)
+rid = f"{sel}-9"
+A.write_json(A.run_path(rid), {"run": rid, "project": "app", "session": sel, "status": "done", "started": A.now(),
+             "mode": "headless", "message": "I fixed the header.\nNext: the footer."})
+m["last_run"] = rid; A.write_json(f"{A.sess_dir('app', sel)}/meta.json", m)
+print("text:", repr(A.compose_prompt("app", None, None)))
+A.compose_prompt("app", sel, "laptop")
+tpl = open("/tmp/skyard-test-template.txt").read()
+print("template for a session:", "session " + sel in tpl, "| last answer as comments:", "# I fixed the header." in tpl, "| run named:", rid in tpl)
+fake_nvim("exit 0")
+print("unchanged (:q!) gives:", A.compose_prompt("app", None, None))
+fake_nvim('ln -sf /etc/shadow "$2.x"; mv -f "$2.x" "$2"')
+try: A.compose_prompt("app", None, None); print("symlink followed?!")
+except SystemExit as e: print("symlink refused: exit", e.code)
+
+print("--- skyard run -p: checks first, then Neovim, then the headless run")
+started = []
+_sr = A.start_run
+A.start_run = lambda name, mode, prompt, *x, **k: started.append((mode, prompt)) or {"mode": "headless", "run": "r1", "project": name, "session": "abcdef12"}
+sys.stdin = types.SimpleNamespace(isatty=lambda: True, read=lambda n=-1: "from stdin")
+base = dict(name="app", continue_=False, session=None, model=None, allow_stale=False, share=False, json=False,
+            title=None, dev_server=False, workstation=None)
+fake_nvim('f="$2"; { printf "Write docs\\n"; cat "$f"; } > "$f.new" && mv "$f.new" "$f"')
+A.cmd_run(ns(**base, prompt=A.EDIT_PROMPT)); print("new session:", started[-1])
+A.cmd_run(ns(**dict(base, session=sel), prompt=A.EDIT_PROMPT)); print("this session:", started[-1][0] == sel, started[-1][1])
+fake_nvim("exit 0"); n = len(started)
+A.cmd_run(ns(**base, prompt=A.EDIT_PROMPT)); print("empty prompt starts nothing:", len(started) == n)
+A.cmd_run(ns(**base, prompt="-")); print("stdin:", started[-1])
+A.lock_session = lambda name, s: None
+fake_nvim("echo opened > /tmp/skyard-test-opened")
+try: A.cmd_run(ns(**dict(base, session=sel), prompt=A.EDIT_PROMPT))
+except SystemExit as e: print("busy session: exit", e.code, "| Neovim not opened:", not os.path.exists("/tmp/skyard-test-opened"))
+A.start_run = _sr
+
+print("--- the UI's p runs that command in the terminal")
+calls.clear(); ui.focus = 1; ui.handle("p"); picks[:] = ["p"]; ui.handle("n")
+for c in calls: print(" ", c[0], " ".join(c[1:]).replace(sel, "<sel>"))
+print("log:", ui.cmdlog[-1]["state"], ui.cmdlog[-1]["lines"])
 
 print("--- deployments: o opens through the workstation wrapper")
 A.UI_OPEN_DIR = f"{R}/ui-open"

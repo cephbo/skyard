@@ -37,7 +37,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -2180,10 +2180,108 @@ def cmd_projects(a):
 
 # --- Commands: runs and sessions ---------------------------------------------
 
+EDIT_PROMPT = "\0edit"   # run -p without text: write the prompt in Neovim
+
+
+def comment_block(text, limit=60):
+    lines = text.strip().splitlines()
+    out = [("# " + l).rstrip() for l in lines[:limit]]
+    if len(lines) > limit:
+        out.append(f"# … ({len(lines) - limit} more lines)")
+    return out
+
+
+def compose_prompt(name, session, ws):
+    """Write a headless run's prompt in Neovim, as the owner, with their config (the copy the
+    wrapper syncs from their workstation, or ~/.config/nvim). For an existing session, the
+    agent's last answer is in the file as comments. :wq sends it; lines starting with # are
+    left out; empty or :q! gives None."""
+    user = os.environ.get("SUDO_USER")
+    if not user:
+        die("skyard run -p without text needs to be started as your own user (through sudo)")
+    pw = pwd.getpwnam(user)
+    cfg = load_config(name)
+    if session:
+        meta = require_session(name, session)
+        where = f"session {session} of {name}: {meta['title']}"
+    else:
+        meta, where = None, f"a new session of {name}"
+    lines = ["", "", f"# The prompt for {where} (model {cfg['model']}).",
+             "# Write it above, then save and quit (:wq). Lines starting with # are left out;",
+             "# an empty prompt, or :q!, starts nothing."]
+    last = read_json(run_path(meta["last_run"])) if meta and meta.get("last_run") else None
+    if last and last.get("message"):
+        lines += ["#", f"# The agent's last answer (run {last['run']}, {last['status']}):", "#"]
+        lines += comment_block(last["message"])
+    d = tempfile.mkdtemp(prefix="skyard-prompt-")
+    path = f"{d}/PROMPT.md"
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chown(d, pw.pw_uid, pw.pw_gid)
+    os.chown(path, pw.pw_uid, pw.pw_gid)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "NVIM", "SUDO_"))}
+    env.update(HOME=pw.pw_dir, USER=user, LOGNAME=user)
+    synced = f"{pw.pw_dir}/.cache/skyard/nvim/{ws}" if ws else None
+    if synced and os.path.isdir(synced):
+        env.update(XDG_CONFIG_HOME=os.path.dirname(synced), NVIM_APPNAME=ws)
+    nvim = shutil.which("nvim") or f"{ensure_editor_tools()}/bin/nvim"
+    try:
+        subprocess.run(["runuser", "-u", user, "--", nvim, "+1", path], env=env, cwd=d)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # yours, not a link elsewhere
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_TASK + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
+        if len(raw) > MAX_TASK:
+            die(f"the prompt is longer than {MAX_TASK // 1000} kB; nothing started")
+    except OSError as e:
+        die(f"no prompt: {e}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    text = "\n".join(l for l in raw.decode("utf-8", "replace").splitlines() if not l.startswith("#")).strip()
+    return text or None
+
+
+def check_run_target(name, mode, allow_stale):
+    """Before you write a prompt: everything that would refuse the run. Returns the session ID
+    (None: a new one)."""
+    cfg = load_config(name)
+    preflight(name, cfg, allow_stale)
+    if mode is None:
+        return None
+    if mode == "continue":
+        meta = latest_session(name)
+        if meta is None:
+            die(f"project '{name}' has no sessions yet")
+        session = meta["session"]
+    else:
+        session = mode
+        require_session(name, session)
+    fd = lock_session(name, session)
+    if fd is None:
+        die(f"session {session} is busy: another run, a terminal attached to it, or its session "
+            f"container still runs (skyard close {name} -s {session})")
+    os.close(fd)
+    return session
+
+
 def cmd_run(a):
     require_root()
     require_project(a.name)
     mode = "continue" if a.continue_ else a.session
+    if a.prompt == "-":
+        a.prompt = sys.stdin.read(MAX_TASK + 1)
+        if len(a.prompt) > MAX_TASK:
+            die(f"the prompt is longer than {MAX_TASK // 1000} kB")
+    elif a.prompt == EDIT_PROMPT:
+        if not sys.stdin.isatty():
+            die("skyard run -p without text opens Neovim, which needs a terminal; or give the text: -p \"...\"")
+        if a.share or getattr(a, "dev_server", False):
+            die("--share and --dev-server are for interactive sessions")
+        session = check_run_target(a.name, mode, a.allow_stale)
+        text = compose_prompt(a.name, session, workstation_name(a) if getattr(a, "workstation", None) else None)
+        if not text:
+            say("Empty prompt: nothing started.")
+            return
+        a.prompt, mode = text, (session or None)
     if a.prompt is not None and not a.prompt.strip():
         die("the prompt is empty")
     if (a.share or getattr(a, "dev_server", False)) and a.prompt is not None:
@@ -2197,8 +2295,8 @@ def cmd_run(a):
         if a.json:
             print(json.dumps({"run": rec["run"], "project": rec["project"], "session": rec["session"]}))
         else:
-            print(f"Started run {rec['run']} (session {rec['session']}).")
-            print(f"Check it with: skyard status {rec['run']}")
+            say(f"Started run {rec['run']} (session {rec['session']}). "
+                f"Follow it: skyard logs {rec['session'][:8]}", "ok")
 
 
 def print_table(rows, cols):
@@ -2643,8 +2741,8 @@ def ui_tools(p, ws, s=None, bar=True):
     b = (lambda x: x) if bar else (lambda x: None)
     return [ui_act("i", "interactive pi" + what, ["run", p, *where, *ws], "tty", bar=b("i/I pi")),
             ui_act("I", "interactive pi + dev server" + what, ["run", p, *where, *dev, *ws], "tty"),
-            ui_act("p", "prompt: headless pi" + what + " (write it in Neovim, :wq sends it)", ["run", p, *where],
-                   "task", bar=b("p prompt")),
+            ui_act("p", "prompt: headless pi" + what + " (write it in Neovim, :wq sends it)",
+                   ["run", p, *where, "-p", *ws], "prompt", bar=b("p prompt")),
             ui_act("e", "edit (Neovim)" + what, ["edit", p, *where, *new, *ws], "tty", bar=b("e/E edit")),
             ui_act("E", "edit + dev server" + what, ["edit", p, *where, *new, *dev, *ws], "tty"),
             ui_act("s", "shell" + what, ["shell", p, *where, *new, *ws], "tty", bar=b("s/S shell")),
@@ -2976,10 +3074,14 @@ class SkyardUI:
             if new and new != argv[1] and self.confirm(f"Rename project {argv[1]} to {new}? Its repo, "
                                                        "sessions and deployments are renamed too."):
                 self.run_bg(*argv, new)
-        elif how == "task":
-            text = self.compose_task(argv)
-            if text:
-                self.run_bg(*argv, "-p", text)
+        elif how == "prompt":
+            before = {r["run"] for r in project_runs(self.project)}
+            self.interactive(*argv)
+            new = [r for r in project_runs(self.project) if r["run"] not in before and r.get("kind") != "deploy"]
+            if new:
+                self.note("skyard " + " ".join(self.shown(argv)), f"prompt sent: run {new[0]['run']}")
+            else:
+                self.note("skyard " + " ".join(self.shown(argv)), "nothing started", "failed")
         elif how == "open":
             if self.ws and request_open(self.ws, act["value"]):
                 self.note(f"open {act['value']}", "opens in your browser")
@@ -2989,52 +3091,6 @@ class SkyardUI:
             self.copy(act["value"], f"copy {act['value']}")
         else:
             self.run_bg(*argv)
-
-    def compose_task(self, argv):
-        """Write a task in Neovim, as you (your config: the copy from your workstation, or
-        ~/.config/nvim). :wq sends it; lines starting with # are left out; empty or :q! cancels."""
-        import curses
-        user = os.environ.get("SUDO_USER")
-        if not user:
-            self.note("prompt", "needs skyard ui started as your own user", "failed")
-            return None
-        pw = pwd.getpwnam(user)
-        where = (f"session {argv[3]} ({(self.selected('sessions') or {}).get('title', '')})" if "-s" in argv
-                 else "a new session")
-        d = tempfile.mkdtemp(prefix="skyard-task-")
-        path = f"{d}/TASK.md"
-        with open(path, "w") as f:
-            f.write(f"\n\n# The prompt for {where} of {argv[1]}: write it above, then save and quit (:wq).\n"
-                    "# Lines starting with # are left out. An empty prompt, or :q!, cancels.\n")
-        os.chown(d, pw.pw_uid, pw.pw_gid)
-        os.chown(path, pw.pw_uid, pw.pw_gid)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "NVIM", "SUDO_"))}
-        env.update(HOME=pw.pw_dir, USER=user, LOGNAME=user)
-        synced = f"{pw.pw_dir}/.cache/skyard/nvim/{self.ws}" if self.ws else None
-        if synced and os.path.isdir(synced):
-            env.update(XDG_CONFIG_HOME=os.path.dirname(synced), NVIM_APPNAME=self.ws)
-        nvim = shutil.which("nvim") or f"{ensure_editor_tools()}/bin/nvim"
-        curses.def_prog_mode()
-        curses.endwin()
-        try:
-            subprocess.run(["runuser", "-u", user, "--", nvim, "+1", path], env=env, cwd=d)
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # yours, not a link elsewhere
-            with os.fdopen(fd, "rb") as f:
-                raw = f.read(MAX_TASK + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else b""
-            if len(raw) > MAX_TASK:
-                raise OSError(f"the prompt is longer than {MAX_TASK // 1000} kB")
-            text = "\n".join(l for l in raw.decode("utf-8", "replace").splitlines() if not l.startswith("#")).strip()
-        except OSError as e:
-            self.note("prompt", f"no prompt: {e}", "failed")
-            text = ""
-        finally:
-            shutil.rmtree(d, ignore_errors=True)
-            curses.reset_prog_mode()
-            if self.scr:
-                self.scr.clear()
-        if not text:
-            self.note("prompt", "cancelled (empty prompt)", "failed")
-        return text or None
 
     def note(self, cmd, line, state="ok"):
         """A line in the command log for something the UI did itself."""
@@ -3125,7 +3181,7 @@ class SkyardUI:
             return act["value"]
         if act["how"] == "menu":
             return "…"
-        extra = {"title": " <title>", "rename": " <new name>", "task": " -p <prompt>"}.get(act["how"], "")
+        extra = {"title": " <title>", "rename": " <new name>"}.get(act["how"], "")
         return "skyard " + " ".join(self.shown(act["argv"])) + extra
 
     def menu_lines(self):
@@ -7247,7 +7303,9 @@ def build_parser():
 
     s = sub.add_parser("run", help="start a session (interactive, or headless with -p)")
     s.add_argument("name")
-    s.add_argument("-p", "--prompt", help="task for a headless run; returns a run ID right away")
+    s.add_argument("-p", "--prompt", nargs="?", const=EDIT_PROMPT, metavar="TEXT",
+                   help="a headless run with this prompt; without TEXT, write it in Neovim (:wq starts it); "
+                        "- reads it from stdin. Returns right away")
     g = s.add_mutually_exclusive_group()
     g.add_argument("-c", "--continue", dest="continue_", action="store_true", help="resume the latest session")
     g.add_argument("-s", "--session", help="resume this session")
