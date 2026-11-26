@@ -38,7 +38,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-VERSION = "0.26.0"
+VERSION = "0.26.1"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -217,7 +217,7 @@ upstream = {upstream}       # where the repo was imported from (informational)
 
 # GitHub mode: main lives on GitHub, agent branches become pull requests.
 {github}
-# merge_method = "merge"     # or "squash", "rebase"
+# merge_method = "merge"     # in [github]: or "squash", "rebase" (pull requests on GitHub)
 """
 
 AGENTS_MD_TEMPLATE = """\
@@ -1343,6 +1343,12 @@ def _ensure_proxies(cfg, need_egress):
             audit("model_proxy_start", networks=sorted(nets))
         out["model"] = nets
         rules += [(AGENTS_IF, m_ip, MODEL_PROXY_PORT)] + ([(RESTRICTED_IF, rm_ip, MODEL_PROXY_PORT)] if rm_ip else [])
+    if restricted and not (need_egress or any_egress_allowlist()):
+        if container_networks(EGRESS_PROXY) is not None:   # nobody needs it any more
+            subprocess.run(["docker", "rm", "-f", EGRESS_PROXY], capture_output=True)
+            audit("egress_proxy_stop")
+        if os.path.exists(f"{STATE}/egress/allow/allow.json"):
+            write_egress_allow()   # empty: no token answers
     if restricted and re_ip and (need_egress or any_egress_allowlist()):
         write_egress_allow()
         script = f"{STATE}/egress/proxy.py"
@@ -1394,6 +1400,26 @@ def egress_token(project):
     return tokens[project]
 
 
+def drop_egress_token(project):
+    path = f"{STATE}/egress/tokens.json"
+    tokens = read_json(path)
+    if tokens and project in tokens:
+        del tokens[project]
+        write_json(path, tokens)
+    if os.path.exists(f"{STATE}/egress/allow/allow.json"):
+        write_egress_allow()
+
+
+def rename_egress_token(old, new):
+    path = f"{STATE}/egress/tokens.json"
+    tokens = read_json(path)
+    if tokens and old in tokens:
+        tokens[new] = tokens.pop(old)
+        write_json(path, tokens)
+    if os.path.exists(f"{STATE}/egress/allow/allow.json"):
+        write_egress_allow()
+
+
 def egress_list(cfg):
     extra = [d.strip().lower() for d in re.split(r"[,\s]+", cfg.get("egress_allow") or "") if d.strip()]
     return EGRESS_DEFAULT + [d for d in extra if EGRESS_RE.match(d)]
@@ -1428,6 +1454,9 @@ def write_pi_models(pi_dir, base_url):
 
 def agent_access(cfg, name, pi_dir):
     """Environment of an agent container for the model API and the internet."""
+    if cfg["model_proxy"] and cfg["provider"] not in MODEL_UPSTREAMS:
+        die(f"there is no model proxy for provider {cfg['provider']} yet, so agents would get the API key "
+            "itself. If that's what you want, set model_proxy = false (skyard.toml or project.toml).")
     egress = cfg["egress"] == "allowlist"
     px = ensure_proxies(cfg, need_egress=egress)
     net = agent_network(cfg)
@@ -2314,8 +2343,8 @@ def session_runs(project, session, deploys=False):
 
 def resolve_run_ref(ref, project=None):
     """The run ID behind what the user typed: a run ID, <session>-<n> (n-th run of a session, any
-    session prefix), or a session (prefix): its latest run. Session prefixes win over the
-    random run IDs of older runs."""
+    session prefix), or a session (prefix): its latest run. A complete run ID wins; otherwise
+    session prefixes win over prefixes of the random run IDs of older runs and deploy jobs."""
     if RUN_RE.match(ref) and os.path.exists(run_path(ref)):
         return ref
     m = re.fullmatch(r"([0-9a-f]{1,8})(?:-([0-9]{1,6}))?", ref or "")
@@ -5040,19 +5069,43 @@ def confirm(prompt, expected, assume_yes):
         die("aborted")
 
 
+def project_paths(name):
+    """Every place named after the project. rename moves them all, rm deletes them all: prune
+    only walks projects that exist, so anything left under an old name would stay forever."""
+    paths = [gitdir(name), proj_etc(name), f"{WS_ROOT}/{name}", f"{STATE}/{name}",
+             f"{RELEASES}/{name}", f"{CACHE_ROOT}/{name}", f"{BACKUPS_ROOT}/{name}"]
+    for ws in sorted(os.listdir(EDITOR_ROOT)) if os.path.isdir(EDITOR_ROOT) else []:
+        if ws != "tools" and os.path.isdir(f"{EDITOR_ROOT}/{ws}"):
+            paths.append(f"{EDITOR_ROOT}/{ws}/{name}")   # editor data per workstation
+    return paths
+
+
+def project_volumes(name):
+    r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{name}-", check=False)
+    return [v for v in r.stdout.split() if v.startswith(f"skyard-{name}-")]
+
+
+def requests_naming(name):
+    """Approval requests still waiting that name the project (they'd run with the old name)."""
+    return [r for r in all_requests() if r.get("status") in ("queued", "pending") and r.get("project") == name]
+
+
 def cmd_rm(a):
     require_root()
     require_project(a.name)
     busy = busy_sessions(a.name)
     if busy:
         die(f"sessions still running: {', '.join(busy)}; stop them first (skyard runs {a.name})")
-    paths = [gitdir(a.name), proj_etc(a.name), f"{WS_ROOT}/{a.name}", f"{STATE}/{a.name}"]
+    paths = project_paths(a.name)
     runs = project_runs(a.name)
     print(f"This permanently deletes project '{a.name}':")
     for pth in paths:
         if os.path.lexists(pth):
-            print(f"  {pth}")
+            print(f"  {pth}" + ("   (prod data backups)" if pth.startswith(BACKUPS_ROOT) else ""))
     print(f"  {len(runs)} run record(s) in {RUNS_DIR}")
+    volumes = project_volumes(a.name)
+    if volumes:
+        print(f"  Docker volumes: {', '.join(volumes)}")
     deployed = all_instances(a.name)
     if deployed:
         print(f"  deployments: {', '.join(s['instance'] for s in deployed)} (containers, data, router entries)")
@@ -5079,13 +5132,16 @@ def cmd_rm(a):
             undeploy_instance(cfg, a.name, st["instance"], purge=True)
         except DeployError as e:
             print(f"skyard: warning: {st['instance']}: {e}", file=sys.stderr)
-    r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{a.name}-", check=False)
-    leftovers = [v for v in r.stdout.split() if v.startswith(f"skyard-{a.name}-")]
+    leftovers = project_volumes(a.name)
     if leftovers:
         docker("volume", "rm", *leftovers, check=False)
-    for pth in paths + [f"{RELEASES}/{a.name}", f"{CACHE_ROOT}/{a.name}"]:
+    for pth in paths:
         if os.path.lexists(pth):
             remove_path(pth)
+    for req in requests_naming(a.name):   # they'd only fail later
+        req.update({"status": "rejected", "rejected": now(), "reason": "project removed"})
+        write_json(approval_path(req["id"]), req)
+    drop_egress_token(a.name)
     for r in runs:
         delete_run_files(r["run"])
     audit("project_rm", project=a.name, backup=a.backup, runs=len(runs))
@@ -5096,19 +5152,26 @@ def cmd_rename(a):
     require_root()
     require_project(a.name)
     check_name(a.new)
-    new_paths = [gitdir(a.new), proj_etc(a.new), f"{WS_ROOT}/{a.new}", f"{STATE}/{a.new}"]
-    if any(os.path.lexists(pth) for pth in new_paths):
+    if a.new == "prune":
+        die("'prune' is a reserved word; choose another project name")
+    pairs = list(zip(project_paths(a.name), project_paths(a.new)))
+    if os.path.isdir(proj_etc(a.new)) or any(os.path.lexists(new) for _, new in pairs):
         die(f"'{a.new}' is already taken")
+    waiting = requests_naming(a.name)
+    if waiting:
+        die(f"approval requests for {a.name} are still waiting: {', '.join(r['id'] for r in waiting)}; "
+            "approve or reject them first (they would run with the old name)")
     busy = busy_sessions(a.name)
     if busy:
         die(f"sessions still running: {', '.join(busy)}; stop them first")
     if all_instances(a.name):
         die(f"{a.name} has deployments; remove them first (skyard undeploy), since their names "
             f"and URLs contain the project name")
-    old_paths = [gitdir(a.name), proj_etc(a.name), f"{WS_ROOT}/{a.name}", f"{STATE}/{a.name}"]
-    for old, new in zip(old_paths, new_paths):
+    volumes = project_volumes(a.name)
+    for old, new in pairs:
         if os.path.lexists(old):
             os.rename(old, new)
+    rename_egress_token(a.name, a.new)
     root = f"{STATE}/{a.new}/sessions"
     for s in (os.listdir(root) if os.path.isdir(root) else []):
         meta = read_json(f"{root}/{s}/meta.json")
@@ -5126,6 +5189,10 @@ def cmd_rename(a):
         f.write(text.replace(f'# Project "{a.name}".', f'# Project "{a.new}".', 1))
     audit("project_rename", project=a.new, old=a.name, runs=len(runs))
     print(f"Renamed '{a.name}' to '{a.new}' (sessions, branches and history kept).")
+    if volumes:
+        print(f"Kept under the old name (Docker can't rename volumes): {', '.join(volumes)}. Remove them "
+              f"with docker volume rm when you no longer need their data.")
+    print("Nothing changes on GitHub: the repo, its branches and pull requests keep their names.")
     print(f"In your own checkout, if you use one:")
     print(f"  git remote set-url skyard {gitdir(a.new)}")
 
@@ -5244,7 +5311,11 @@ def prune_sessions(names, aggressive, dry, days=IDLE_EMPTY_DAYS):
                 continue
             merged = session_merged(gd, meta, cfg["branch"])
             ref = branch_ref(gd, s)
-            ahead = int(git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}").stdout.strip()) if ref else 0
+            r = git(gd, "rev-list", "--count", f"refs/heads/{cfg['branch']}..{ref}", check=False) if ref else None
+            if r is not None and r.returncode != 0:
+                kept.append(f"{name} {s} (git: {r.stderr.strip()[:80]}; try again later)")
+                continue   # unknown: keep it, and go on with the others
+            ahead = int(r.stdout.strip()) if r is not None else 0
             idle = age_seconds(meta["last_used"])
             if merged:
                 due = idle >= MERGED_KEEP_DAYS * 86400
@@ -5477,6 +5548,7 @@ def cmd_config(a):
             print(f"{a.name}: {a.key} back to the default ({json.dumps(load_config(a.name)[a.key])})")
         if a.key in ("egress", "egress_allow"):
             cfg = load_config(a.name)
+            ensure_proxies(cfg, need_egress=cfg["egress"] == "allowlist")   # also tidies up when off
             if cfg["egress"] == "allowlist":
                 ensure_proxies(cfg, need_egress=True)
                 print(f"Agents of {a.name} reach: {', '.join(egress_list(cfg))} (and the model). Running "
@@ -5500,8 +5572,18 @@ def cmd_wait(a):
     Exit 0 done (or approved), 2 blocked, 1 otherwise, 124 on wait timeout."""
     require_root()
     if isinstance(a.run, list):
-        if len(a.run) == 1 and re.fullmatch(r"[0-9a-f]{6}", a.run[0]) and os.path.exists(approval_path(a.run[0])):
-            a.run = a.run[0]
+        ref = a.run[0] if len(a.run) == 1 else ""
+        kind, _, val = ref.partition(":") if ref.startswith(("request:", "run:")) else ("", "", ref)
+        if kind == "request":
+            a.run = val
+            return wait_request(a)
+        if kind == "run":
+            a.run = [val]
+        elif re.fullmatch(r"[0-9a-f]{6}", ref) and os.path.exists(approval_path(ref)):
+            if any(s.startswith(ref) for s in all_session_ids()):
+                die(f"'{ref}' is both an approval request and the start of a session ID; say which: "
+                    f"skyard wait request:{ref}  or  skyard wait run:{ref}")
+            a.run = ref
             return wait_request(a)
         a.run = resolve_run_args(a.run)
     if re.fullmatch(r"[0-9a-f]{6}", a.run or ""):
@@ -5670,11 +5752,21 @@ def cmd_doctor(a):
     else:
         check(False, f"{cfg['env_file']} exists")
 
+    # The audit log: append-only, where the filesystem supports it
+    if os.path.exists(AUDIT_LOG) and shutil.which("lsattr"):
+        rc_attr, attrs = out(["lsattr", AUDIT_LOG])
+        if rc_attr == 0:
+            check("a" in attrs.split()[0] if attrs.split() else False, "audit log is append-only (chattr +a)",
+                  f"sudo chattr +a {AUDIT_LOG}  (if the filesystem can't, the log is a plain file)")
+        else:
+            warn(f"can't read the attributes of {AUDIT_LOG}: the filesystem may not support append-only")
+
     # The model proxy: the API key stays out of agent containers
     if not cfg["model_proxy"]:
         warn("model_proxy = false: agent containers get the model API key itself")
     elif cfg["provider"] not in MODEL_UPSTREAMS:
-        warn(f"provider {cfg['provider']}: no model proxy for it yet, agents get the key itself")
+        check(False, f"provider {cfg['provider']} has a model proxy",
+              "agents won't start: there is no proxy for it yet; set model_proxy = false to give them the key itself")
     elif env_ok and shutil.which("docker"):
         try:
             px = ensure_proxies(cfg)
@@ -8553,7 +8645,8 @@ def build_parser():
                                    "ID) or an approval request (6 characters) to finish. A request finishes "
                                    "when it is approved and carried out (exit 0), or rejected or expired "
                                    "(exit 1). For an approved prod request, the deploy has started then: "
-                                   "wait for it next with: skyard wait <project> prod.")
+                                   "wait for it next with: skyard wait <project> prod. If a 6-character "
+                                   "ID could be either, say which: request:<id> or run:<id>.")
     s.add_argument("run", nargs="+", metavar="REF", help="run, session, <project> <target>, or request ID")
     s.add_argument("-t", "--timeout", type=int, default=0, help="give up after N seconds (exit 124)")
     s.add_argument("--json", action="store_true")

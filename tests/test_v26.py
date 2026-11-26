@@ -153,3 +153,36 @@ print("with override:", A.validate_command(["merge", "app", s4, "--skip-review"]
 gate = open(os.path.join(os.path.dirname(A.__file__), "skyard-gate")).read()
 print("merge not in the gate's direct commands:", '"merge":' not in gate)
 print("off:", cfgset("review", "false"), "| merge without review:", merge(s4))
+
+print("--- 0.26.1: fixes from the review")
+_lc = A.load_config
+A.load_config = lambda *a: dict(_lc(*a), provider="anthropic")
+try: A.agent_access(A.load_config("app"), "app", pi)
+except SystemExit as e: print("unknown provider with model_proxy: exit", e.code)
+A.load_config = lambda *a: dict(_lc(*a), provider="anthropic", model_proxy=False)
+print("... with model_proxy = false: key file:", "--env-file" in A.agent_access(A.load_config("app"), "app", pi))
+A.load_config = _lc
+print("egress on:", cfgset("egress", "allowlist"), "| proxy:", cont(A.EGRESS_PROXY) is not None)
+print("egress off:", cfgset("egress", "open"), "| proxy stopped:", cont(A.EGRESS_PROXY) is None,
+      "| allow.json emptied:", json.load(open(f"{A.STATE}/egress/allow/allow.json")) == {})
+A.drop_egress_token("app"); print("token dropped:", "app" not in (A.read_json(f"{A.STATE}/egress/tokens.json") or {}))
+print("--- prune keeps going when git fails for one session")
+_git = A.git
+def flaky(gd, *args, **kw):
+    if args[:2] == ("rev-list", "--count"):
+        return types.SimpleNamespace(returncode=128, stdout="", stderr="fatal: cannot lock ref")
+    return _git(gd, *args, **kw)
+s6 = A.create_session("app", A.load_config("app"), "unmerged", auto_title=True)[0]; commit_in(s6, "u.txt")
+A.git = flaky
+for x in A.all_session_ids("app"):
+    mp = f"{A.sess_dir('app', x)}/meta.json"; m = A.read_json(mp); m["last_used"] = "2020-01-01T00:00:00+00:00"; A.write_json(mp, m)
+removed, kept = A.prune_sessions(["app"], True, True)
+print("no crash; kept for later:", any("try again later" in k for k in kept))
+A.git = _git
+print("--- wait: a 6-character ID that could be a request or a session")
+os.makedirs(A.APPROVALS_DIR, exist_ok=True)
+sid = sorted(A.all_session_ids("app"))[0]
+A.write_json(A.approval_path(sid[:6]), {"id": sid[:6], "status": "pending", "project": "app"})
+try: A.cmd_wait(ns(run=[sid[:6]], timeout=1, json=False))
+except SystemExit as e: print("ambiguous: exit", e.code)
+os.remove(A.approval_path(sid[:6]))
