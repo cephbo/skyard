@@ -153,8 +153,15 @@ if cmd == "exec":
             sys.exit(0 if sess else 1)
         if "new-session" in argv:
             rest = argv[argv.index("new-session"):]
+            name_ = rest[rest.index("-s") + 1]
             if "-d" in rest:   # a detached session stays (an interactive one ends with its program)
-                sess.append(rest[rest.index("-s") + 1])
+                sess.append(name_)
+                save(s)
+            elif os.environ.get("FAKE_TMUX_DETACH") and name_ not in sess:   # the user pressed ctrl+s d
+                sess.append(name_)
+                save(s)
+            elif os.environ.get("FAKE_TMUX_EXIT") and name_ in sess:   # the program in it ended
+                sess.remove(name_)
                 save(s)
         sys.exit(0)
     if argv[:2] == ["test", "-f"]:
