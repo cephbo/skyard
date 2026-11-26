@@ -4,6 +4,9 @@
 #
 #   br-skyard  coding agent containers: internet only; dev servers of interactive sessions
 #              can be opened to the VPN one by one (SKYARD-SHARE, `skyard share`)
+#   br-skyard-r agents of projects with egress = "allowlist": only the model and egress
+#              proxies (SKYARD-ALLOW, filled by skyard), nothing else
+#   SKYARD-ALLOW  the way to the proxies (model API, egress allowlist) for both agent networks
 #   br-hermes  Hermes: internet, plus SSH on the host (for skyard-gate)
 #   APPS       deployed apps (one network per instance, inside this range): internet
 #              only, plus their own network; Docker keeps different app networks apart
@@ -13,6 +16,7 @@ set -e
 PRIVATE="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
 APPS="${SKYARD_APPS_POOL:-10.234.0.0/16}"   # must match deploy_subnet_pool in /etc/skyard/skyard.toml
 AGENTS_IF="br-skyard"
+RESTRICTED_IF="br-skyard-r"
 HERMES_IF="br-hermes"
 SHARE_IF="tailscale0"   # VPN interface for shared dev servers; must match share_interface in skyard.toml
 
@@ -34,19 +38,29 @@ iptables -C DOCKER-USER -j SKYARD-FWD 2>/dev/null || iptables -I DOCKER-USER -j 
 # Shared dev servers: one rule per port in SKYARD-SHARE, written by `skyard share`. Unlike the
 # other chains, it is kept when this script runs again.
 iptables -N SKYARD-SHARE 2>/dev/null || true
+# The proxies' addresses (written by skyard when it starts them); also kept.
+iptables -N SKYARD-ALLOW 2>/dev/null || true
 
 # Replies to allowed connections always pass.
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+
+# Agents to the model proxy and the egress proxy (the only containers they may reach).
+iptables -A SKYARD-FWD -j SKYARD-ALLOW
 
 # Into the agent containers: nothing from outside, except the dev servers of interactive
 # sessions. They are published on 127.0.0.1 (reached through the host, not forwarded) and on
 # the VPN address, where only shared ones pass.
 iptables -A SKYARD-FWD -i "$SHARE_IF" -o "$AGENTS_IF" -j SKYARD-SHARE
 iptables -A SKYARD-FWD -o "$AGENTS_IF" ! -i "$AGENTS_IF" -j DROP
+iptables -A SKYARD-FWD -i "$SHARE_IF" -o "$RESTRICTED_IF" -j SKYARD-SHARE
+iptables -A SKYARD-FWD -o "$RESTRICTED_IF" ! -i "$RESTRICTED_IF" -j DROP
+# Restricted agents: nothing beyond SKYARD-ALLOW, not even the internet.
+iptables -A SKYARD-FWD -i "$RESTRICTED_IF" -j DROP
 
 # Traffic to the host itself
 iptables -A SKYARD-IN -i "$AGENTS_IF" -j DROP
+iptables -A SKYARD-IN -i "$RESTRICTED_IF" -j DROP
 iptables -A SKYARD-IN -i "$HERMES_IF" -p tcp --dport 22 -j RETURN
 iptables -A SKYARD-IN -i "$HERMES_IF" -j DROP
 iptables -A SKYARD-IN -s "$APPS" -j DROP

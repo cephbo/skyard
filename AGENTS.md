@@ -58,6 +58,17 @@ Read README.md first: it explains the components, data flows and network limits.
 - **pi's conversation files are agent-writable:** read them only through `read_jsonl`/`pi_messages`
   (no links, size caps, active branch along parentId) and print agent text through `clean_text`.
   Unknown entry types are skipped, never an error.
+- **No secrets in agent containers:** the model key lives only in `skyard-model-proxy`
+  (`agent_access`, `ensure_proxies`). Never pass `env_file` to an agent container again; new
+  providers need an entry in `MODEL_UPSTREAMS`. Files skyard writes into the agent-writable pi
+  folder go through `write_pi_models`-style replace-don't-follow writes.
+- **Egress allowlist:** agents of such projects run on `skyard-restricted` (bridge `br-skyard-r`);
+  `sbin/firewall` drops everything from it except `SKYARD-ALLOW`, which `allow_set` fills with
+  the proxies' addresses. The egress proxy (`EGRESS_PROXY_PY`) is standard library only.
+- **Review gate:** `review_gate` before merge and prod; a review is keyed by its commit range;
+  anything but `pass` blocks; `--skip-review` needs an OTP (at a terminal) or comes from an
+  approved request (`SKYARD_APPROVED`, set by `run_command`). Review workers inherit their lock
+  from `start_review`, which is how `run_is_stale` sees them.
 - **Previews follow commits** (`maybe_preview`): after every run with new commits (interactive
   too) and when a session container stops with new commits; skipped if the preview already runs
   that commit or its last deploy of it failed.
