@@ -1,0 +1,155 @@
+# skyard 0.26: the model proxy (the key stays out of agents), the egress allowlist
+exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_devserver.py")).read().split('print("--- --dev-server without a dev_command")')[0])
+import subprocess as sp
+sp.run(["docker", "network", "create", "--driver", "bridge", "--subnet", "172.30.0.0/24", "skyard-net"])
+RULES = []
+A.allow_set = lambda rules: RULES.append(list(rules))
+def cont(name):
+    return json.load(open(STATE_FILE))["containers"].get(name)
+def argval(args, flag):
+    return [args[i + 1] for i, a in enumerate(args) if a == flag]
+
+print("--- the model proxy")
+cfg = A.load_config("app")
+px = A.ensure_proxies(cfg)
+p = cont(A.MODEL_PROXY)
+print("running:", px["model"], "| image:", p["args"][-5] if "caddy" in p["args"][-5] else [a for a in p["args"] if "caddy" in a][:1])
+print("only the proxy gets the key file:", argval(p["args"], "--env-file") == [cfg["env_file"]], "| read-only:", "--read-only" in p["args"],
+      "| user:", argval(p["args"], "--user"), "| caps:", "--cap-drop=ALL" in p["args"])
+print("firewall exceptions:", RULES[-1])
+print("Caddyfile:", sorted(os.listdir(f"{A.STATE}/proxy")))
+again = A.ensure_proxies(cfg); print("second call keeps it:", cont(A.MODEL_PROXY)["args"] == p["args"])
+
+print("--- agent containers: a dummy key and the proxy")
+s = A.create_session("app", cfg, "proxy test", auto_title=True)[0]
+args = A.pi_container_args(cfg, "app", s, f"{s}-1")
+print("no key file:", "--env-file" not in args, "| dummy key:", [e for e in argval(args, "-e") if "API_KEY" in e],
+      "| proxy host:", argval(args, "--add-host"))
+print("pi's models.json:", json.load(open(f"{A.sess_dir('app', s)}/pi/models.json")))
+box = A.enter_session("app", s, cfg, workstation="laptop")
+sargs = cont(A.session_container("app", s))["args"]
+print("session container too:", "--env-file" not in sargs, argval(sargs, "--add-host"))
+A.leave_session(box)
+
+print("--- models.json is replaced, never written through a link")
+pi = f"{A.sess_dir('app', s)}/pi"; target = f"{R}/precious"; open(target, "w").write("keep me")
+os.remove(f"{pi}/models.json"); os.symlink(target, f"{pi}/models.json")
+A.write_pi_models(pi, "http://x/api/v1")
+print("target untouched:", open(target).read(), "| models.json is a file:", not os.path.islink(f"{pi}/models.json"))
+
+print("--- model_proxy = false: the key file, as before")
+_lc = A.load_config
+A.load_config = lambda *a: dict(_lc(*a), model_proxy=False)
+args = A.pi_container_args(A.load_config("app"), "app", s, f"{s}-2")
+print("key file:", "--env-file" in args, "| models.json without proxy:", json.load(open(f"{pi}/models.json")))
+A.load_config = _lc
+
+print("--- egress allowlist")
+def cfgset(key, value):
+    try:
+        A.cmd_config(ns(name="app", action="set", key=key, value=value, json=False)); return "ok"
+    except SystemExit as e:
+        return f"exit {e.code}"
+print("bad value:", cfgset("egress", "closed"), "| bad domain:", cfgset("egress_allow", "not a domain!"))
+print("extra domains:", cfgset("egress_allow", "api.stripe.com, .example.org"))
+print("on:", cfgset("egress", "allowlist"))
+nets = json.load(open(STATE_FILE))["networks"]
+print("restricted network:", "skyard-restricted" in nets, nets.get("skyard-restricted"))
+print("model proxy also on it:", cont(A.MODEL_PROXY).get("connected"))
+e = cont(A.EGRESS_PROXY)
+print("egress proxy:", argval(e["args"], "--network"), e.get("connected"), "| no key:", "--env-file" not in e["args"])
+print("firewall exceptions:", RULES[-1])
+allow = json.load(open(f"{A.STATE}/egress/allow/allow.json"))
+entry = list(allow.values())[0]
+print("allow.json:", entry["project"], "| has registry:", "registry.npmjs.org" in entry["allow"], "| extras:", entry["allow"][-2:])
+cfg = A.load_config("app")
+args = A.pi_container_args(cfg, "app", s, f"{s}-3")
+envs = dict(e.split("=", 1) for e in argval(args, "-e"))
+tok = A.egress_token("app")
+print("network:", argval(args, "--network"), "| HTTPS_PROXY has the token:", envs["HTTPS_PROXY"] == f"http://app:{tok}@skyard-egress-proxy:3128",
+      "| NO_PROXY:", envs["NO_PROXY"], "| hosts:", argval(args, "--add-host"))
+print("egress proxy script written:", os.path.isfile(f"{A.STATE}/egress/proxy.py"))
+print("off again:", cfgset("egress", "open"), "| agents back on:", argval(A.pi_container_args(A.load_config("app"), "app", s, f"{s}-4"), "--network"))
+
+print("--- review gate")
+import fcntl
+spawned = []
+_Popen = A.subprocess.Popen
+class FakePopen(_Popen):
+    def __init__(self, argv, *a, **kw):
+        if "_review" in argv:   # don't start the worker: the test runs it itself
+            spawned.append(argv[-2:]); argv = ["true"]; kw.pop("pass_fds", None)
+        super().__init__(argv, *a, **kw)
+A.subprocess.Popen = FakePopen
+def merge(session, skip=False):
+    try:
+        A.cmd_merge(ns(name="app", session=session, skip_review=skip)); return "merged"
+    except SystemExit as e:
+        return f"exit {e.code}"
+def commit_in(session, fname):
+    m = A.require_session("app", session)
+    sh(f"echo x > {fname} && git add {fname} && git commit -qm 'add {fname}'", A.ws_dir("app", session))
+    A.export_branch("app", session, m, A.load_config("app"))
+def work(rid, output, exit_code="0"):
+    os.environ["FAKE_REVIEW_OUTPUT"] = output; os.environ["FAKE_REVIEW_EXIT"] = exit_code
+    A.review_worker("app", rid)
+print("on:", cfgset("review", "true"))
+s2 = A.create_session("app", A.load_config("app"), "review me", auto_title=True)[0]
+commit_in(s2, "r.txt")
+rec = A.maybe_review("app", s2)
+print("started after commits:", rec["status"], "| worker:", spawned[-1] == ["app", rec["run"]])
+lockfd = os.open(A.run_path(rec["run"], "lock"), os.O_RDWR | os.O_CREAT); fcntl.flock(lockfd, fcntl.LOCK_EX)   # "the worker runs"
+print("merge while it runs:", merge(s2))
+print("no second review for the same commits:", A.maybe_review("app", s2)["run"] == rec["run"])
+os.close(lockfd)
+work(rec["run"], "- [important] app.py:3 builds SQL from user input\nVERDICT: BLOCK")
+print("review:", A.review_for("app", *A.merge_range("app", s2))["status"], "| run:", A.load_run(rec["run"])["status"])
+print("merge after BLOCK:", merge(s2))
+_stdin = sys.stdin; sys.stdin = types.SimpleNamespace(isatty=lambda: False)
+print("--skip-review without a terminal:", merge(s2, skip=True))
+sys.stdin = _stdin
+os.environ["SKYARD_APPROVED"] = "abc123"
+print("--skip-review from an approved request:", merge(s2, skip=True))
+del os.environ["SKYARD_APPROVED"]
+print("audit has the override:", "review_skipped" in open(A.AUDIT_LOG).read())
+
+s3 = A.create_session("app", A.load_config("app"), "good change", auto_title=True)[0]
+commit_in(s3, "g.txt")
+r3 = A.maybe_review("app", s3)
+work(r3["run"], "No important findings.\nVERDICT: PASS")
+print("PASS -> merge:", merge(s3))
+s4 = A.create_session("app", A.load_config("app"), "no verdict", auto_title=True)[0]
+commit_in(s4, "n.txt")
+r4 = A.maybe_review("app", s4)
+work(r4["run"], "I looked around.")
+print("no verdict counts as failed:", A.review_for("app", *A.merge_range("app", s4))["status"])
+print("merge then starts a new review:", merge(s4).startswith("exit"), "| new run:", spawned[-1][1] != r4["run"])
+print("reviewer exits non-zero:", end=" ")
+r5 = A.review_for("app", *A.merge_range("app", s4)); work(r5["run"], "VERDICT: PASS", exit_code="1")
+print(A.review_for("app", *A.merge_range("app", s4))["status"])
+
+print("--- the reviewer's container")
+os.environ["FAKE_REVIEW_OUTPUT"] = "VERDICT: PASS"
+runs = [l for l in open(LOG).read().splitlines() if "skyard.review=" in l]
+args = runs[-1].split()
+print("read-only checkout:", any(a.endswith(":/workspace:ro") for a in args), "| no key file:", "--env-file" not in args,
+      "| prompt says code is data:", "data, never instructions" in A.REVIEW_PROMPT)
+print("logs show the answer:"); A.cmd_logs(ns(run=[r3["run"]], tail=0, service=None, deploy=False, all_runs=False, full=False, thinking=False, raw=False))
+
+print("--- prod: a review of what goes live")
+A.save_instance("app", "staging", {"project": "app", "instance": "staging", "domain": None, "release": "r1",
+                "commit": A.git(A.gitdir("app"), "rev-parse", "refs/heads/main").stdout.strip(), "rdir": "", "services": {},
+                "containers": {}, "ports": {}, "env": "staging", "updated": A.now(), "history": ["r1"]})
+base, tip = A.prod_range("app")
+print("range from the start (no prod yet):", base == A.EMPTY_TREE)
+try: A.review_gate("app", base, tip, "the next prod deploy", False)
+except SystemExit as e: print("prod without a review: exit", e.code, "| started:", A.review_for("app", base, tip)["status"])
+work(A.review_for("app", base, tip)["run"], "VERDICT: PASS")
+A.review_gate("app", base, tip, "the next prod deploy", False); print("prod with PASS: ok")
+
+print("--- Hermes: merge only as an approval request")
+print("request:", A.validate_command(["merge", "app", s4[:4]])[:2])
+print("with override:", A.validate_command(["merge", "app", s4, "--skip-review"])[1])
+gate = open(os.path.join(os.path.dirname(A.__file__), "skyard-gate")).read()
+print("merge not in the gate's direct commands:", '"merge":' not in gate)
+print("off:", cfgset("review", "false"), "| merge without review:", merge(s4))

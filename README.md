@@ -172,12 +172,43 @@ container on its `127.0.0.1` port.
 
 | From | Can reach | Cannot reach |
 |---|---|---|
-| Agent and build containers | the internet | the host, LAN, VPN, other containers, GitHub credentials |
+| Agent containers | the internet (with `egress = "allowlist"`: only package registries, GitHub and listed domains), the model proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
+| Build containers | the internet | the host, LAN, VPN, other containers, credentials |
 | App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
 | Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
 | VPN devices | a session's dev server, while it is shared (`skyard share`) | agent containers otherwise |
 | Edge proxy | the router on port 8080 | anything else on the host |
 | You | everything, through the VPN | |
+
+### Guards against a misled agent
+
+An agent reads web pages, issues and dependencies, any of which can carry instructions for it
+(prompt injection), and `npm install` runs code nobody looked at. So skyard assumes an agent
+can be misled, and limits what that can cost:
+
+- **The model API key never enters an agent container.** A small proxy (`skyard-model-proxy`,
+  Caddy) on the agents' network holds it and adds it to each request; agents get a dummy key, and
+  pi's `models.json` points at the proxy. The proxy only passes the model endpoints (not key
+  management). Set a credit limit on the key at OpenRouter as well; `skyard doctor` warns
+  without one. `model_proxy = false` turns the proxy off.
+- **Optional egress allowlist** per project: `skyard config <p> set egress allowlist`. Its
+  agent containers then run on their own network (`skyard-restricted`), where the firewall lets
+  them reach only the model proxy and an egress proxy (`skyard-egress-proxy`) that allows npm,
+  PyPI, Go modules, GitHub and the domains in `egress_allow`
+  (`skyard config <p> set egress_allow "api.stripe.com, .example.org"`). Tools find the proxy
+  through `HTTPS_PROXY`; anything else simply can't connect. Deploy builds keep normal internet
+  access. Running session containers change with their next start.
+- **AI review before merge and prod**, per project: `skyard config <p> set review true`. A
+  separate reviewer (pi in its own container, on a clean read-only checkout, fresh context)
+  looks at a change for security problems and bugs and ends with `VERDICT: PASS` or `BLOCK`.
+  Reviews start by themselves after runs with commits and after staging deploys, so they're
+  usually done by the time you merge; `skyard merge` and `skyard deploy <p> prod` need a
+  passing review of exactly those commits. Anything else (BLOCK, no verdict, an error) blocks;
+  `--skip-review` goes ahead anyway with an authenticator code (for prod, the approval code
+  covers it). Follow a review like any run (`skyard logs <id>`, the Runs panel); its result
+  is also notified. A reviewer can be fooled too, so it's a second pair of eyes, not a proof.
+- **Merges over Hermes need an approval code.** The gate no longer runs `merge`; Hermes asks with
+  `skyard request merge <p> <session>`, which you approve like a prod deploy.
 
 ## Layout on the host
 

@@ -114,10 +114,19 @@ Details for any run: `skyard status <run>`. Recent runs: `skyard runs <project>`
 - `skyard diff <project> <session> --stat` for a summary; without `--stat` for
   the full diff. Summarise diffs; do not paste huge ones into the chat.
 - `skyard log <project> --session <session>` lists the commits of one session.
-- Merge ONLY when the user explicitly says so for that session:
-  `skyard merge <project> <session>`. For GitHub projects this merges the pull
-  request on GitHub. Report the link and commit hash it prints. The user may
-  also merge PRs on GitHub directly; nothing else is needed then.
+- Merge ONLY when the user explicitly says so for that session, and only as a
+  request: `skyard request merge <project> <session>`. The user approves it with
+  their authenticator code (see Approvals); then it merges (for GitHub projects,
+  the pull request on GitHub). Report the link and commit hash from the result.
+  The user may also merge PRs on GitHub directly; nothing else is needed then.
+- Projects with reviews: a merge or a prod deploy needs a passing AI review of
+  exactly those commits. If the merge says the review is running, tell the user
+  and wait for the review notification; if it found problems, relay the
+  findings (`skyard logs <review id>`) and offer a run that fixes them. Only on
+  the user's explicit word: `skyard request merge <project> <session>
+  --skip-review` (the approval code then also overrides the review).
+- A notification with event `review_finished` reports a review's verdict
+  (pass, block or failed) and its findings; relay it briefly.
 - If a merge reports a conflict: `skyard rebase <project> <session>` lets the
   agent resolve it; merge after that run is done.
 - Undo: `skyard log <project>` shows the history with hashes;
