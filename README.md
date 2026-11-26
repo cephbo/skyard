@@ -327,6 +327,11 @@ skyard merge myapp <session>      # once the preview works; staging follows
 When the project changes later (a new service, a different build), `skyard deploy-setup myapp
 --refresh` lets the agent check the file against the code.
 
+With `auto_preview` (on by default), a session's preview follows its commits: it deploys after
+every run that ends with new commits, interactive or headless, and when a session container
+stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
+or if its last deploy of that commit failed (deploy it by hand then: `skyard deploy myapp <session>`).
+
 ### Hermes
 
 Use `hermes/compose.yml` as a reference. What matters:
@@ -681,7 +686,8 @@ server reloads at once.
   connection), and the session container keeps running with pi, your editor, shell and dev
   server; the same command brings you back where you were (`skyard run <p> -s <id>` back into
   the same pi, whose run shows as `detached` meanwhile). `skyard sessions <p>` shows the session
-  as `detached`. It stops by itself after `detached_timeout_minutes` (default 1440: 24 hours)
+  as `detached`. Only skyard's own tmux sessions (`skyard-pi`, `skyard-edit`, `skyard-shell`)
+  keep it running; servers the agent starts in tmux end with the container. It stops by itself after `detached_timeout_minutes` (default 1440: 24 hours)
   without anyone attached, or right away with
   `skyard close <p>`; that exports commits as usual, and Neovim's swap files survive for unsaved
   changes. While it runs, headless runs and `drop` treat the session as busy. `--no-tmux` (or

@@ -53,7 +53,7 @@ print("house rules:", [l for l in agents_md(s1).splitlines() if l.startswith("- 
 
 print("--- staying in tmux (Ctrl-b d): the container keeps running")
 box = A.enter_session("app", s1, cfg, workstation="laptop")
-fake_tmux(s1, ["edit", "dev"])
+fake_tmux(s1, ["skyard-edit", "dev"])
 print("stopped:", A.leave_session(box), "| running:", [b["session"] for b in A.running_session_boxes("app")] == [s1])
 m = A.require_session("app", s1); print("detached_since set:", bool(m.get("detached_since")))
 A.cmd_sessions(ns(name="app", json=False))
@@ -73,12 +73,12 @@ try:
     A.cmd_close(ns(name="app", session=None))
 except SystemExit as e:
     print("while attached:", e.code)
-fake_tmux(s1, ["shell"]); A.leave_session(box)
+fake_tmux(s1, ["skyard-shell"]); A.leave_session(box)
 A.cmd_close(ns(name="app", session=None)); print("running after close:", A.running_session_boxes("app"))
 
 print("--- prune stops containers: 30 minutes by default")
 def left_alone(minutes_ago):
-    box = A.enter_session("app", s1, cfg, workstation="laptop"); fake_tmux(s1, ["edit"]); A.leave_session(box)
+    box = A.enter_session("app", s1, cfg, workstation="laptop"); fake_tmux(s1, ["skyard-edit"]); A.leave_session(box)
     m = A.require_session("app", s1)
     m["detached_since"] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
     A.write_json(f"{A.sess_dir('app', s1)}/meta.json", m)
@@ -87,7 +87,7 @@ left_alone(31); A.stop_expired_containers(); print("after 31 min:", len(A.runnin
 A.cmd_config(ns(name="app", action="set", key="detached_timeout_minutes", value="0", json=False))
 left_alone(600); A.stop_expired_containers(); print("timeout 0, after 10 h:", len(A.running_session_boxes("app")))
 A.cmd_close(ns(name="app", session=None))
-box = A.enter_session("app", s1, cfg, workstation="laptop"); fake_tmux(s1, ["edit"]); A.leave_session(box)
+box = A.enter_session("app", s1, cfg, workstation="laptop"); fake_tmux(s1, ["skyard-edit"]); A.leave_session(box)
 m = A.require_session("app", s1); m.pop("detached_since"); A.write_json(f"{A.sess_dir('app', s1)}/meta.json", m)
 A.stop_expired_containers(); print("left over without a time: clock started:", bool(A.require_session("app", s1).get("detached_since")))
 A.cmd_close(ns(name="app", session=None))

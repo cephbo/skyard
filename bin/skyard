@@ -163,7 +163,7 @@ github_env = "/etc/skyard/secrets/github.env"
 # app_domain = "app.example.com"
 # router_dir = "/var/lib/docker/compose/router"
 # max_previews = 3
-# auto_preview = true          # deploy a preview when a run ends with commits
+# auto_preview = true          # deploy a preview when a session gets new commits (after a run, or when its container stops)
 # auto_staging = true          # deploy staging when main changes
 # [runtimes."python3.12"]      # runtimes deploy.toml may choose (defaults built in)
 # build = "python:3.12-slim"
@@ -1018,6 +1018,28 @@ def tmux_sessions(cname):
     return r.stdout.split() if r.returncode == 0 else []
 
 
+_SAY = {"last": False}
+
+
+def say(msg, kind="info", gap=None):
+    """A status line of skyard's own, set apart from what pi, Neovim or a shell printed before:
+    a blank line before the first of a group, then a coloured "skyard" label and bold text.
+    Colour only on a terminal and without NO_COLOR (https://no-color.org); warnings go to
+    stderr. kind: info, ok, warn."""
+    stream = sys.stderr if kind == "warn" else sys.stdout
+    color = stream.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+    label = {"info": "skyard", "ok": "skyard", "warn": "skyard: warning"}[kind]
+    if color:
+        code = {"info": "36", "ok": "32", "warn": "33"}[kind]
+        line = f"\x1b[1;{code}m{label}\x1b[0m \x1b[1m{msg}\x1b[0m"
+    else:
+        line = f"{label}: {msg}"
+    if gap if gap is not None else not _SAY["last"]:
+        print(file=stream)
+    print(line, file=stream, flush=True)
+    _SAY["last"] = True
+
+
 def tmux_conf_args(cname):
     return ["-f", "/editor-tools/tmux.conf"] if subprocess.run(
         ["docker", "exec", cname, "test", "-f", "/editor-tools/tmux.conf"], capture_output=True).returncode == 0 else []
@@ -1028,7 +1050,7 @@ def minutes_text(mins):
 
 
 DETACH_HINT = "detach: ctrl+s d"
-USER_TMUX = ("pi", "edit", "shell")   # skyard's own tmux sessions for you; others are background
+TMUX_PREFIX = "skyard-"   # skyard's own tmux sessions for you (skyard-pi, -edit, -shell); others are background
 
 
 def start_dev_server(name, session, cfg, cname):
@@ -1039,7 +1061,7 @@ def start_dev_server(name, session, cfg, cname):
             f"(--refresh if deploy.toml exists), or set it: skyard config {name} set dev_command "
             "'<command listening on 0.0.0.0:$PORT>'")
     if "dev" in tmux_sessions(cname):
-        print("The dev server is already running (tmux session dev).")
+        say("The dev server is already running (tmux session dev).")
         return
     conf = tmux_conf_args(cname)
     line = (f"{cmd} 2>&1 | tee /tmp/dev.log; echo; "
@@ -1049,8 +1071,8 @@ def start_dev_server(name, session, cfg, cname):
     if r.returncode != 0:
         die(f"could not start the dev server: {r.stderr.strip()}")
     audit("dev_server_start", project=name, session=session, command=cmd)
-    print(f"Started the dev server: {cmd}")
-    print("Its output: skyard shell, then tmux attach -t dev (or /tmp/dev.log in the container).")
+    say(f"Started the dev server: {cmd}")
+    say("Its output: skyard shell, then tmux attach -t dev (or /tmp/dev.log in the container).")
 
 
 def enter_session(name, session, cfg, share=False, workstation=None, dev_server=False):
@@ -1113,9 +1135,9 @@ def dev_urls(meta):
 def print_dev_urls(name, session):
     meta = require_session(name, session)
     local, shared = dev_urls(meta)
-    print(f"Dev server: {local}   (in the container: 0.0.0.0:$PORT)")
+    say(f"Dev server: {local}   (in the container: 0.0.0.0:$PORT)")
     if shared:
-        print(f"Shared:     {shared}   (VPN; stop with: skyard share {name} -s {session} off)")
+        say(f"Shared:     {shared}   (VPN; stop with: skyard share {name} -s {session} off)")
 
 
 def exec_in_session(box, argv, env=None):
@@ -1134,6 +1156,7 @@ def exec_in_session(box, argv, env=None):
     finally:
         for s, h in old.items():
             signal.signal(s, h)
+        _SAY["last"] = False   # the tool printed meanwhile: the next status line gets a gap again
     if hup:   # the terminal is gone: finish quietly instead of failing on output
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, 1)
@@ -1151,17 +1174,17 @@ def leave_session(box, report=False):
         if fd is None:
             return False   # someone else is still attached
         try:
-            # Only what you left there counts (pi, edit, shell, detached with ctrl+s d). tmux
-            # sessions the agent made for servers (like dev) end with the container.
-            left = [s for s in tmux_sessions(box["container"]) if s in USER_TMUX]
+            # Only what you left there counts (skyard-pi, -edit, -shell, detached with ctrl+s d).
+            # tmux sessions the agent made for servers (like dev) end with the container.
+            left = [s[len(TMUX_PREFIX):] for s in tmux_sessions(box["container"]) if s.startswith(TMUX_PREFIX)]
             if left:
                 meta = require_session(name, session)
                 meta["detached_since"] = now()
                 write_json(f"{sess_dir(name, session)}/meta.json", meta)
                 mins = int(load_config(name)["detached_timeout_minutes"])
-                print(f"The session container keeps running (tmux: {', '.join(left)}). Back with the same "
-                      f"command; " + (f"it stops after {minutes_text(mins)} nobody is attached, " if mins else "")
-                      + f"or now: skyard close {name} -s {session}")
+                say(f"The session container keeps running ({', '.join(left)} left open). Back with the same "
+                    f"command; " + (f"it stops after {minutes_text(mins)} nobody is attached, " if mins else "")
+                    + f"or now: skyard close {name} -s {session}")
                 return False
             stop_session_container(name, session, report)
         finally:
@@ -1188,15 +1211,21 @@ def stop_session_container(name, session, report=False):
     ahead = export_branch(name, session, meta, cfg, warnings)
     if maybe_auto_title(name, session):
         meta = require_session(name, session)
-    print("Stopped the session container (and its dev server).")
+    say("Stopped the session container (and its dev server).")
     if ahead and report and gh_repo(cfg):
         last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
         rec = last or {"run": "-", "status": "manual", "prompt": meta["title"], "message": ""}
         pr, err = gh_publish(name, session, meta, rec, cfg)
-        print(f"Pull request: {pr['url']}" if pr else f"skyard: warning: {err}; publish later with: "
-              f"skyard sync {name} {session}")
+        if pr:
+            say(f"Pull request: {pr['url']}")
+        else:
+            say(f"{err}; publish later with: skyard sync {name} {session}", "warn")
     if report and ahead is not None:
-        print(f"Session {session}: {ahead} commit(s) ahead of {meta['base_branch']} on {meta['branch']}.")
+        say(f"Session {session}: {ahead} commit(s) ahead of {meta['base_branch']} on {meta['branch']}.", "ok")
+    if ahead:
+        url = maybe_preview(name, session)
+        if url and report:
+            say(f"Deploying the preview: {url}   (follow it: skyard logs {name} preview-{session} --deploy)")
     return ahead
 
 
@@ -1698,13 +1727,13 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
 
     os.makedirs(RUNS_DIR, mode=0o700, exist_ok=True)
     detached = None   # a pi left running in tmux (ctrl+s d): attach to it again, same run
-    if box and "pi" in tmux_sessions(box["container"]):
+    if box and f"{TMUX_PREFIX}pi" in tmux_sessions(box["container"]):
         detached = next((r for r in reversed(session_runs(name, session)) if r["status"] == "detached"), None)
     if detached:
         rec = dict(detached, status="running")
         write_json(run_path(rec["run"]), rec)
         audit("run_attach", project=name, session=session, run=rec["run"])
-        print(f"Back in pi ({DETACH_HINT}).")
+        say(f"Back in pi ({DETACH_HINT}).")
         return attach_pi(name, session, meta, box, rec, pi_fd, None, cfg)
     run_id = next_run_id(name, session)
     meta = require_session(name, session)
@@ -1738,19 +1767,19 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
 
 
 def attach_pi(name, session, meta, box, rec, pi_fd, pi_args, cfg):
-    """Interactive pi in the tmux session `pi` of the session container (or attach to it again:
+    """Interactive pi in the tmux session `skyard-pi` of the session container (or attach to it again:
     pi_args None). ctrl+s d detaches: pi keeps running, the run stays "detached"."""
     tmux = cfg["editor_tmux"]
     if tmux:
         if pi_args is not None:
-            print(f"pi runs in tmux ({DETACH_HINT}; back with: skyard run {name} -s {session}).")
+            say(f"pi runs in tmux ({DETACH_HINT}; back with: skyard run {name} -s {session}).")
         inner = ["sh", "-c", "stty susp undef 2>/dev/null; exec pi " + shlex.join(pi_args or [])]
-        argv = ["tmux", *tmux_conf_args(box["container"]), "new-session", "-A", "-s", "pi", *inner]
+        argv = ["tmux", *tmux_conf_args(box["container"]), "new-session", "-A", "-s", f"{TMUX_PREFIX}pi", *inner]
     else:
         argv = ["pi", *pi_args]
     try:
         rc = exec_in_session(box, argv)
-        still = tmux and "pi" in tmux_sessions(box["container"])
+        still = tmux and f"{TMUX_PREFIX}pi" in tmux_sessions(box["container"])
         if still:
             rec = dict(load_run(rec["run"]), status="detached")
             write_json(run_path(rec["run"]), rec)
@@ -1759,16 +1788,18 @@ def attach_pi(name, session, meta, box, rec, pi_fd, pi_args, cfg):
         leave_session(box)
     try:
         if still:
-            print(f"\npi keeps running in session {session}. Back to it: skyard run {name} -s {session}")
+            say(f"pi keeps running in session {session}. Back to it: skyard run {name} -s {session}", gap=False)
             return rec
         rec = finish_run(rec["run"], rc, timed_out=False, output=None)
     finally:
         os.close(pi_fd)
-    print(f"\nSession {session}: {rec['ahead'] or 0} commit(s) ahead of "
-          f"{meta['base_branch']} on {meta['branch']}.")
+    say(f"Session {session}: {rec['ahead'] or 0} commit(s) ahead of {meta['base_branch']} on {meta['branch']}.",
+        "ok")
+    if rec.get("preview_url"):
+        say(f"Deploying the preview: {rec['preview_url']}   (follow it: skyard logs {name} preview-{session} --deploy)")
     if rec.get("warning"):
-        print(f"Warning: {rec['warning']}")
-    print(f"Resume with: skyard run {name} --session {session}")
+        say(rec["warning"], "warn")
+    say(f"Resume with: skyard run {name} -s {session}")
     return rec
 
 
@@ -1875,12 +1906,34 @@ def finish_run(run_id, rc, timed_out, output):
             rec["notified"] = ok
             write_json(run_path(run_id), rec)
             audit("notify", project=name, run=run_id, ok=ok, info=info)
-    if ahead and rec["mode"] == "headless" and not manifest_problem:
-        try:
-            maybe_deploy(name, f"preview-{session}")
-        except (DeployError, OSError) as e:
-            print(f"skyard: warning: preview deploy not started: {e}", file=sys.stderr)
+    if ahead and not manifest_problem:
+        url = maybe_preview(name, session)
+        if url:
+            rec["preview_url"] = url
+            write_json(run_path(run_id), rec)
     return rec
+
+
+def maybe_preview(name, session):
+    """auto_preview: deploy the session's preview when its branch has commits that the preview
+    doesn't run yet (and didn't just fail on). Returns the preview URL if a deploy started."""
+    gd, inst = gitdir(name), f"preview-{session}"
+    ref = branch_ref(gd, session)
+    if not ref:
+        return None
+    tip = git(gd, "rev-parse", ref).stdout.strip()
+    st = instance_state(name, inst)
+    if st and st.get("commit") == tip:
+        return None
+    job = last_deploy_jobs(name).get((name, inst))
+    if job and job.get("commit") == tip and job["status"] in FAILED_JOB + ("running",):
+        return None
+    try:
+        rec = maybe_deploy(name, inst)
+    except (DeployError, OSError) as e:
+        say(f"preview deploy not started: {e}", "warn")
+        return None
+    return f"https://{instance_domain(load_config(name), name, inst)}" if rec else None
 
 
 # --- Notifications -----------------------------------------------------------
@@ -2433,15 +2486,16 @@ def attach_tool(a, kind):
         write_editor_env(editor_dir(box.get("workstation") or ws, a.name), cfg, box)
         inner = ["/editor-tools/bin/skyard-tool", "edit-clean" if clean else kind]
         tmux = cfg["editor_tmux"] and not a.no_tmux
-        argv = ["tmux", "-f", "/editor-tools/tmux.conf", "new-session", "-A", "-s", kind, *inner] if tmux else inner
+        argv = ["tmux", "-f", "/editor-tools/tmux.conf", "new-session", "-A", "-s", f"{TMUX_PREFIX}{kind}",
+                *inner] if tmux else inner
         if tmux:
-            print(f"{kind} runs in tmux ({DETACH_HINT}; back with the same command).")
+            say(f"{kind} runs in tmux ({DETACH_HINT}; back with the same command).")
         audit(f"session_{kind}", project=a.name, session=session, workstation=ws)
         rc = exec_in_session(box, argv)
     finally:
         leave_session(box, report=True)
     if rc not in (0, None) and tmux:
-        print(f"skyard: {kind} ended with exit code {rc}; if tmux is the problem, try --no-tmux", file=sys.stderr)
+        say(f"{kind} ended with exit code {rc}; if tmux is the problem, try --no-tmux", "warn")
 
 
 def cmd_edit(a):
