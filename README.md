@@ -327,6 +327,32 @@ skyard merge myapp <session>      # once the preview works; staging follows
 When the project changes later (a new service, a different build), `skyard deploy-setup myapp
 --refresh` lets the agent check the file against the code.
 
+#### Own domains
+
+By default, every project's prod runs at `<project>.<app_domain>`. A project can have its own
+domain for prod instead:
+
+```zsh
+skyard config myapp set domain myapp.example.com    # prod: https://myapp.example.com from its next deploy
+skyard redeploy myapp prod                   # move it now (the old address goes away)
+```
+
+- **Only prod moves.** Staging and previews stay at `staging.myapp.<app_domain>` and
+  `<session>.myapp.<app_domain>`, so code nobody has reviewed yet never runs on the same site
+  as prod (where it could receive prod's cookies, or set cookies prod then trusts).
+- **DNS and edge:** point the domain at your edge proxy and forward it to `<host>:8080`, like
+  `*.<app_domain>`. With on-demand TLS, the same `ask` URL works: it allows any name skyard
+  has a deployment for.
+- The domain can't be under `app_domain` or used by another project. `skyard config myapp
+  unset domain` goes back to the default.
+- **`APP_URL`:** every deployment's services get their own public address as `APP_URL`
+  (`https://staging.myapp.<app_domain>`, `https://myapp.example.com`, …), and the session container
+  gets the dev server's (`http://localhost:<port>` on your computer). The agents' house rules
+  say to read it at runtime instead of hard-coding a domain, to use relative URLs in frontends
+  (a build goes from staging to prod unchanged), and to keep cookies on their exact host. When
+  a third-party service allows only listed domains (OAuth redirects, API keys restricted by
+  referrer), add the staging and preview names next to the prod domain.
+
 With `auto_preview` (on by default), a session's preview follows its commits: it deploys after
 every run that ends with new commits, interactive or headless, and when a session container
 stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
