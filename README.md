@@ -473,7 +473,8 @@ for example a renamed config key, a new unit to enable, or apps to redeploy, add
 ## Everyday commands
 
 ```
-skyard run <p> [-p task] [-c | -s id]      start a session, or resume the latest (-c) or a given one (-s)
+skyard run <p> [-c | -s id]                interactive pi: a new session, the latest (-c) or a given one (-s)
+skyard run <p> [-c | -s id] -p [text]      a headless run; without text you write the prompt in Neovim
 skyard title <p> <session> <title>         rename a session (and its pull request)
 skyard edit <p> [-s id | -c | --new]       your Neovim (your config) in a session's container
 skyard shell <p> [-s id | -c | --new]      a shell there (git, lazygit, the dev server by hand)
@@ -513,6 +514,20 @@ skyard doctor                              check the host
 | `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
+
+### Headless runs and their prompt
+
+`skyard run <p> -p "fix the login bug"` starts a headless run and returns right away. Its prompt
+can come from three places:
+
+- **text:** `-p "…"`;
+- **stdin:** `-p - < task.md`;
+- **Neovim:** `-p` alone. Neovim opens as you, with your config (the copy the wrapper syncs from
+  your workstation, or `~/.config/nvim` on the server); `:wq` starts the run. For an existing
+  session (`-s <id>`, `-c`), the agent's last answer is in the file as comments, to refer to.
+  Lines starting with `#` are left out; an empty prompt or `:q!` starts nothing. skyard checks
+  before Neovim opens whether the run could start (session busy, stale base), so you don't
+  write a prompt for nothing.
 
 ### Sessions, runs and their IDs
 
@@ -599,10 +614,8 @@ open a menu, whose items have their own letters (`D` then `r` redeploys).
 Merge, drop, close, stop, rename, rollback, redeploy and removing a preview ask first. The mouse
 works too: click a row or a panel, scroll with the wheel.
 
-**Prompts (`p`)** are headless runs, like `skyard run <p> -p "…"`: you write the prompt in
-Neovim, as yourself and with your config (the copy the wrapper syncs from your workstation, or
-`~/.config/nvim` on the server). `:wq` sends it, and the run shows up in the Runs panel with its
-live log. Lines starting with `#` are left out; an empty prompt or `:q!` cancels.
+**Prompts (`p`)** run `skyard run <p> [-s <id>] -p` (see below); back in the UI, the command log
+says which run started, and it shows up in the Runs panel with its live log.
 
 **Through the workstation wrapper,** the UI forwards dev ports, syncs your Neovim config like
 `skyard edit` does, and `o` opens links in your laptop's browser: the wrapper picks them up when
