@@ -16,8 +16,9 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 REVIEW_PROMPT = """You review code changes before they are merged or deployed to production. You
 can't change anything: /workspace is a read-only checkout, and your answer is the only result.
 
-The changes: `git diff {base}..{tip}` (commits: `git log --oneline {base}..{tip}`).
+The changes are in /review/changes.diff, their commits in /review/commits.txt.
 {scope}
+Read the full files in /workspace wherever the diff alone doesn't show enough.
 
 Look for, in this order:
 1. Security problems: secrets or keys in the code, injection (SQL, shell, HTML/JS), missing
@@ -74,6 +75,40 @@ def prod_range(name):
     return (prod["commit"] if prod else EMPTY_TREE), staging["commit"]
 
 
+# The reviewer judges code written by the agent it reviews, so nothing from that code may
+# steer pi itself: no AGENTS.md/CLAUDE.md as instructions, no project-local .pi/ (settings,
+# extensions, packages), no extensions or skills at all, no startup network operations, and
+# only tools that read. Reading files is all a review needs; a shell would let the diff talk the
+# reviewer into running the agent's code.
+REVIEWER_PI_FLAGS = ["--no-context-files", "--no-approve", "--no-extensions", "--no-skills",
+                     "--no-prompt-templates", "--no-themes", "--no-mcp", "--offline",
+                     "--tools", "read,grep,find,ls"]
+
+
+REVIEW_DIFF_MAX = 4_000_000   # bytes; a bigger change is cut, and the reviewer is told
+
+
+def write_review_input(repo, folder, base, tip):
+    """The change for the reviewer, written by root: it gets no shell, so it reads these files.
+    git runs on skyard's own clone with hooks, external diff drivers and textconv off, so
+    nothing in the repo (.gitattributes and the like) makes root run anything."""
+    os.makedirs(folder)
+    git_ = ["git", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=", "-C", repo]
+    diff = subprocess.run(git_ + ["diff", "--no-ext-diff", "--no-textconv", "--no-color", base, tip],
+                          capture_output=True, check=True).stdout
+    if len(diff) > REVIEW_DIFF_MAX:
+        diff = diff[:REVIEW_DIFF_MAX] + (b"\n\n[skyard: the diff is longer than this and was cut here. "
+                                         b"Read the changed files in /workspace; if you can't judge "
+                                         b"the change, answer BLOCK.]\n")
+    log = subprocess.run(git_ + ["log", "--no-color", "--format=%h %an: %s",
+                                 tip if base == EMPTY_TREE else f"{base}..{tip}"],
+                         capture_output=True, check=True).stdout
+    for name, data in (("changes.diff", diff), ("commits.txt", log)):
+        fd = os.open(f"{folder}/{name}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+
+
 def start_review(name, base, tip, scope, session=None):
     """Start a review of base..tip in the background, unless one exists. Returns its record."""
     cfg = load_config(name)
@@ -120,6 +155,7 @@ def review_worker(name, rid):
         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, "checkout", "-q", "--detach", tip],
                        check=True, capture_output=True)
         os.makedirs(pi)
+        write_review_input(repo, f"{work}/review", base, tip)
         for root, dirs, files in os.walk(work):
             for n in dirs + files:
                 os.lchown(os.path.join(root, n), AGENT_UID, AGENT_GID)
@@ -127,13 +163,13 @@ def review_worker(name, rid):
         scope = (f"They are the commits of session branch {run['branch']} that merging would bring into "
                  f"{cfg['branch']}." if run["branch"] != "prod" else
                  "They are what the next prod deploy would bring live, compared to what prod runs now.")
-        prompt = REVIEW_PROMPT.format(base=base, tip=tip, scope=scope)
+        prompt = REVIEW_PROMPT.format(scope=scope)
         args = docker_base(cfg, agent_network(cfg), name=f"skyard-{rid}",
                            labels={"project": name, "review": rid}) + resolv_conf(cfg) + [
-            "-v", f"{repo}:/workspace:ro", "-v", f"{pi}:/pi", "-w", "/workspace",
+            "-v", f"{repo}:/workspace:ro", "-v", f"{work}/review:/review:ro", "-v", f"{pi}:/pi", "-w", "/workspace",
             "-e", "PI_CODING_AGENT_DIR=/pi", "-e", "GIT_CONFIG_COUNT=1",
             "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"] + agent_access(cfg, name, pi)
-        args += [cfg["image"], "--provider", cfg["provider"], "--model", run["model"], "-p", prompt]
+        args += [cfg["image"], "--provider", cfg["provider"], "--model", run["model"], *REVIEWER_PI_FLAGS, "-p", prompt]
         with open(run_path(rid, "out"), "w") as out, open(run_path(rid, "log"), "w") as err:
             try:
                 rc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,

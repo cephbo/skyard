@@ -207,7 +207,8 @@ def _ensure_proxies(cfg, need_egress):
         nets = {cfg["network"]: m_ip, **({cfg["restricted_network"]: rm_ip} if rm_ip else {})}
         conf = f"{STATE}/proxy/Caddyfile"
         with open(cfg["env_file"], "rb") as f:   # a new key needs a restart too
-            text = llm_proxy_caddyfile(cfg) + f"# key {hashlib.sha256(f.read()).hexdigest()[:16]}\n"
+            text = (llm_proxy_caddyfile(cfg) + f"# key {hashlib.sha256(f.read()).hexdigest()[:16]}\n"
+                    f"# image {cfg['proxy_image']}\n")   # a new key or image restarts it
         changed = not os.path.isfile(conf) or open(conf).read() != text
         if changed:
             write_state_file(conf, text)
@@ -228,8 +229,9 @@ def _ensure_proxies(cfg, need_egress):
     if restricted and re_ip and (need_egress or any_egress_allowlist()):
         write_egress_allow()
         script = f"{STATE}/egress/proxy.py"
-        if not os.path.isfile(script) or open(script).read() != EGRESS_PROXY_PY:
-            write_state_file(script, EGRESS_PROXY_PY)
+        code = EGRESS_PROXY_PY + f"# image {cfg['egress_proxy_image']}\n"   # a new image restarts it too
+        if not os.path.isfile(script) or open(script).read() != code:
+            write_state_file(script, code)
             subprocess.run(["docker", "rm", "-f", EGRESS_PROXY], capture_output=True)
         nets = {cfg["network"]: e_ip, cfg["restricted_network"]: re_ip}
         running = container_networks(EGRESS_PROXY)
@@ -316,6 +318,47 @@ def agent_network(cfg):
     return cfg["restricted_network"] if cfg["egress"] == "allowlist" else cfg["network"]
 
 
+# pi's folder (PI_CODING_AGENT_DIR) is the agent's to write while its container runs, and pi
+# loads code and instructions from it: extensions, skills, prompts, themes, SYSTEM.md,
+# AGENTS.md, downloaded tools in bin/, packages and trusted folders named in settings.json. So
+# before each container start, skyard keeps only what can't carry any: the conversations
+# (sessions/) and plain display preferences in settings.json. A misled agent's extension then
+# doesn't come back when the session is resumed.
+PI_SETTINGS_KEPT = {
+    "lastChangelogVersion", "collapseChangelog", "quietStartup", "theme", "hideThinkingBlock",
+    "defaultThinkingLevel", "steeringMode", "followUpMode", "doubleEscapeAction", "treeFilterMode",
+    "editorPaddingX", "outputPad", "autocompleteMaxVisible", "terminal", "images", "markdown",
+    "notices", "warnings", "compaction", "branchSummary", "retry", "transport",
+}
+
+
+def reset_pi_dir(pi_dir):
+    """Strip pi's folder down to sessions/ and harmless settings (see PI_SETTINGS_KEPT).
+    Runs while no container uses the folder; never follows the agent's symlinks."""
+    if not os.path.isdir(pi_dir) or os.path.islink(pi_dir):
+        return
+    for entry in os.listdir(pi_dir):
+        path = f"{pi_dir}/{entry}"
+        if entry == "sessions" and os.path.isdir(path) and not os.path.islink(path):
+            continue
+        if entry == "settings.json" and os.path.isfile(path) and not os.path.islink(path):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, encoding="utf-8") as f:
+                    data = json.loads(f.read(1_000_000))
+            except (OSError, ValueError):
+                data = None
+            remove_path(path)
+            if isinstance(data, dict):
+                kept = {k: v for k, v in data.items() if k in PI_SETTINGS_KEPT}
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(kept, f, indent=2)
+                os.chown(path, AGENT_UID, AGENT_GID)
+            continue
+        remove_path(path)
+
+
 def write_pi_models(pi_dir, base_url):
     """pi's models.json in the session's pi folder: the provider goes through the LLM proxy.
     The folder is the agent's, so the file is replaced, never written through."""
@@ -338,6 +381,7 @@ def agent_access(cfg, name, pi_dir):
     net = agent_network(cfg)
     model_ip = px["llm"].get(net)
     if os.path.isdir(pi_dir):
+        reset_pi_dir(pi_dir)
         write_pi_models(pi_dir, f"http://{LLM_PROXY}:{LLM_PROXY_PORT}/api/v1" if model_ip else None)
     if model_ip:
         args = ["-e", f"{cfg['provider'].upper()}_API_KEY=key-is-added-by-the-skyard-proxy",
@@ -357,10 +401,13 @@ def agent_access(cfg, name, pi_dir):
     return args
 
 
-EGRESS_PROXY_PY = r'''# skyard egress proxy: HTTP CONNECT (and plain HTTP) only to allowed domains.
-# Each request authenticates with a project's token (Proxy-Authorization: Basic project:token);
-# /egress/allow.json maps tokens to their allowed domains. Written by skyard, runs in its own
-# container; standard library only.
+EGRESS_PROXY_PY = r'''# skyard egress proxy: HTTPS (CONNECT to port 443) and plain HTTP (port 80) only to allowed
+# domains. Each request authenticates with a project's token (Proxy-Authorization: Basic
+# project:token); /egress/allow.json maps tokens to their allowed domains. A tunnel must start
+# with a TLS ClientHello naming the same host (SNI), so a client can't ask for an allowed name
+# and then talk to another site on the same server (domain fronting). Plain HTTP requests are
+# sent with the Host header of the URL. Written by skyard, runs in its own container; standard
+# library only.
 import base64, ipaddress, json, os, select, socket, threading
 
 ALLOW = "/egress/allow.json"
@@ -404,6 +451,53 @@ def public_addr(host, port):
         if ip.is_global:
             return sa
     raise OSError(f"{host} has no public address")
+
+
+def client_hello_sni(data):
+    """(complete, server name) of a TLS ClientHello at the start of data. complete is False
+    while more bytes are needed; the name is None if data isn't a ClientHello or has no SNI."""
+    if len(data) < 5:
+        return False, None
+    if data[0] != 0x16:
+        return True, None
+    end = 5 + int.from_bytes(data[3:5], "big")
+    if len(data) < end:
+        return False, None
+    hs = data[5:end]
+    try:
+        if hs[0] != 1:
+            return True, None
+        p = 4 + 2 + 32
+        p += 1 + hs[p]
+        p += 2 + int.from_bytes(hs[p:p + 2], "big")
+        p += 1 + hs[p]
+        ext_end = p + 2 + int.from_bytes(hs[p:p + 2], "big")
+        p += 2
+        while p + 4 <= min(ext_end, len(hs)):
+            etype, elen = int.from_bytes(hs[p:p + 2], "big"), int.from_bytes(hs[p + 2:p + 4], "big")
+            if etype == 0:
+                q = p + 4 + 2
+                if hs[q] == 0:
+                    n = int.from_bytes(hs[q + 1:q + 3], "big")
+                    return True, hs[q + 3:q + 3 + n].decode("ascii").lower().rstrip(".")
+                return True, None
+            p += 4 + elen
+    except (IndexError, UnicodeDecodeError):
+        pass
+    return True, None
+
+
+def read_client_hello(c, data=b""):
+    """The first TLS record from the client (up to 16 KB; data: what arrived already), and the
+    name it asks for."""
+    while True:
+        complete, name = client_hello_sni(data)
+        if complete or len(data) > 16 * 1024 + 5:
+            return data, name
+        chunk = c.recv(16 * 1024)
+        if not chunk:
+            return data, None
+        data += chunk
 
 
 def reply(c, status, extra=""):
@@ -461,21 +555,29 @@ def handle(c):
         if method == "CONNECT":
             host, _, port = target.rpartition(":")
             host = host.strip("[]")
+            want = "443"
         elif target.startswith("http://"):
             hostport, _, path = target[7:].partition("/")
             host, _, port = hostport.partition(":")
             port = port or "80"
+            want = "80"
         else:
             return reply(c, "400 Bad Request")
-        if not port.isdigit() or int(port) not in (80, 443) or not host_ok(host, entry["allow"]):
+        host = host.lower().rstrip(".")
+        if port != want or not host_ok(host, entry["allow"]):
             print(f"denied {entry['project']}: {host}:{port}", flush=True)
             return reply(c, "403 Forbidden")
         up = socket.create_connection(public_addr(host, int(port))[:2], timeout=15)
         if method == "CONNECT":
             c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            rest, sni = read_client_hello(c, rest)
+            if sni != host:
+                print(f"denied {entry['project']}: {host}:443, TLS asked for {sni or 'no name'}", flush=True)
+                return
         else:
-            keep = [l for l in lines[1:] if not l.lower().startswith(("proxy-authorization:", "proxy-connection:"))]
-            up.sendall((f"{method} /{path} HTTP/1.1\r\n" + "\r\n".join(keep) + "\r\n\r\n").encode("latin-1"))
+            keep = [l for l in lines[1:] if not l.lower().startswith(("proxy-authorization:", "proxy-connection:", "host:"))]
+            up.sendall((f"{method} /{path} HTTP/1.1\r\nHost: {hostport}\r\n" + "\r\n".join(keep)
+                        + "\r\n\r\n").encode("latin-1"))
         if rest:
             up.sendall(rest)
         splice(c, up)

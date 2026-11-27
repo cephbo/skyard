@@ -224,8 +224,11 @@ can be misled, and limits what that can cost:
   them reach only the LLM proxy and an egress proxy (`skyard-egress-proxy`) that allows npm,
   PyPI, Go modules, GitHub and the domains in `egress.allow`
   (`skyard config <p> set egress.allow "api.stripe.com, .example.org"`). Tools find the proxy
-  through `HTTPS_PROXY`; anything else simply can't connect. Deploy builds keep normal internet
-  access. Running session containers change with their next start.
+  through `HTTPS_PROXY`; anything else simply can't connect. HTTPS goes only to port 443 and
+  must start with a TLS handshake that names the same host, so a tool can't ask for an allowed
+  name and then talk to another site on the same CDN (domain fronting); plain HTTP goes only to
+  port 80, with the URL's own `Host`. Deploy builds keep normal internet access. Running session
+  containers change with their next start.
 - **AI review before merge and prod**, per project: `skyard config <p> set review.enabled true`. A
   separate reviewer (pi in its own container, on a clean read-only checkout, fresh context)
   looks at a change for security problems and bugs and ends with `VERDICT: PASS` or `BLOCK`.
@@ -238,6 +241,20 @@ can be misled, and limits what that can cost:
   The reviewer has its own model, `[review] model` in `skyard.toml`, required: without it the
   gate refuses instead of quietly using the agent's model. Pick another model family than the
   agent's, so the two don't share blind spots; `skyard doctor` warns when they're the same.
+  Nothing in the reviewed code steers the reviewer's pi: it ignores the repo's `AGENTS.md`,
+  `CLAUDE.md` and `.pi/` folder, loads no extensions or skills, and can only read files (no
+  shell, so the diff can't talk it into running the agent's code). skyard writes the diff and
+  the commit list for it into a read-only folder, with git's hooks, diff drivers and textconv off.
+- **pi's own folder is reset before each container start.** pi loads extensions, skills,
+  prompts, `AGENTS.md`, `SYSTEM.md`, helper programs and trusted folders from it, and the agent
+  can write there. Before a session container or headless run starts, skyard keeps only the
+  conversations (`sessions/`) and plain display settings, so whatever a misled agent planted
+  doesn't come back when you resume the session.
+- **Images pinned by digest.** `skyard images` lists every image skyard runs (agent, proxies,
+  runtimes) and whether it's pinned; `skyard images pin` writes the digest of each image here
+  into `skyard.toml` (`tag@sha256:…`), so a tag that moves (or is taken over) changes nothing
+  until you decide. `skyard images pin --pull` fetches the newest image of each tag and pins
+  those: the way to update. `skyard doctor` warns about unpinned images.
 - **Merges over Hermes need an approval code.** The gate no longer runs `merge`; Hermes asks with
   `skyard request merge <p> <session>`, which you approve like a prod deploy.
 
