@@ -911,6 +911,19 @@ def cmd_notify_test(a):
     sys.exit(1 if failed else 0)
 
 
+def hermes_hint():
+    """Why Hermes' webhook may not answer: its container's state and last log lines."""
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}} {{.State.StartedAt}} restarts={{.RestartCount}}",
+                        "hermes"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return "\n         no container named hermes"
+    logs = subprocess.run(["docker", "logs", "--tail", "8", "hermes"], capture_output=True, text=True)
+    tail = [clean_text(l)[:160] for l in (logs.stdout + logs.stderr).splitlines()[-8:]]
+    return ("\n         hermes container: " + r.stdout.strip()
+            + "".join(f"\n           {l}" for l in tail)
+            + "\n         more: sudo docker logs --tail 100 hermes")
+
+
 def cmd_doctor(a):
     require_root()
     cfg = load_config()
@@ -978,18 +991,25 @@ def cmd_doctor(a):
             else:
                 warn("no firewall rules for br-hermes (fine if Hermes uses host networking)")
             ip6 = lambda *r: subprocess.run(["ip6tables", "-C", *r], capture_output=True).returncode == 0
+            v6_ok = bool(shutil.which("ip6tables")) and ip6("INPUT", "-j", "SKYARD-IN6") \
+                and ip6("SKYARD-IN6", "-i", RESTRICTED_IF, "-j", "DROP")
             if shutil.which("ip6tables"):
-                check(ip6("INPUT", "-j", "SKYARD-IN6") and ip6("SKYARD-IN6", "-i", RESTRICTED_IF, "-j", "DROP"),
-                      "firewall: no IPv6 from skyard's networks",
+                check(v6_ok, "firewall: no IPv6 from skyard's networks",
                       "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
-            # host.nft (host-firewall.service) is yours to keep; it must not let skyard's
-            # networks reach the host through its blanket "br-*" accept.
+            # host.nft (host-firewall.service) is yours to keep; it must not let skyard's networks
+            # reach the host through its blanket "br-*" accept. It's the second layer: while
+            # sbin/firewall covers IPv4 and IPv6, a missing line there is a warning.
             if subprocess.run(["systemctl", "is-active", "--quiet", "host-firewall.service"]).returncode == 0:
                 nft = subprocess.run(["nft", "list", "table", "inet", "host"], capture_output=True, text=True).stdout
-                check(RESTRICTED_IF in nft and "nfproto ipv6" in nft,
-                      "host firewall (host.nft) drops skyard-restricted and IPv6 from containers",
-                      "add the two lines from the repo's nftables/host.nft (br-skyard-r in the drop set, the "
-                      "IPv6 drop) to /etc/nftables.d/host.nft, then: sudo systemctl reload host-firewall")
+                label = "host firewall (host.nft) drops skyard-restricted and IPv6 from containers"
+                fix = ("migration 0008 adds the two lines (sudo ./update.sh), or copy them from the repo's "
+                       "nftables/host.nft into /etc/nftables.d/host.nft, then: sudo systemctl reload host-firewall")
+                if RESTRICTED_IF in nft and "nfproto ipv6" in nft:
+                    check(True, label)
+                elif v6_ok:
+                    warn(f"{label}: not yet (sbin/firewall covers it meanwhile); {fix}")
+                else:
+                    check(False, label, fix)
 
     env_ok = os.path.isfile(cfg["env_file"])
     if env_ok:
@@ -1168,7 +1188,7 @@ def cmd_doctor(a):
             with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
                 check(r.status == 200, f"webhook receiver {base} healthy")
         except (urllib.error.URLError, OSError) as e:
-            check(False, f"webhook receiver {base} reachable", str(e))
+            check(False, f"webhook receiver {base} reachable", f"{e}{hermes_hint()}")
         for name, r in routes.items():
             check(os.path.isfile(r["secret_file"]), f"[notify.{name}] secret file exists",
                   f"secret_file = {r['secret_file']!r}")

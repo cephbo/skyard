@@ -4,6 +4,16 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.33.1 (2026-11-27)
+
+- Migration 0008 makes the two `host.nft` changes of 0.32.0 in your
+  `/etc/nftables.d/host.nft`: only if the old lines are there, checked with `nft -c` before
+  it's replaced, the old file kept as `host.nft.0.32.bak`, then host-firewall reloaded. A file
+  that doesn't look like the template is left alone, and the two lines are printed.
+- `skyard doctor`: a `host.nft` without them is a warning while `sbin/firewall` blocks IPv6
+  (it's the second layer), and a failure only if neither does. When Hermes' webhook doesn't
+  answer, doctor shows the Hermes container's state and its last log lines.
+
 ## 0.33.0 (2026-11-27): what the models cost (Phase 3)
 
 - When a run ends (headless, interactive, review), skyard adds up the model calls pi recorded
