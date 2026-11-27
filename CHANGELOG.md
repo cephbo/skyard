@@ -4,6 +4,19 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.29.1 (2026-11-27)
+
+- Reviews work: the reviewer's container passed `pi` to pi as an extra argument (the image's
+  entrypoint is already pi), so every review ended with "the reviewer gave no answer". Found
+  by the end-to-end test.
+- A review without an answer now says why: its exit code and the end of what pi printed to
+  stderr.
+- Review notifications carry the fields of a run notification (`status`, `task`, `ahead`,
+  `branch`), so the runs route's template no longer shows `{status}` and the like. Other events
+  that fall back to the runs route (approval results) get them too, empty.
+- `tests/e2e.sh` shows skyard's output when a step that needs a review or an approval fails,
+  and stops after a failed review instead of starting new ones.
+
 ## 0.29.0 (2026-11-26)
 
 - `tests/check.sh`: static checks with ruff, pyright (basic) and ShellCheck, at zero findings.

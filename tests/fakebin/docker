@@ -106,6 +106,7 @@ if cmd == "run":
     if "--rm" in args:
         if lab.get("skyard.review"):
             print(os.environ.get("FAKE_REVIEW_OUTPUT", ""))
+            print(os.environ.get("FAKE_REVIEW_STDERR", ""), file=sys.stderr)
             sys.exit(int(os.environ.get("FAKE_REVIEW_EXIT", "0")))
         if lab.get("skyard.build") == "1":
             mounts = {}

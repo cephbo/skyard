@@ -4,6 +4,10 @@
 
 # --- Notifications -----------------------------------------------------------
 
+RUN_FIELDS = ("run", "project", "session", "branch", "status", "ahead", "task", "message", "pr_url",
+              "warning", "started", "ended")
+
+
 def run_payload(rec):
     task = (rec.get("prompt") or "").strip()
     return {"event": "run_finished", "run": rec["run"], "project": rec["project"],
@@ -43,6 +47,10 @@ def notify(cfg, payload, kind="run"):
             secret = f.read().strip()
     except OSError as e:
         return False, f"cannot read the secret_file of {route['where']}: {e}"
+    if route is routes.get("runs"):
+        # Hermes leaves a {field} the payload lacks as it is: give other events going to the
+        # runs route (reviews, approvals) every field its template may use.
+        payload = {**dict.fromkeys(RUN_FIELDS, ""), **payload}
     body = json.dumps(payload, ensure_ascii=False).encode()
     ts = str(int(time.time()))
     sig = hmac.new(secret.encode(), ts.encode() + b"." + body, hashlib.sha256).hexdigest()
