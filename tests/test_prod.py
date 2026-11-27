@@ -18,9 +18,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
 open(f"{A.ETC}/secrets/ntfy.env", "w").write("NTFY_TOKEN=tk_test\n")
-with open(A.GLOBAL_CONFIG, "a") as f:
-    f.write(f'approval_ntfy_url = "http://127.0.0.1:{srv.server_port}"\napproval_ntfy_env = "{A.ETC}/secrets/ntfy.env"\n'
-            f'totp_file = "{A.ETC}/secrets/totp.json"\n')
+conf({"approvals.ntfy_url": f"http://127.0.0.1:{srv.server_port}", "secrets.ntfy": f"{A.ETC}/secrets/ntfy.env",
+      "secrets.totp": f"{A.ETC}/secrets/totp.json"})
 
 # --- controllable clock for codes
 class Clock:
@@ -176,9 +175,9 @@ def cfgset(key, value):
         A.cmd_config(ns(name="myapp", action="set" if value is not None else "unset", key=key, value=value, json=False)); return "ok"
     except SystemExit as e:
         return f"exit {e.code}"
-print("https:// refused:", cfgset("domain", "https://myapp.example.com"))
-print("under app_domain refused:", cfgset("domain", "x.app.example.com"))
-print("set:", cfgset("domain", "MyApp.example.com."), "->", A.load_config("myapp")["domain"])
+print("https:// refused:", cfgset("deploy.domain", "https://myapp.example.com"))
+print("under app_domain refused:", cfgset("deploy.domain", "x.app.example.com"))
+print("set:", cfgset("deploy.domain", "MyApp.example.com."), "->", A.load_config("myapp")["domain"])
 print("domains:", {i: A.instance_domain(A.load_config("myapp"), "myapp", i) for i in ("prod", "staging", "preview-abcdef12")})
 A.cmd_redeploy(ns(name="myapp", target="prod", yes=True, wait=False, all=False, json=False)); finish_spawned()
 print("prod state domain:", A.instance_state("myapp", "prod")["domain"])
@@ -189,4 +188,4 @@ st_runs = [l for l in open(os.environ["FAKE_DOCKER_LOG"]).read().splitlines() if
 print("staging APP_URL:", [w for w in st_runs[-1].split() if w.startswith("APP_URL=")])
 print("required_env leaves out PORT and APP_URL:", A.SKYARD_ENV)
 print("global skyard.toml can't set domain:", A.load_config()["domain"] == "")
-print("unset:", cfgset("domain", None), A.instance_domain(A.load_config("myapp"), "myapp", "prod"))
+print("unset:", cfgset("deploy.domain", None), A.instance_domain(A.load_config("myapp"), "myapp", "prod"))

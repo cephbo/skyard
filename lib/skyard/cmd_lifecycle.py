@@ -532,25 +532,34 @@ def cmd_audit(a):
         print(f"{e['ts'][:19].replace('T', ' ')}  {e['actor']:10}  {e['action']:15}  {extra}")
 
 
-CONFIG_KEYS = {
-    "env_inherit": bool, "auto_preview": bool, "auto_staging": bool,
-    "model": str, "timeout_minutes": int, "max_previews": int, "memory": str, "cpus": str,
-    "dev_port": int, "dev_command": str, "detached_timeout_minutes": int, "domain": str,
-    "egress": str, "egress_allow": str, "review": bool, "review_model": str,
+CONFIG_KEYS = {   # what `skyard config <p> set` may change in project.toml
+    "agent.model": str, "agent.timeout_minutes": int, "agent.memory": str, "agent.cpus": str,
+    "review.enabled": bool, "review.model": str, "egress.mode": str, "egress.allow": list,
+    "sessions.dev_port": int, "sessions.dev_command": str, "sessions.detached_timeout_minutes": int,
+    "deploy.domain": str, "deploy.max_previews": int, "deploy.auto_preview": bool,
+    "deploy.auto_staging": bool, "deploy.env_inherit": bool,
 }
 
 
-def config_value(key, raw):
-    kind = CONFIG_KEYS[key]
+def config_internal(name):
+    """section.key -> the internal (flat) name the code uses."""
+    sec, key = name.split(".", 1)
+    return CONFIG_SCHEMA[sec][key]
+
+
+def config_value(name, raw):
+    """A value given on the command line for section.key, checked. egress.allow: a list."""
+    kind = CONFIG_KEYS[name]
+    key = config_internal(name)
     if kind is bool:
         if raw.lower() in ("true", "on", "yes", "1"):
             return True
         if raw.lower() in ("false", "off", "no", "0"):
             return False
-        die(f"{key} is true or false")
+        die(f"{name} is true or false")
     if kind is int:
         if not re.fullmatch(r"\d{1,6}", raw) or (int(raw) < 1 and key != "detached_timeout_minutes"):
-            die(f"{key} is a positive number")
+            die(f"{name} is a positive number")
         return int(raw)
     if key == "memory" and not re.fullmatch(r"\d+[mg]", raw):
         die("memory looks like 512m or 4g")
@@ -559,16 +568,16 @@ def config_value(key, raw):
     if key == "model" and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
         die("that doesn't look like a model ID")
     if key == "dev_command" and ("\n" in raw or len(raw) > 2000):
-        die("dev_command is one line")
+        die("sessions.dev_command is one line")
     if key == "egress" and raw not in ("open", "allowlist"):
-        die("egress is open (agents reach the internet) or allowlist (only package registries, "
-            "GitHub and egress_allow)")
+        die("egress.mode is open (agents reach the internet) or allowlist (only package registries, "
+            "GitHub and egress.allow)")
     if key == "egress_allow":
         items = [d.strip().lower() for d in re.split(r"[,\s]+", raw) if d.strip()]
         bad = [d for d in items if not EGRESS_RE.match(d)]
         if bad:
             die(f"not a domain: {', '.join(bad)} (use example.com, or .example.com for its subdomains too)")
-        raw = ", ".join(items)
+        return items
     if key == "review_model" and raw and not re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", raw):
         die("that doesn't look like a model ID")
     if key == "domain":
@@ -582,7 +591,7 @@ def check_project_domain(name, domain):
     """A project's own domain must not clash with app_domain's names or another project."""
     app = load_config()["app_domain"]
     if app and (domain == app or domain.endswith("." + app)):
-        die(f"{domain} is under app_domain ({app}), where skyard names deployments itself; "
+        die(f"{domain} is under deploy.app_domain ({app}), where skyard names deployments itself; "
             "a project's own domain is one outside it")
     for other in sorted(os.listdir(PROJECTS_ETC)):
         if other != name and os.path.isdir(proj_etc(other)) and load_config(other).get("domain") == domain:
@@ -590,86 +599,77 @@ def check_project_domain(name, domain):
 
 
 def set_project_key(name, key, value):
-    """Set (value) or remove (None) a top-level key in project.toml, keeping everything else."""
+    """Set (value) or remove (None) section.key in project.toml, keeping everything else."""
     path = f"{proj_etc(name)}/project.toml"
     with open(path, encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    end = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
-    active = re.compile(rf"^\s*{re.escape(key)}\s*=")
-    commented = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
-    new = None
-    if value is not None:
-        new = f"{key} = " + ("true" if value is True else "false" if value is False
-                             else str(value) if isinstance(value, int) else json.dumps(value))
-    idx = next((i for i in range(end) if active.match(lines[i])), None)
-    if idx is None and new is not None:
-        idx = next((i for i in range(end) if commented.match(lines[i])), None)
-        if idx is None:
-            keyline = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=")
-            last = max((i for i in range(end) if keyline.match(lines[i])), default=None)
-            if last is not None:
-                lines.insert(last + 1, new)
-            else:
-                while end > 0 and not lines[end - 1].strip():
-                    end -= 1
-                lines.insert(end, new)
-        else:
-            lines[idx] = new
-    elif idx is not None:
-        if new is None:
-            del lines[idx]
-        else:
-            lines[idx] = new
-    text = "\n".join(lines) + "\n"
-    try:
-        tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
-        die(f"refusing to write an invalid project.toml: {e}")
-    tmp = f"{path}.tmp-{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
-    audit("config_set" if value is not None else "config_unset", project=name, key=key,
-          value=value if key != "model" or value is None else value)
+        text = f.read()
+    sec, k = key.split(".", 1)
+    write_config_file(path, toml_set(text, sec, k, value), mode=0o644)
+    audit("config_set" if value is not None else "config_unset", project=name, key=key, value=value)
+
+
+def config_show(cfg, key):
+    """A setting as it reads in the file (egress.allow as a list)."""
+    v = cfg[config_internal(key)]
+    if key == "egress.allow":
+        v = [d.strip() for d in v.split(",") if d.strip()]
+    return json.dumps(v)
+
+
+def config_sections(cfg):
+    """A project's settings as {section: {key: value}}, like the files."""
+    out = {}
+    for sec, keys in CONFIG_SCHEMA.items():
+        out[sec] = {k: json.loads(config_show(cfg, f"{sec}.{k}")) for k in keys}
+    for table in CONFIG_TABLES:
+        if cfg.get(table):
+            out[table] = cfg[table]
+    return out
 
 
 def cmd_config(a):
     require_root()
     require_project(a.name)
     if a.action:
+        if a.key not in CONFIG_KEYS and CONFIG_KEY.get(a.key) in CONFIG_KEYS:
+            die(f"{a.key} is called {CONFIG_KEY[a.key]} since skyard 0.30: "
+                f"skyard config {a.name} {a.action} {CONFIG_KEY[a.key]}" + (f" {shlex.quote(a.value)}" if a.value else ""))
         if a.key not in CONFIG_KEYS:
-            die(f"settable keys: {', '.join(sorted(CONFIG_KEYS))}")
+            near = difflib.get_close_matches(a.key, list(CONFIG_KEYS), 1)
+            die((f"unknown key {a.key} (did you mean {near[0]}?). " if near else "")
+                + f"Settable per project: {', '.join(sorted(CONFIG_KEYS))}")
         if a.action == "set":
             if a.value is None:
                 die(f"give a value: skyard config {a.name} set {a.key} <value>")
             value = config_value(a.key, a.value)
-            if a.key == "domain":
+            if a.key == "deploy.domain":
                 check_project_domain(a.name, value)
             set_project_key(a.name, a.key, value)
-            print(f"{a.name}: {a.key} = {json.dumps(load_config(a.name)[a.key])}")
+            print(f"{a.name}: {a.key} = {config_show(load_config(a.name), a.key)}")
         else:
             set_project_key(a.name, a.key, None)
-            print(f"{a.name}: {a.key} back to the default ({json.dumps(load_config(a.name)[a.key])})")
-        if a.key in ("egress", "egress_allow"):
+            print(f"{a.name}: {a.key} back to the default ({config_show(load_config(a.name), a.key)})")
+        if a.key in ("egress.mode", "egress.allow"):
             cfg = load_config(a.name)
             ensure_proxies(cfg, need_egress=cfg["egress"] == "allowlist")   # also tidies up when off
             if cfg["egress"] == "allowlist":
                 ensure_proxies(cfg, need_egress=True)
                 print(f"Agents of {a.name} reach: {', '.join(egress_list(cfg))} (and the model). Running "
                       f"session containers keep their old access until they restart (skyard close).")
-        if a.key == "domain":
+        if a.key == "deploy.domain":
             cfg = load_config(a.name)
             print(f"prod runs at https://{instance_domain(cfg, a.name, 'prod')} from its next deploy"
                   + (f"; move it now: skyard redeploy {a.name} prod" if instance_state(a.name, "prod") else "")
                   + ".\nYour DNS and edge proxy must send that name to this host (README: own domains).")
         return
-    cfg = load_config(a.name)
+    data = config_sections(load_config(a.name))
     if a.json:
-        print(json.dumps(cfg, indent=2))
+        print(json.dumps(data, indent=2))
         return
-    for k in sorted(cfg):
-        print(f"{k:16} = {json.dumps(cfg[k])}")
+    for sec, keys in data.items():
+        print(f"[{sec}]")
+        for k, v in keys.items():
+            print(f"  {k:24} = {json.dumps(v)}")
 
 
 def cmd_wait(a):
@@ -866,12 +866,26 @@ def cmd_doctor(a):
         else:
             warn(f"can't read the attributes of {AUDIT_LOG}: the filesystem may not support append-only")
 
+    # Models: the agent's and the reviewer's, which should differ
+    projects = sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []
+    reviewed = [p for p in projects if os.path.isdir(proj_etc(p)) and load_config(p)["review"]]
+    print(f"ok    models: agent {cfg['model']}, reviewer {cfg['review_model'] or '(none)'}")
+    if not cfg["review_model"]:
+        no_model = [p for p in reviewed if not load_config(p)["review_model"]]
+        check(not no_model, "a review model is set" + (f" (review on in {', '.join(no_model)})" if no_model else ""),
+              f"set model in [review] of {GLOBAL_CONFIG}; without it, merges of those projects stop at the gate")
+        if not no_model:
+            warn(f"no review model in [review] of {GLOBAL_CONFIG}: projects that turn review on will need one")
+    elif cfg["review_model"] == cfg["model"]:
+        warn("the reviewer uses the agent's model: it shares the agent's blind spots "
+             "(another model family in [review] model is better)")
+
     # The LLM proxy: the API key stays out of agent containers
     if not cfg["llm_proxy"]:
-        warn("llm_proxy = false: agent containers get the model API key itself")
+        warn("network.llm_proxy = false: agent containers get the model API key itself")
     elif cfg["provider"] not in LLM_UPSTREAMS:
         check(False, f"provider {cfg['provider']} has a LLM proxy",
-              "agents won't start: there is no proxy for it yet; set llm_proxy = false to give them the key itself")
+              "agents won't start: there is no proxy for it yet; set network.llm_proxy = false to give them the key itself")
     elif env_ok and shutil.which("docker"):
         try:
             px = ensure_proxies(cfg)
@@ -992,7 +1006,7 @@ def cmd_doctor(a):
         if waiting:
             warn(f"{len(waiting)} request(s) waiting for approval: skyard requests")
     else:
-        warn("deploys off (no app_domain in skyard.toml)")
+        warn("deploys off (no app_domain in [deploy] of skyard.toml)")
 
     routes = notify_routes(cfg)
     if routes.get("runs"):

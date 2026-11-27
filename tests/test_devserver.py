@@ -37,7 +37,7 @@ print("exit:", run(dev_server=True), "| no session made, nothing started:", A.la
 s1 = A.create_session("app", A.load_config("app"), "x", auto_title=True)[0]
 
 print("--- with a dev_command")
-A.cmd_config(ns(name="app", action="set", key="dev_command",
+A.cmd_config(ns(name="app", action="set", key="sessions.dev_command",
                value="uv run --with streamlit streamlit run app.py --server.port $PORT --server.address 0.0.0.0", json=False))
 cfg = A.load_config("app")
 held = A.enter_session("app", s1, cfg, workstation="laptop", dev_server=True)   # keeps the container for a while
@@ -84,7 +84,7 @@ def left_alone(minutes_ago):
     A.write_json(f"{A.sess_dir('app', s1)}/meta.json", m)
 left_alone(10); A.stop_expired_containers(); print("after 10 min:", len(A.running_session_boxes("app")))
 left_alone(31); A.stop_expired_containers(); print("after 31 min:", len(A.running_session_boxes("app")))
-A.cmd_config(ns(name="app", action="set", key="detached_timeout_minutes", value="0", json=False))
+A.cmd_config(ns(name="app", action="set", key="sessions.detached_timeout_minutes", value="0", json=False))
 left_alone(600); A.stop_expired_containers(); print("timeout 0, after 10 h:", len(A.running_session_boxes("app")))
 A.cmd_close(ns(name="app", session=None))
 box = A.enter_session("app", s1, cfg, workstation="laptop"); fake_tmux(s1, ["skyard-edit"]); A.leave_session(box)
@@ -93,12 +93,12 @@ A.stop_expired_containers(); print("left over without a time: clock started:", b
 A.cmd_close(ns(name="app", session=None))
 
 print("--- deploy-setup's DEV_COMMAND")
-A.cmd_config(ns(name="app", action="unset", key="dev_command", value=None, json=False))
+A.cmd_config(ns(name="app", action="unset", key="sessions.dev_command", value=None, json=False))
 out = "Wrote deploy.toml.\n\nDEV_COMMAND: `uv run streamlit run app.py --server.port $PORT --server.address 0.0.0.0`\n"
 print("set:", A.adopt_dev_command("app", out))
 print("project.toml:", [l for l in open(f"{A.proj_etc('app')}/project.toml").read().splitlines() if l.startswith("dev_command")])
 print("refresh replaces its own:", A.adopt_dev_command("app", "DEV_COMMAND: npm run dev -- --host 0.0.0.0 --port $PORT"))
-A.cmd_config(ns(name="app", action="set", key="dev_command", value="my own --port $PORT", json=False))
+A.cmd_config(ns(name="app", action="set", key="sessions.dev_command", value="my own --port $PORT", json=False))
 print("owner's value kept:", A.adopt_dev_command("app", "DEV_COMMAND: other --port $PORT"), "|", A.load_config("app")["dev_command"])
 print("without $PORT ignored:", A.adopt_dev_command("app", "DEV_COMMAND: streamlit run app.py"))
 print("prompt asks for it:", "DEV_COMMAND:" in A.DEV_COMMAND_PROMPT)

@@ -85,7 +85,7 @@ def start_review(name, base, tip, scope, session=None):
     rid = secrets.token_hex(4)   # like deploy jobs: an 8-character run ID
     task = f"review {scope} ({base[:8] if base != EMPTY_TREE else 'start'}..{tip[:8]})"
     run = {"run": rid, "kind": "review", "project": name, "session": session or scope, "mode": "review",
-           "branch": scope, "prompt": None, "task": task, "model": cfg["review_model"] or cfg["model"],
+           "branch": scope, "prompt": None, "task": task, "model": cfg["review_model"],
            "status": "running", "started": now(), "ended": None, "exit_code": None, "ahead": None,
            "message": None, "base": base, "tip": tip, "actor": actor()}
     write_json(run_path(rid), run)
@@ -178,7 +178,8 @@ def review_worker(name, rid):
 
 def maybe_review(name, session):
     """review = true: start the review of a session's branch once it has new commits."""
-    if not load_config(name)["review"]:
+    cfg = load_config(name)
+    if not cfg["review"] or not cfg["review_model"]:   # without a model, the gate says so
         return None
     base, tip = merge_range(name, session)
     if not tip or base == tip:
@@ -188,7 +189,7 @@ def maybe_review(name, session):
 
 
 def review_gate(name, base, tip, scope, skip, session=None):
-    """Before a merge or a prod deploy: the change needs a passing review (review = true).
+    """Before a merge or a prod deploy: the change needs a passing review (review.enabled).
     skip: override; it needs an authenticator code, asked here at a terminal, or already
     given for the approval request this runs from."""
     if not load_config(name)["review"] or base == tip:
@@ -196,6 +197,9 @@ def review_gate(name, base, tip, scope, skip, session=None):
     rec = review_for(name, base, tip)
     if rec and rec["status"] == "pass":
         return
+    if not skip and not load_config(name)["review_model"]:
+        die(f"{name} needs a review, but no review model is set: model in [review] of {GLOBAL_CONFIG} "
+            f"(or for this project: skyard config {name} set review.model <id>)")
     if skip:
         if not os.environ.get("SKYARD_APPROVED"):
             if not sys.stdin.isatty():

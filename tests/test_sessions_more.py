@@ -20,7 +20,7 @@ class Hd(http.server.BaseHTTPRequestHandler):
     def log_message(self,*x): pass
 srv=http.server.HTTPServer(("127.0.0.1",0),Hd); threading.Thread(target=srv.serve_forever,daemon=True).start()
 open(f"{R}/etc/secrets/wh","w").write(SECRET+"\n")
-with open(A.GLOBAL_CONFIG,"a") as f: f.write(f'\n[notify]\nurl = "http://127.0.0.1:{srv.server_port}/webhooks/pi-runs"\nsecret_file = "{R}/etc/secrets/wh"\n')
+conf({"notify.url": f"http://127.0.0.1:{srv.server_port}/webhooks/pi-runs", "notify.secret_file": f"{R}/etc/secrets/wh"})
 try: A.cmd_notify_test(ns())
 except SystemExit as e: print("notify-test exit", e.code, "sig ok:", got.get("ok"))
 # headless finish triggers notify

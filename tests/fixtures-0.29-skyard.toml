@@ -1,0 +1,69 @@
+# Global settings for the skyard CLI. Projects can override any key
+# in /etc/skyard/projects/<name>/project.toml.
+
+image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
+runtime = "runsc"           # gVisor (packaging/gvisor); "runc" = Docker's default runtime
+network = "skyard-net"
+dns = ["1.1.1.1", "9.9.9.9"]
+env_file = "/etc/skyard/secrets/openrouter.env"
+
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+# llm_proxy = true         # agents reach the model through a proxy that holds the key; they never see it
+
+# Guards, usually set per project (skyard config <p> set ...):
+# egress = "open"            # "allowlist": agents reach only package registries, GitHub and egress_allow
+# egress_allow = ""          # extra domains, e.g. "api.stripe.com, .example.org"
+# review = false             # true: an AI review must pass before merge and prod (--skip-review: code)
+# review_model = ""          # default: model
+
+timeout_minutes = 60        # headless runs only
+memory = "4g"
+cpus = "2"
+pids_limit = 512
+shm_size = "1g"
+
+# Identity for merge and revert commits made by the CLI
+git_name = "skyard"
+git_email = "skyard@localhost"
+
+# GitHub token for projects with a [github] section (never mounted into containers)
+github_env = "/etc/skyard/secrets/github.env"
+
+# Interactive sessions run in a session container. Its dev server listens on $PORT
+# (dev_port) and is published on 127.0.0.1 with a port from dev_port_range, which the
+# workstation wrapper forwards; `skyard share` also opens it to the VPN.
+# dev_port = 3000
+# dev_port_range = [30000, 30999]
+# dev_command = ""           # per project: started by --dev-server, listens on 0.0.0.0:$PORT
+# detached_timeout_minutes = 1440   # left in tmux (Ctrl-s d) and nobody back: stop it (0: never)
+# share_address = ""         # empty: from `tailscale status`
+# share_host = ""            # empty: the MagicDNS name
+# editor_tmux = true         # skyard edit/shell start in tmux; false: never (or --no-tmux once)
+# editor_git_name = ""       # author of commits you make there; empty: from your ~/.gitconfig
+# editor_git_email = ""
+
+# Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
+# (a project's own `domain` in its project.toml moves only prod there: skyard config <p> set domain)
+# app_domain = "app.example.com"
+# router_dir = "/var/lib/docker/compose/router"
+# max_previews = 3
+# auto_preview = true          # deploy a preview when a session gets new commits (after a run, or when its container stops)
+# auto_staging = true          # deploy staging when main changes
+# [runtimes."python3.12"]      # runtimes deploy.toml may choose (defaults built in)
+# build = "python:3.12-slim"
+# run = "python:3.12-slim"
+
+# Tell Hermes when a run or deploy ends: signed webhooks, one route per kind of event.
+# Each route in Hermes has its own secret. Test with `skyard notify-test`.
+# [notify.runs]
+# url = "http://127.0.0.1:8644/webhooks/skyard-runs"
+# secret_file = "/etc/skyard/secrets/hermes-runs.secret"
+#
+# [notify.deploys]             # optional: without it, deploy events go to the runs route
+# url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
+# secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+#
+# [notify.approvals]           # optional: approval results (fields: title, status, request, message)
+# url = "http://127.0.0.1:8644/webhooks/skyard-approvals"
+# secret_file = "/etc/skyard/secrets/hermes-approvals.secret"

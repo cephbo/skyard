@@ -34,8 +34,8 @@ Read README.md first: it explains the components, data flows and network limits.
   named `skyard-*` (`TMUX_PREFIX`: skyard-pi, -edit, -shell). Ones the agent starts for servers
   (`dev` or any other name) don't count. A detached pi's run has status `detached` until the
   container stops;
-  `skyard prune` (timer) stops it after `detached_timeout_minutes`, `skyard close` at once.
-- **The dev server is the project's `dev_command`** (owner's `project.toml`, or adopted from
+  `skyard prune` (timer) stops it after `sessions.detached_timeout_minutes`, `skyard close` at once.
+- **The dev server is the project's `sessions.dev_command`** (owner's `project.toml`, or adopted from
   deploy-setup's `DEV_COMMAND:` line unless the owner set another), started only with
   `--dev-server`, in the tmux session `dev`. skyard knows no stacks.
 - **Dev servers stay private unless shared:** published on `127.0.0.1` only, plus the VPN address,
@@ -56,7 +56,7 @@ Read README.md first: it explains the components, data flows and network limits.
 - **Deployments** (staging, prod, `preview-<id>`) are the running things; a deploy job is a run with
   `kind = deploy`. `deployment_ref` turns `<project> <target>` into one for logs/status.
 - **Domains:** every deployment's address comes from `instance_domain`. A project's own `domain`
-  (project.toml only; ignored in skyard.toml) moves prod alone; staging and previews stay under
+  (`[deploy] domain`, project.toml only) moves prod alone; staging and previews stay under
   `app_domain` on purpose (unreviewed code off prod's site). Services get `APP_URL` (after
   `--env-file`, so it wins); `SKYARD_ENV` names are never "missing" from the env.
 - **pi's conversation files are agent-writable:** read them only through `read_jsonl`/`pi_messages`
@@ -101,7 +101,7 @@ Read README.md first: it explains the components, data flows and network limits.
 - **Secrets stay on the host.** The TOTP secret and the ntfy token are read only by the CLI.
   Hermes never sees them, and no value or password ever goes through Telegram.
 - **Previews run unreviewed code**: they live in the app pool (`10.234.0.0/16`, internet only)
-  and get the staging values. `env_inherit` gives them prod values, which is why it warns.
+  and get the staging values. `deploy.env_inherit` gives them prod values, which is why it warns.
 - **Login exemptions** (web app manifests) apply only to files that exist in the static site,
   never to the SPA fallback or a backend route.
 
@@ -164,6 +164,12 @@ Read README.md first: it explains the components, data flows and network limits.
 - Tag the release commit: `git tag -a vX.Y.Z -m "skyard X.Y.Z"` (the owner pushes tags).
 
 ## Checklists
+
+- **New setting:** a default in `DEFAULTS` (the internal name the code reads), its place in
+  `CONFIG_SCHEMA` (`section.key`), a commented line in `GLOBAL_TEMPLATE`, and `GLOBAL_ONLY` or
+  `PROJECT_ONLY` if it belongs in one file. Settable with `skyard config`: also `CONFIG_KEYS`
+  and its check in `config_value`. Renaming or moving a key is breaking: convert existing files
+  (as `migrate_config_file` does) and say so in CHANGELOG.md.
 
 - **New CLI flag:** add it to the gate's `FLAGS` if Hermes may use it, and to the README's
   short-option table if it has a short form. Completion picks it up by itself.

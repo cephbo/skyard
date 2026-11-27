@@ -1,7 +1,6 @@
 # skyard 0.8: deploy-setup, and the validation of its result
 exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_deploy.py")).read().split("# --- 1. manifest validation")[0])
-txt = open(A.GLOBAL_CONFIG).read().replace("auto_preview = false", "auto_preview = true")
-open(A.GLOBAL_CONFIG, "w").write(txt)
+conf({"deploy.auto_preview": True})
 src = f"{R}/src"; os.makedirs(src)
 sh("git init -q -b main && git config user.name t && git config user.email t@t", src)
 open(f"{src}/app.py", "w").write("print('hi')\n")

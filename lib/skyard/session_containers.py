@@ -29,7 +29,7 @@ def session_dev_port(name, session, cfg):
             meta["dev_port"] = port
             write_json(f"{sess_dir(name, session)}/meta.json", meta)
             return port
-    die(f"no free port left in dev_port_range ({lo}-{hi}); drop old sessions or widen it")
+    die(f"no free port left in sessions.dev_port_range ({lo}-{hi}); drop old sessions or widen it")
 
 
 def tailscale_info(cfg):
@@ -152,8 +152,8 @@ def start_dev_server(name, session, cfg, cname):
     """Start dev_command in the tmux session `dev` of the session container, unless it runs."""
     cmd = cfg["dev_command"].strip()
     if not cmd:
-        die(f"{name} has no dev_command yet. Let the agent find it: skyard deploy-setup {name} "
-            f"(--refresh if deploy.toml exists), or set it: skyard config {name} set dev_command "
+        die(f"{name} has no sessions.dev_command yet. Let the agent find it: skyard deploy-setup {name} "
+            f"(--refresh if deploy.toml exists), or set it: skyard config {name} set sessions.dev_command "
             "'<command listening on 0.0.0.0:$PORT>'")
     if "dev" in tmux_sessions(cname):
         say("The dev server is already running (tmux session dev).")
@@ -212,7 +212,7 @@ def set_session_share(name, session, on):
     box = meta.get("box") or {}
     if on and not box.get("share_addr"):
         die("this session container was started without a VPN address (Tailscale not running, "
-            "or share_address unset); close all its terminals, then start it again")
+            "or share.address unset); close all its terminals, then start it again")
     share_set(meta["dev_port"], on)
     meta["shared"] = on
     write_json(f"{sess_dir(name, session)}/meta.json", meta)

@@ -12,9 +12,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
 open(f"{A.ETC}/secrets/ntfy.env", "w").write("NTFY_TOKEN=tk_test\n")
-with open(A.GLOBAL_CONFIG, "a") as f:
-    f.write(f'approval_ntfy_url = "http://127.0.0.1:{srv.server_port}"\napproval_ntfy_env = "{A.ETC}/secrets/ntfy.env"\n'
-            f'totp_file = "{A.ETC}/secrets/totp.json"\n')
+conf({"approvals.ntfy_url": f"http://127.0.0.1:{srv.server_port}", "secrets.ntfy": f"{A.ETC}/secrets/ntfy.env",
+      "secrets.totp": f"{A.ETC}/secrets/totp.json"})
 class Clock:
     t = realtime.time()
     def time(self): return self.t
@@ -47,13 +46,13 @@ req("init", "evil", "--from", "https://gitlab.com/x/y")
 req("rm", "app")
 req("otp-unlock")
 req("env", "app", "staging", "set", "X")
-req("config", "app", "set", "memory", "lots")
+req("config", "app", "set", "agent.memory", "lots")
 
 print("--- two requests: the first is active, the second waits")
-req("config", "app", "set", "model", "openai/gpt-x")
+req("config", "app", "set", "agent.model", "openai/gpt-x")
 req("init", "newapp", "--from", "https://github.com/alice/newapp")
 print([s[1] for s in status()], "| pushes:", len(PUSHES), PUSHES[-1]["title"], "| tag:", PUSHES[-1]["tags"])
-print("push shows the command:", "skyard config app set model openai/gpt-x" in PUSHES[-1]["body"])
+print("push shows the command:", "skyard config app set agent.model openai/gpt-x" in PUSHES[-1]["body"])
 first, second = [s[0] for s in status()]
 A.cmd_requests(ns(json=False))
 try:
@@ -81,7 +80,7 @@ A.request_prod(ns(json=False), "app", "rel2", commit, {}, "deploy")
 print([s[1] for s in status() if s[2] == "Prod deploy: app"])
 
 print("--- an active request expires; a waiting one comes up")
-req("config", "app", "unset", "model")
+req("config", "app", "unset", "agent.model")
 real_now = A.utcnow
 A.utcnow = lambda: real_now() + dt.timedelta(minutes=20)
 A.queue_advance(A.load_config())
@@ -90,7 +89,7 @@ A.utcnow = real_now
 
 print("--- the listener: reads the stream, skips skyard's own pushes, acts on replies")
 A.reject_request(None, "test")          # clear the active one
-req("config", "app", "set", "timeout_minutes", "77")
+req("config", "app", "set", "agent.timeout_minutes", "77")
 active = [r for r in A.all_requests() if r["status"] == "pending"][0]
 reply = code()
 STREAM = [{"event": "open", "id": "o1"},
@@ -141,17 +140,17 @@ def wait(rid, timeout=0):
         A.cmd_wait(ns(run=rid, timeout=timeout, json=False))
     except SystemExit as e:
         return e.code
-req("config", "app", "set", "max_previews", "4")
+req("config", "app", "set", "deploy.max_previews", "4")
 rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
 clock.monotonic = staticmethod(realtime.monotonic); clock.sleep = staticmethod(realtime.sleep)
 print("still waiting, timeout -> exit", wait(rid, timeout=1))
 A.approve_request(rid, code(), "test")
 print("approved and done -> exit", wait(rid))
-req("config", "app", "set", "max_previews", "5")
+req("config", "app", "set", "deploy.max_previews", "5")
 rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
 A.reject_request(rid, "test")
 print("rejected -> exit", wait(rid))
-req("config", "app", "set", "max_previews", "6")
+req("config", "app", "set", "deploy.max_previews", "6")
 rid = [r for r in A.all_requests() if r["status"] in ("pending", "queued")][-1]["id"]
 A.utcnow = lambda: real_now() + dt.timedelta(minutes=20)
 print("expired -> exit", wait(rid))
@@ -168,7 +167,7 @@ class W(http.server.BaseHTTPRequestHandler):
 ws = http.server.HTTPServer(("127.0.0.1", 0), W); threading.Thread(target=ws.serve_forever, daemon=True).start()
 open(f"{R}/hook.secret", "w").write("s")
 base = f"http://127.0.0.1:{ws.server_port}/webhooks"
-r = {"id": "abc123", "kind": "command", "title": "Run: skyard config app set model x", "project": "app",
+r = {"id": "abc123", "kind": "command", "title": "Run: skyard config app set agent.model x", "project": "app",
      "status": "done", "result": "app: model = \"x\"", "created": A.now()}
 A.request_finished({"notify": {"runs": {"url": f"{base}/skyard-runs", "secret_file": f"{R}/hook.secret"}}}, r)
 A.request_finished({"notify": {"runs": {"url": f"{base}/skyard-runs", "secret_file": f"{R}/hook.secret"},

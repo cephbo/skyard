@@ -1,8 +1,6 @@
 exec(open(__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__import__("sys").argv[0])), "test_deploy.py")).read().split("# --- 1. manifest validation")[0])
 import io
-with open(A.GLOBAL_CONFIG, "a") as f: f.write("")
-txt = open(A.GLOBAL_CONFIG).read().replace("auto_preview = false", "auto_preview = true").replace("auto_staging = false", "auto_staging = true")
-open(A.GLOBAL_CONFIG, "w").write(txt)
+conf({"deploy.auto_preview": True, "deploy.auto_staging": True})
 src = f"{R}/src"; os.makedirs(src)
 sh("git init -q -b main && git config user.name t && git config user.email t@t", src)
 open(f"{src}/deploy.toml", "w").write('[services.web]\nruntime = "python3.12"\nstart = "python -m http.server $PORT"\nhealth = "/"\n')

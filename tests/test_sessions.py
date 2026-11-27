@@ -7,6 +7,14 @@ for k in ["ETC","GIT_ROOT","WS_ROOT","STATE"]:
 A.ETC=f"{R}/etc"; A.GLOBAL_CONFIG=f"{A.ETC}/skyard.toml"; A.PROJECTS_ETC=f"{A.ETC}/projects"
 A.GIT_ROOT=f"{R}/git"; A.WS_ROOT=f"{R}/ws"; A.STATE=f"{R}/state"; A.RUNS_DIR=f"{A.STATE}/runs"
 A.TMP_DIR=f"{A.STATE}/tmp"; A.AUDIT_LOG=f"{R}/log/audit.jsonl"
+def conf(values, path=None):
+    """Set section.key values in a config file (default: skyard.toml), like the owner would."""
+    path = path or A.GLOBAL_CONFIG
+    text = open(path).read() if os.path.exists(path) else ""
+    for k, v in values.items():
+        sec, key = k.rsplit(".", 1)
+        text = A.toml_set(text, sec, key, v)
+    open(path, "w").write(text)
 def fake_sandbox(cfg, workspace, script, mounts=(), timeout=300):
     for m in mounts:
         host, cont = m.split(":")[:2]

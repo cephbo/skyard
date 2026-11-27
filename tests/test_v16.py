@@ -6,8 +6,7 @@ A.ensure_group = lambda: os.getgid()
 A.AGENT_UID, A.AGENT_GID = os.getuid(), os.getgid()
 A.EDITOR_ROOT = f"{R}/editor"
 A.cmd_setup(ns())
-with open(A.GLOBAL_CONFIG, "a") as f:
-    f.write('editor_git_name = "Cedric"\neditor_git_email = "c@example.org"\n')
+conf({"sessions.git_name": "Cedric", "sessions.git_email": "c@example.org"})
 src = f"{R}/src"; os.makedirs(src)
 sh("git init -q -b main && git config user.name t && git config user.email t@t && echo a > a.txt && git add -A && git commit -qm init", src)
 A.cmd_init(ns(name="app", source=src, branch=None))
@@ -77,8 +76,7 @@ print("--- --clean, --no-tmux, shell")
 edit(session=s1, clean=True); print("clean:", last("exec -it").split(f"skyard-sess-app-{s1} ")[1])
 edit(session=s1, no_tmux=True); print("no tmux:", last("exec -it").split(f"skyard-sess-app-{s1} ")[1])
 edit("shell", session=s1); print("shell:", last("exec -it").split(f"skyard-sess-app-{s1} ")[1])
-with open(A.GLOBAL_CONFIG, "a") as f:
-    f.write("editor_tmux = false\n")
+conf({"sessions.tmux": False})
 edit("shell", session=s1); print("editor_tmux = false:", last("exec -it").split(f"skyard-sess-app-{s1} ")[1])
 
 print("--- --no-sync")
