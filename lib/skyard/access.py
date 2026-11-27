@@ -163,7 +163,9 @@ def allow_set(rules):
               "Install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall",
               file=sys.stderr)
         return
-    want = [["-i", iface, "-d", f"{ip}/32", "-p", "tcp", "-m", "tcp", "--dport", str(port), "-j", "ACCEPT"]
+    # in the order iptables -S prints them, so an unchanged chain isn't flushed and refilled
+    # (a moment in which running agents lose the proxies)
+    want = [["-d", f"{ip}/32", "-i", iface, "-p", "tcp", "-m", "tcp", "--dport", str(port), "-j", "ACCEPT"]
             for iface, ip, port in rules]
     have = [l.split()[2:] for l in subprocess.run(["iptables", "-S", ALLOW_CHAIN], capture_output=True,
                                                   text=True).stdout.splitlines() if l.startswith("-A ")]

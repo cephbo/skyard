@@ -126,6 +126,91 @@ fi
 "$SK" config "$P" set egress_allow example.com
 ok "project created (review on, egress allowlist)"
 
+log "network probe from the restricted network (before anything costs money)"
+LLM_IP=$(docker inspect skyard-llm-proxy -f '{{(index .NetworkSettings.Networks "skyard-restricted").IPAddress}}')
+EGR_IP=$(docker inspect skyard-egress-proxy -f '{{(index .NetworkSettings.Networks "skyard-restricted").IPAddress}}')
+TOKEN=$(json "$STATE/egress/tokens.json" "d['$P']")
+IMAGE=$("$SK" config "$P" | awk '$1 == "image" {print $3}' | tr -d '"')
+cat > "$WORK/probe.py" <<'EOF'
+import base64, os, socket, sys, urllib.error, urllib.request
+bad = 0
+def check(name, got, want):
+    global bad
+    good = want(got)
+    print(("  ok " if good else "  FAILED ") + name + ("" if good else f"  (got: {got})"))
+    bad += not good
+def status(url):
+    try:
+        return urllib.request.urlopen(url, timeout=10).status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception as e:
+        return repr(e)
+def connect(host, auth):
+    try:
+        s = socket.create_connection(("skyard-egress-proxy", 3128), timeout=10)
+        hdr = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
+        if auth:
+            hdr += "Proxy-Authorization: Basic " + base64.b64encode(auth.encode()).decode() + "\r\n"
+        s.sendall((hdr + "\r\n").encode())
+        line = s.recv(200).split(b"\r\n")[0].decode()
+        s.close()
+        return line
+    except Exception as e:
+        return repr(e)
+def direct():
+    try:
+        socket.create_connection(("1.1.1.1", 443), timeout=5).close()
+        return "connected"
+    except OSError as e:
+        return repr(e)
+check("no direct internet", direct(), lambda g: g != "connected")
+check("LLM proxy: /api/v1/models answers 200", status("http://skyard-llm-proxy:8080/api/v1/models"), lambda g: g == 200)
+check("LLM proxy: other paths get 403", status("http://skyard-llm-proxy:8080/api/v1/keys"), lambda g: g == 403)
+auth = f"{os.environ['P']}:{os.environ['TOKEN']}"
+check("egress proxy: no token, 407", connect("pypi.org", None), lambda g: " 407" in g)
+check("egress proxy: pypi.org allowed", connect("pypi.org", auth), lambda g: " 200" in g)
+check("egress proxy: egress_allow (example.com) allowed", connect("example.com", auth), lambda g: " 200" in g)
+check("egress proxy: example.org refused", connect("example.org", auth), lambda g: " 200" not in g)
+sys.exit(1 if bad else 0)
+EOF
+# probe <runtime>: the checks above from a container on the restricted network
+probe() {
+    docker run --rm --runtime "$1" --network skyard-restricted -v "$WORK/probe.py:/probe.py:ro" \
+        --add-host "skyard-llm-proxy:$LLM_IP" --add-host "skyard-egress-proxy:$EGR_IP" \
+        -e P="$P" -e TOKEN="$TOKEN" python:3.12-slim python3 /probe.py
+}
+# the way pi reaches the model: Node in the agent image, with the agent's proxy settings
+agent_fetch() {
+    local url="http://$P:$TOKEN@skyard-egress-proxy:3128"
+    docker run --rm --runtime runsc --network skyard-restricted --entrypoint node \
+        --add-host "skyard-llm-proxy:$LLM_IP" --add-host "skyard-egress-proxy:$EGR_IP" \
+        -e HTTPS_PROXY="$url" -e HTTP_PROXY="$url" -e https_proxy="$url" -e http_proxy="$url" \
+        -e NO_PROXY=skyard-llm-proxy,localhost,127.0.0.1 -e no_proxy=skyard-llm-proxy,localhost,127.0.0.1 \
+        -e NODE_USE_ENV_PROXY=1 "$IMAGE" -e '
+fetch("http://skyard-llm-proxy:8080/api/v1/models", {signal: AbortSignal.timeout(10000)})
+  .then(r => { console.log("  node " + process.version + ": HTTP " + r.status); process.exit(r.status === 200 ? 0 : 1) })
+  .catch(e => { console.log("  node " + process.version + ": " + (e.cause || e)); process.exit(1) })'
+}
+echo "gVisor (runsc), as agents run:"
+if probe runsc; then
+    ok "restricted network under gVisor"
+else
+    echo "the same with runc, to tell gVisor from the firewall:"
+    probe runc || true
+    echo "diagnostics:"
+    docker info -f '  docker {{.ServerVersion}}, firewall backend: {{if .FirewallBackend}}{{.FirewallBackend.Driver}}{{else}}(not reported){{end}}' || true
+    printf '  bridge-nf-call-iptables: %s\n' "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 'br_netfilter not loaded')"
+    docker network inspect skyard-restricted -f '  skyard-restricted: {{json .Options}} {{range .Containers}}{{.Name}}={{.IPv4Address}} {{end}}' || true
+    iptables -S SKYARD-ALLOW | sed 's/^/  /' || true
+    iptables -S DOCKER-USER | sed 's/^/  /' || true
+    iptables -S FORWARD | sed 's/^/  /' || true
+    iptables -S DOCKER-FORWARD 2>/dev/null | grep -- skyard-r | sed 's/^/  /' || true
+    fail "network probe"
+fi
+echo "pi's way to the model (Node in $IMAGE, with the agent's proxy settings):"
+agent_fetch && ok "agents reach the LLM proxy" || fail "agents can't reach the LLM proxy"
+
 log "staging v1"
 "$SK" deploy "$P" staging -w
 serves staging "skyard e2e v1"
@@ -148,51 +233,6 @@ S=$(json "$WORK/run.json" 'd["session"]')
     || { "$SK" logs "$RUN" | tail -n 30; fail "run $RUN did not finish ok"; }
 [ -n "$("$SK" diff "$P" "$S" 2>/dev/null | grep '^+.*v2')" ] && ok "the branch has the change" \
     || fail "the session branch doesn't contain the change"
-
-log "network probe from the restricted network (gVisor)"
-LLM_IP=$(docker inspect skyard-llm-proxy -f '{{(index .NetworkSettings.Networks "skyard-restricted").IPAddress}}')
-EGR_IP=$(docker inspect skyard-egress-proxy -f '{{(index .NetworkSettings.Networks "skyard-restricted").IPAddress}}')
-TOKEN=$(json "$STATE/egress/tokens.json" "d['$P']")
-docker run --rm --runtime runsc --network skyard-restricted \
-    --add-host "skyard-llm-proxy:$LLM_IP" --add-host "skyard-egress-proxy:$EGR_IP" \
-    -e P="$P" -e TOKEN="$TOKEN" python:3.12-slim python3 - <<'EOF' || fail "network probe"
-import base64, os, socket, sys, urllib.error, urllib.request
-bad = 0
-def check(name, cond):
-    global bad
-    print(("  ok " if cond else "  FAILED ") + name)
-    bad += not cond
-def status(url):
-    try:
-        return urllib.request.urlopen(url, timeout=15).status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except Exception as e:
-        return repr(e)
-def connect(host, auth):
-    s = socket.create_connection(("skyard-egress-proxy", 3128), timeout=15)
-    hdr = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
-    if auth:
-        hdr += "Proxy-Authorization: Basic " + base64.b64encode(auth.encode()).decode() + "\r\n"
-    s.sendall((hdr + "\r\n").encode())
-    line = s.recv(200).split(b"\r\n")[0].decode()
-    s.close()
-    return line
-try:
-    socket.create_connection(("1.1.1.1", 443), timeout=5).close()
-    direct = True
-except OSError:
-    direct = False
-check("no direct internet", not direct)
-check("LLM proxy: /models answers 200", status("http://skyard-llm-proxy:8080/api/v1/models") == 200)
-check("LLM proxy: other paths get 403", status("http://skyard-llm-proxy:8080/api/v1/keys") == 403)
-auth = f"{os.environ['P']}:{os.environ['TOKEN']}"
-check("egress proxy: no token, 407", " 407" in connect("pypi.org", None))
-check("egress proxy: pypi.org allowed", " 200" in connect("pypi.org", auth))
-check("egress proxy: egress_allow (example.com) allowed", " 200" in connect("example.com", auth))
-check("egress proxy: example.org refused", " 200" not in connect("example.org", auth))
-sys.exit(1 if bad else 0)
-EOF
 
 log "preview of the session"
 "$SK" deploy "$P" "$S" -w || "$SK" wait "$P" "preview-$S" -t 900
