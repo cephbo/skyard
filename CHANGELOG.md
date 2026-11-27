@@ -4,6 +4,14 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.35.1 (2026-11-27)
+
+- `skyard sync <project>` (no session): fetches main from GitHub and checks every session's
+  pull request now, as the timer does every few minutes.
+- `tests/e2e.sh`: a wrong or already used authenticator code asks again instead of ending the
+  run (codes change every 30 seconds). It stops after 3, before skyard's lock at 5 failed
+  attempts, and waits for the approval on the phone instead.
+
 ## 0.35.0 (2026-11-27): what needs merging, and a branch graph
 
 - Pull requests merged on GitHub itself are noticed, also squash and rebase merges (their
