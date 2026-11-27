@@ -133,7 +133,7 @@ def review_worker(name, rid):
             "-v", f"{repo}:/workspace:ro", "-v", f"{pi}:/pi", "-w", "/workspace",
             "-e", "PI_CODING_AGENT_DIR=/pi", "-e", "GIT_CONFIG_COUNT=1",
             "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"] + agent_access(cfg, name, pi)
-        args += [cfg["image"], "pi", "--provider", cfg["provider"], "--model", run["model"], "-p", prompt]
+        args += [cfg["image"], "--provider", cfg["provider"], "--model", run["model"], "-p", prompt]
         with open(run_path(rid, "out"), "w") as out, open(run_path(rid, "log"), "w") as err:
             try:
                 rc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
@@ -146,9 +146,11 @@ def review_worker(name, rid):
         verdicts = re.findall(r"^\s*VERDICT:\s*(PASS|BLOCK)\s*$", text, re.MULTILINE)
         if rc == 0 and verdicts:
             status = "pass" if verdicts[-1] == "PASS" else "block"
-        message = text[-4000:] or message or "the reviewer gave no answer"
-        if rc not in (0, None) and not message:
-            message = f"the reviewer exited with {rc}"
+        if not text and not message:
+            with open(run_path(rid, "log"), encoding="utf-8", errors="replace") as f:
+                err = clean_text(f.read()[-2000:]).strip()
+            message = (f"the reviewer gave no answer (exit code {rc})" + (f":\n{err}" if err else ""))
+        message = text[-4000:] or message
     except (OSError, subprocess.CalledProcessError, SystemExit, DeployError) as e:
         message = f"the review could not run: {e}"
     finally:
@@ -161,8 +163,13 @@ def review_worker(name, rid):
     rec.update({"status": status, "ended": run["ended"]})
     write_json(review_path(name, base, tip), rec)
     audit("review_end", project=name, run=rid, verdict=status)
+    ahead = git(gitdir(name), "rev-list", "--count", tip if base == EMPTY_TREE else f"{base}..{tip}",
+                check=False).stdout.strip()
     ok, info = notify(cfg, {"event": "review_finished", "run": rid, "project": name, "scope": run["branch"],
-                            "session": rec.get("session") or "", "verdict": status, "message": message[-1500:],
+                            "branch": run["branch"], "session": rec.get("session") or "",
+                            "status": {"pass": "review passed", "block": "review BLOCKED"}.get(status, "review failed"),
+                            "task": run["task"], "ahead": int(ahead) if ahead.isdigit() else 0,
+                            "verdict": status, "message": message[-1500:],
                             "started": run["started"], "ended": run["ended"]})
     if ok is not None:
         run["notified"] = ok

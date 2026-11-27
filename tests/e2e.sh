@@ -73,7 +73,7 @@ gated() {
         id=$(grep -o 'skyard wait [0-9a-z-]*' <<<"$out" | head -1 | cut -d' ' -f3)
         [ -n "$id" ] || return 1
         echo "  waiting for review $id ..."
-        "$SK" wait "$id" -t 1200 >/dev/null || true
+        "$SK" wait "$id" -t 1200 >/dev/null || { "$SK" status "$id" >&2 || true; return 1; }
     done
     return 1
 }
@@ -81,7 +81,7 @@ gated() {
 # approve <command...>: runs a skyard command that asks for approval, then waits for it.
 approve() {
     local out id
-    out=$(gated "$@" --json) || return 1
+    out=$(gated "$@" --json) || { printf '%s\n' "$out"; fail "skyard $*"; }
     id=$(tail -n 1 <<<"$out" | json - 'd["request"]')
     printf '  %sApprove request %s on your phone%s (or: sudo skyard approve %s <code>)\n' "$B" "$id" "$N" "$id"
     "$SK" wait "request:$id" -t 900 --json | tee "$WORK/req.json" | tail -n 3
