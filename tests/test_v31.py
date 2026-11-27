@@ -63,7 +63,14 @@ print("a sessions symlink is removed, not followed:", not os.path.lexists(f"{pi}
       "| its target untouched:", os.path.exists(f"{R}/s-real/--workspace--/s.jsonl"))
 
 print("--- the reviewer")
-print("pi flags:", " ".join(A.REVIEWER_PI_FLAGS))
+print("pi flags (what this pi knows):", " ".join(A.reviewer_flags(A.load_config())))
+os.environ["FAKE_PI_HELP"] = "Usage: pi\n  --provider <name>\n  --no-context-files\n"
+import shutil as _sh; _sh.rmtree(f"{A.STATE}/pi-help", ignore_errors=True)
+try:
+    A.reviewer_flags(A.load_config()); print("a pi without --tools: accepted?!")
+except A.DeployError as e:
+    print("a pi without --tools:", str(e)[:60])
+del os.environ["FAKE_PI_HELP"]; _sh.rmtree(f"{A.STATE}/pi-help", ignore_errors=True)
 print("prompt points at files:", "/review/changes.diff" in A.REVIEW_PROMPT, "| no git commands:", "git diff" not in A.REVIEW_PROMPT)
 src = f"{R}/rv"; os.makedirs(src)
 sh("git init -q -b main && git config user.name t && git config user.email t@t && echo a > a.txt && git add -A && git commit -qm one", src)

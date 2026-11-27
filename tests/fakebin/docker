@@ -135,6 +135,10 @@ if cmd == "run":
         save(s)
         print(f"id{s['seq']}")
         sys.exit(0)
+    if "--rm" in args and "--help" in args and "--entrypoint" in args and args[args.index("--entrypoint") + 1] == "pi":
+        print(os.environ.get("FAKE_PI_HELP", "Usage: pi [options]\n  --provider <name>\n  --no-context-files\n"
+                             "  --no-approve, -na\n  --no-extensions, -ne\n  --tools, -t <tools>\n  --offline"))
+        sys.exit(0)
     if "--rm" in args:
         if lab.get("skyard.review"):
             print(os.environ.get("FAKE_REVIEW_OUTPUT", ""))
