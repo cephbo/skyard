@@ -34,11 +34,20 @@ staging for `main`, and prod after an approval code from your authenticator app.
   requests with a token only the CLI can read.
 - **Agent containers**, one per session. Each session has its own clone (a workspace) on its own
   branch `skyard/<session>`. The agent runs as an unprivileged user in a container on
-  `skyard-net`: internet access (for the model API, package registries, docs), but no access to
-  the host, the LAN, other containers or GitHub credentials. An interactive session has one
+  `skyard-net`: internet access (package registries, docs), but no access to the host, the LAN,
+  other containers, GitHub credentials or the model API key. Projects with
+  `egress.mode = "allowlist"` run their agents on `skyard-restricted` instead, where the only
+  reachable things are the two proxies below. An interactive session has one
   session container, which pi and anything else you open in it share, including the dev server
   (see [Interactive sessions](#interactive-sessions-and-the-dev-server)). A headless run gets a
   container of its own.
+- **Two proxies** sit on both agent networks. `skyard-llm-proxy` (Caddy) holds the model API
+  key and adds it to each request, so agents only ever get a dummy key, and it lets only model
+  endpoints through. `skyard-egress-proxy` (a small Python CONNECT proxy) is the only way out of
+  `skyard-restricted`: each project has its own token and its own list of domains (see
+  [Guards against a misled agent](#guards-against-a-misled-agent)).
+- **Reviewer containers** (`review.enabled`): pi with `[review] model`, on a clean read-only
+  checkout, judging a change before it's merged or deployed to prod.
 - **Builds and releases.** A deploy builds the project in a throwaway build container (also on
   `skyard-net`), following the `deploy.toml` the agent wrote. The result is an immutable release
   in `/srv/skyard/releases`.
@@ -77,6 +86,8 @@ flowchart TB
     edge["Edge proxy<br/>separate machine, TLS"]
     openrouter["Model API<br/>OpenRouter"]
     github["GitHub<br/>repos, pull requests"]
+    internet["Internet"]
+    registries["Allowed domains<br/>npm, PyPI, Go, GitHub, egress.allow"]
 
     subgraph host["skyard host"]
         hermes["Hermes<br/>container"]
@@ -85,9 +96,17 @@ flowchart TB
         ntfy["ntfy"]
         store[("repos, workspaces,<br/>releases, state, audit log")]
         router["Router<br/>Caddy :8080"]
-        subgraph agentnet["skyard-net: internet only"]
-            agent["Agent containers<br/>one per session"]
+        subgraph agentnet["skyard-net: internet, no host/LAN"]
+            agent["Agent containers<br/>egress.mode = open"]
             build["Build containers"]
+        end
+        subgraph restricted["skyard-restricted: only the proxies"]
+            ragent["Agent containers<br/>egress.mode = allowlist"]
+        end
+        reviewer["Reviewer containers<br/>read-only checkout,<br/>on the project's agent network"]
+        subgraph proxies["Proxies, on both agent networks"]
+            llmproxy["skyard-llm-proxy<br/>Caddy, holds the API key"]
+            egressproxy["skyard-egress-proxy<br/>CONNECT proxy, per-project lists"]
         end
         subgraph apppool["App networks 10.234.0.0/16"]
             apps["App containers<br/>preview, staging, prod"]
@@ -105,11 +124,20 @@ flowchart TB
     cli --- store
 
     cli -->|"run sessions,<br/>collect bundles"| agent
+    cli -->|"run sessions,<br/>collect bundles"| ragent
+    cli -->|"review before<br/>merge and prod"| reviewer
     cli -->|"build releases"| build
     cli -->|"start, health check, switch"| apps
     cli -->|"site files, reload"| router
     cli -->|"push branches, PRs, merge"| github
-    agent -->|"prompts"| openrouter
+
+    agent -->|"prompts, dummy key"| llmproxy
+    ragent -->|"prompts, dummy key"| llmproxy
+    reviewer -->|"prompts, dummy key"| llmproxy
+    llmproxy -->|"adds the key"| openrouter
+    agent -->|"packages, docs"| internet
+    ragent -->|"HTTPS_PROXY, token"| egressproxy
+    egressproxy -->|"ports 80/443,<br/>public addresses"| registries
 
     users -->|"HTTPS"| edge
     edge -->|"HTTP :8080"| router
