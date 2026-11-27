@@ -66,6 +66,16 @@ data    = "/data"               # optional: a directory that survives deploys
   URL baked into it would be wrong in prod.
 - Cookies: don't set a `Domain` attribute (cookies stay on the exact host);
   prefer the `__Host-` prefix for session cookies.
+- Tests: if the project has tests, add a `[test]` section; a merge needs them to
+  pass. They run in the runtime's build image with internet, without the app's
+  environment variables or secrets, so install dependencies in the command:
+
+```toml
+[test]
+runtime = "python3.12"          # one of the runtimes above
+command = "pip install -r requirements.txt && python -m pytest -q"
+dir     = "."                   # optional
+```
 """
 
 
@@ -105,9 +115,11 @@ def parse_manifest(text, cfg):
     except tomllib.TOMLDecodeError as e:
         raise DeployError(f"deploy.toml is not valid TOML: {e}")
     errors = []
-    extra = set(data) - {"services"}
+    extra = set(data) - {"services", "test"}
     if extra:
-        errors.append(f"unknown top-level keys: {', '.join(sorted(extra))} (only [services.<name>])")
+        errors.append(f"unknown top-level keys: {', '.join(sorted(extra))} (only [services.<name>] and [test])")
+    if "test" in data:
+        errors += parse_test_section(data["test"], cfg)[1]
     services = data.get("services")
     if not isinstance(services, dict) or not services:
         raise DeployError("deploy.toml needs at least one [services.<name>] section")

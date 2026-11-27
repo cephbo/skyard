@@ -229,6 +229,14 @@ can be misled, and limits what that can cost:
   name and then talk to another site on the same CDN (domain fronting); plain HTTP goes only to
   port 80, with the URL's own `Host`. Deploy builds keep normal internet access. Running session
   containers change with their next start.
+- **Tests before merge**, when the app has them: a `[test]` section in `deploy.toml` names a
+  runtime and a command (`pip install -r requirements.txt && python -m pytest -q`). skyard runs
+  it on the session branch's tip in a container like a build's (the runtime's build image,
+  internet, the project's cache, no secrets, no app environment), by itself after runs with
+  commits; `skyard test <p> <session>` runs it again (`-w` waits). `skyard merge` needs it to
+  pass for exactly that tip; `--skip-tests` goes ahead anyway with an authenticator code.
+  Without `[test]` the merge goes ahead with a note. Failing tests are notified; sessions show
+  `✗ tests` or `… testing`, and `skyard runs -k test` lists the runs.
 - **AI review before merge and prod**, per project: `skyard config <p> set review.enabled true`. A
   separate reviewer (pi in its own container, on a clean read-only checkout, fresh context)
   looks at a change for security problems and bugs and ends with `VERDICT: PASS` or `BLOCK`.
@@ -610,6 +618,7 @@ skyard runs / status / logs / wait         follow runs (unfinished sessions' run
 skyard sessions / branches / diff / log    look at the work (sessions: unfinished ones; -a: all)
 skyard prune [<p>] [-a] [-n]               remove what is finished (sessions prune, runs prune: one part)
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
+skyard test <p> <session> [-w]             run its tests ([test] in deploy.toml) again
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
 skyard approve <request> <code>            approve the active request (or reply with the code in ntfy)

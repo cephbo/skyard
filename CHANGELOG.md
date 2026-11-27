@@ -4,6 +4,20 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.37.0 (2026-11-27): tests before merge
+
+- A `[test]` section in `deploy.toml` (`runtime`, `command`, optional `dir`) makes `skyard
+  merge` wait for the app's own tests: they run on the session branch's tip in a container like
+  a build's (the runtime's build image, internet, the project's cache, no secrets), start by
+  themselves after runs with commits, and must pass for exactly that tip. `--skip-tests`
+  overrides with an authenticator code (`skyard request merge ... --skip-tests` for Hermes).
+  Without `[test]`, merges go ahead with a note.
+- `skyard test <project> <session> [-w]` runs a session's tests now (again).
+- Sessions show `✗ tests` / `… testing`; `skyard runs -k test`; failing tests are notified
+  (event `test_finished`). The deploy rules tell agents to add `[test]` when the project has
+  tests, so `skyard deploy-setup --refresh` adds one.
+- `tests/e2e.sh`: the seed app has a `[test]`, and the merge goes through both gates.
+
 ## 0.36.0 (2026-11-27): what a run was, what it cost, what happened to a session
 
 - `skyard runs` has a KIND column: headless, interactive, review, deploy, redeploy or

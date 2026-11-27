@@ -311,11 +311,14 @@ def session_rows(name, show_all=False, history=False):
         m["dev_url"], m["shared_url"] = (local, shared) if m["container_running"] else (None, None)
         m["is_merged"] = session_merged(gd, m, m["base_branch"])
         m["relevant"] = m["container_running"] or not m["is_merged"]
-        m["review"] = None
-        if review_on and m["ahead"] and not m["is_merged"]:
+        m["review"] = m["tests"] = None
+        if m["ahead"] and not m["is_merged"]:
             base, tip = merge_range(name, m["session"])
-            rv = review_for(name, base, tip) if tip and base != tip else None
-            m["review"] = rv["status"] if rv else None
+            if tip and base != tip:
+                tr = test_for(name, base, tip)
+                m["tests"] = tr["status"] if tr else None
+                rv = review_for(name, base, tip) if review_on else None
+                m["review"] = rv["status"] if rv else None
         m["merge"] = merge_label(m)
         if m["relevant"] or show_all:
             rows.append(m)
@@ -336,6 +339,9 @@ def merge_label(m):
     if not m["ahead"]:
         return "no commits"
     label = f"+{m['ahead']} commit" + ("s" if m["ahead"] != 1 else "")
+    tests = {"failed": "✗ tests", "running": "… testing"}
+    if m.get("tests") in tests:   # failing tests come first: the review doesn't matter then
+        return f"{label} {tests[m['tests']]}"
     review = {"pass": "✓ ready", "block": "✗ blocked", "running": "… reviewing", "failed": "✗ review failed"}
     return label + (f" {review[m['review']]}" if m.get("review") in review else "")
 

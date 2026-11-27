@@ -365,6 +365,10 @@ def finish_run(run_id, rc, timed_out, output):
             maybe_review(name, session)
         except (OSError, SystemExit, DeployError) as e:
             say(f"review not started: {e}", "warn")
+        try:
+            maybe_test(name, session)
+        except (OSError, SystemExit, DeployError) as e:
+            say(f"tests not started: {e}", "warn")
     if ahead and not manifest_problem:
         url = maybe_preview(name, session)
         if url:

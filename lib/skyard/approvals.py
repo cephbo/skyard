@@ -386,7 +386,8 @@ def validate_command(argv):
     if cmd == "merge":
         session = resolve_session_ref(ns.name, ns.session)
         require_session(ns.name, session)
-        out = ["merge", ns.name, session] + (["--skip-review"] if ns.skip_review else [])
+        out = (["merge", ns.name, session] + (["--skip-review"] if ns.skip_review else [])
+               + (["--skip-tests"] if getattr(ns, "skip_tests", False) else []))
         return out, " ".join(out), ns.name
     if cmd == "revert":   # writes the base branch, so Hermes needs your code (the gate refuses it)
         if not SHA_RE.match(ns.commit):
@@ -445,7 +446,7 @@ def run_command(req):
     out = io.StringIO()
     old_actor = os.environ.get("SKYARD_ACTOR")
     os.environ["SKYARD_ACTOR"] = f"{req['requested_by']} (request {req['id']})"
-    os.environ["SKYARD_APPROVED"] = req["id"]   # approved with a code: --skip-review needs no other
+    os.environ["SKYARD_APPROVED"] = req["id"]   # approved with a code: --skip-review/-tests need no other
     code = 0
     try:
         p, _ = build_parser()
