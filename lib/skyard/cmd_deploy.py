@@ -511,3 +511,7 @@ def cmd_autodeploy(a):
         rec = maybe_deploy(name, "staging")
         if rec:
             print(f"{name}: deploying {main[:10]} to staging ({rec['run']})")
+    try:
+        scheduled_images_check(load_config())
+    except (OSError, ValueError) as e:
+        print(f"skyard: warning: image check: {e}", file=sys.stderr)
