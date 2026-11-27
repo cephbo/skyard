@@ -277,6 +277,8 @@ def main():
             os.execv("/usr/bin/sudo", ["sudo", *quiet, os.path.realpath(__file__), *sys.argv[1:]])
         except OSError as e:
             die(f"cannot run sudo: {e}")
+    if not isinstance(sys.stdout, TerminalSafe):   # agent and app text never reaches the terminal raw
+        sys.stdout, sys.stderr = TerminalSafe(sys.stdout), TerminalSafe(sys.stderr)
     if first == "_complete":
         complete_values(sys.argv[2:])
         return

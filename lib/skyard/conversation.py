@@ -58,9 +58,23 @@ def clean_text(s):
     return _CTRL_RE.sub("", _ESC_RE.sub("", str(s))).replace("\t", "    ")
 
 
+def pi_sessions_root(name, session):
+    """pi's sessions folder, or None if the agent made it a symlink or it leads elsewhere: the
+    agent can write there, and root reads it."""
+    pi = f"{sess_dir(name, session)}/pi"
+    root = f"{pi}/sessions"
+    if os.path.islink(pi) or os.path.islink(root) or not os.path.isdir(root):
+        return None
+    if os.path.realpath(root) != os.path.join(os.path.realpath(pi), "sessions"):
+        return None
+    return root
+
+
 def pi_files(name, session):
     files = []
-    root = f"{sess_dir(name, session)}/pi/sessions"
+    root = pi_sessions_root(name, session)
+    if root is None:
+        return files
     for top, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(top, d))]
         if top.count(os.sep) - root.count(os.sep) > 2:
@@ -285,7 +299,8 @@ def first_pi_message(name, session):
     """The first thing the owner wrote to pi in this session, from pi's session files. The agent
     can write to those, so: no symlinks, regular files only, at most 1 MB read, text only."""
     files = []
-    for root, dirs, names in os.walk(f"{sess_dir(name, session)}/pi/sessions"):
+    top = pi_sessions_root(name, session)
+    for root, dirs, names in os.walk(top) if top else []:
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         if root.count(os.sep) - sess_dir(name, session).count(os.sep) > 4:
             dirs[:] = []

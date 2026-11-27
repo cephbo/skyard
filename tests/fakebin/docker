@@ -297,9 +297,16 @@ if cmd == "volume":
         sys.exit(0 if args[2] in s["volumes"] else 1)
     if sub == "create":
         s["volumes"].append(args[-1])
+        labels = dict(args[i + 1].split("=", 1) for i, x in enumerate(args) if x == "--label")
+        s.setdefault("volume_labels", {})[args[-1]] = labels
         save(s)
         sys.exit(0)
     if sub == "ls":
+        if "--format" in args:   # name, skyard.project, skyard.instance
+            for v in s["volumes"]:
+                lab = s.get("volume_labels", {}).get(v, {})
+                print(f"{v}\t{lab.get('skyard.project', '')}\t{lab.get('skyard.instance', '')}")
+            sys.exit(0)
         pref = [f.split("=", 1)[1] for f in filters(args) if f.startswith("name=")][0]
         for v in s["volumes"]:
             if pref in v:

@@ -436,13 +436,26 @@ def free_port(cfg, taken=()):
     raise DeployError(f"no free port in {lo}-{hi}")
 
 
-def ensure_volume(cfg, vol, image):
+def ensure_volume(cfg, vol, image, project, inst):
     if docker("volume", "inspect", vol, check=False).returncode == 0:
         return
-    docker("volume", "create", "--label", "skyard.deploy=1", vol)
+    docker("volume", "create", "--label", "skyard.deploy=1", "--label", f"skyard.project={project}",
+           "--label", f"skyard.instance={inst}", vol)
     docker("run", "--rm", "--user", "0", "--network", "none", "--cap-drop=ALL", "--cap-add", "CHOWN",
            "--security-opt", "no-new-privileges", "-v", f"{vol}:/d", "--entrypoint", "chown",
            image, f"{APPS_UID}:{APPS_UID}", "/d", timeout=300)
+
+
+def health_status(port, path):
+    """The status of one GET to the app on 127.0.0.1:port. Never follows a redirect: the app
+    controls the answer, and the CLI runs as root on the host, outside the app's network, so a
+    followed Location could reach the LAN, the host's own services or metadata addresses."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        conn.request("GET", path, headers={"Host": "localhost", "User-Agent": "skyard-health"})
+        return conn.getresponse().status
+    finally:
+        conn.close()
 
 
 def wait_healthy(cfg, cname, port, path):
@@ -453,14 +466,12 @@ def wait_healthy(cfg, cname, port, path):
         if state in ("exited", "dead", ""):
             return False, f"the container stopped ({state or 'gone'})"
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=3) as r:
-                if r.status < 400:
-                    return True, f"HTTP {r.status}"
-                last = f"HTTP {r.status}"
-        except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}"
-        except (urllib.error.URLError, OSError) as e:
-            last = str(e)
+            status = health_status(port, path)
+            if status < 400:   # a redirect counts as an answer, but is never followed
+                return True, f"HTTP {status}"
+            last = f"HTTP {status}"
+        except (OSError, http.client.HTTPException) as e:
+            last = str(e) or type(e).__name__
         time.sleep(2)
     return False, f"no healthy answer on {path} within {cfg['health_timeout_seconds']}s ({last})"
 
@@ -708,7 +719,7 @@ def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, take
                  "--label", f"skyard.port={port}"]
     if spec.get("data"):
         vol = f"skyard-{name}-{inst}-{svc}-data"
-        ensure_volume(cfg, vol, rt["run"])
+        ensure_volume(cfg, vol, rt["run"], name, inst)
         args += ["-v", f"{vol}:{spec['data']}"]
     setup_env, command = with_setup(rt, spec["start"], "run")
     args += setup_env + ["--entrypoint", "sh", rt["run"], "-c", command]
@@ -846,6 +857,27 @@ def run_deploy(rec, say, stopped):
     return (f"https://{domain}" if routed else None), commit, release
 
 
+def owned_volumes(name, inst=None):
+    """The data volumes of a project (and instance). By their labels; volumes from before 0.32
+    have none, so their name decides: skyard-<project>-<instance>-<service>-data, but never one
+    a longer project name also matches (project "a" doesn't own "a-b"'s volumes)."""
+    r = docker("volume", "ls", "--format",
+               '{{.Name}}\t{{.Label "skyard.project"}}\t{{.Label "skyard.instance"}}', check=False)
+    prefix = f"skyard-{name}-" + (f"{inst}-" if inst else "")
+    longer = [p for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
+              if p != name and p.startswith(f"{name}-")]
+    out = []
+    for line in r.stdout.splitlines():
+        vol, proj, vinst = (line.split("\t") + ["", ""])[:3]
+        if proj:
+            if proj == name and (inst is None or vinst == inst):
+                out.append(vol)
+        elif vol.startswith(prefix) and vol.endswith("-data") and \
+                not any(vol.startswith(f"skyard-{p}-") for p in longer):
+            out.append(vol)
+    return out
+
+
 def undeploy_instance(cfg, name, inst, purge=False):
     st = instance_state(name, inst)
     remove_containers(instance_containers(name, inst))
@@ -853,8 +885,7 @@ def undeploy_instance(cfg, name, inst, purge=False):
         router_remove(cfg, st["domain"])
     docker("network", "rm", f"skyard-{name}-{inst}", check=False)
     if purge:
-        r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{name}-{inst}-", check=False)
-        vols = [v for v in r.stdout.split() if v.startswith(f"skyard-{name}-{inst}-")]
+        vols = owned_volumes(name, inst)
         if vols:
             docker("volume", "rm", *vols, check=False)
     p = f"{instances_dir(name)}/{inst}.json"
