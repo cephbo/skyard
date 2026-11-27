@@ -110,6 +110,10 @@ approve() {
         if grep -q "locked" "$WORK/approve.txt"; then
             fail "approvals are locked; unlock with: sudo skyard otp-unlock"
         fi
+        if ! grep -qE "wrong code|already used" "$WORK/approve.txt"; then
+            # The code was accepted: what failed is the approved command itself (output above).
+            fail "request $id was approved, but skyard $* failed"
+        fi
         tries=$((tries + 1))
         if [ "$tries" -ge 3 ]; then
             echo "  That's 3 codes that didn't work; approve on your phone instead (waiting for it)."
