@@ -83,7 +83,7 @@ TEMPLATES=(
   "hermes/compose.yml|Hermes' compose file|merge into Hermes' compose file, then: docker compose up -d"
   "workstation/skyard|the wrapper on your workstation|on your workstation, after git pull: ./workstation/install.sh"
   "workstation/install.sh|the installer on your workstation|on your workstation, after git pull: ./workstation/install.sh"
-  "packaging/gvisor/PKGBUILD|the installed package gvisor-local|as your user: cd packaging/gvisor && makepkg -si"
+  "packaging/gvisor/PKGBUILD|the installed package gvisor-local (Arch)|as your user: cd packaging/gvisor && makepkg -si (Debian/Ubuntu: apt upgrade runsc)"
 )
 
 # --- State of the last update -------------------------------------------------------------

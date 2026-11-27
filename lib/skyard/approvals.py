@@ -83,7 +83,7 @@ def cmd_otp_setup(a):
     if shutil.which("qrencode"):
         subprocess.run(["qrencode", "-t", "ansiutf8", uri])
     else:
-        print("(install qrencode to get a QR code here: pacman -S qrencode)\n")
+        print("(install qrencode to get a QR code here: pacman -S qrencode, or apt install qrencode)\n")
     print(f"  account: skyard:{host}\n  key:     {secret}\n")
     for _ in range(3):
         code = input("Enter the 6-digit code it shows, to confirm: ").strip()

@@ -4,6 +4,24 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.39.0 (2026-11-27): other hosts, other people
+
+- `install.sh` also sets up Debian 13 and Ubuntu 24.04 hosts (apt, gVisor from its apt
+  repository), next to Arch. It checks for Docker 25 or newer.
+- `install.sh` can set up the router: `SKYARD_ROUTER=caddy` (Caddy in Docker, in skyard's default
+  `router_dir`), with `SKYARD_TLS_EMAIL` getting its own Let's Encrypt certificates on demand
+  (ports 80/443), or behind an edge proxy (`SKYARD_EDGE_IP`). `SKYARD_APP_DOMAIN` sets
+  `app_domain`. A fresh `host.nft` gets the network interface, and keeps SSH open when there's
+  no Tailscale.
+- `caddy/Caddyfile` and `caddy/compose.yml` are generic now (service `router`, the edge's
+  address from `.env`, optional `tls/` files). **Your router keeps working as it is**: update.sh
+  will point at the changed examples; there's nothing you need to merge.
+- Hermes, ntfy and Tailscale are optional: the `hermes` user is only created with
+  `SKYARD_HERMES=1` (or when it exists), and `skyard doctor` warns instead of failing without
+  ntfy. Its gVisor check accepts a `runsc` that starts without separate sidecar files.
+- `host-firewall.service` calls `nft` without a path (`/usr/sbin` on Debian).
+- README: Getting started for people new to skyard.
+
 ## 0.38.0 (2026-11-27): Postgres for apps that need it
 
 - `[postgres]` in `deploy.toml` gives each deployment a database and `DATABASE_URL`: prod on
