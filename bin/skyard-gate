@@ -31,6 +31,7 @@ FLAGS = {
                   {"-c", "--continue", "--allow-stale"} | JSON),
     "runs":      ({"-k", "--kind"}, {"-a", "--all"} | JSON),
     "test":      (set(), {"-w", "--wait"} | JSON),
+    "db":        (set(), JSON),
     "status":    (set(), {"--deploy"} | JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),
@@ -107,6 +108,8 @@ def main():
         refuse("pruning is done on the host")
     if args[0] == "undeploy" and (len(pos) != 2 or not re.fullmatch(r"(preview-)?[0-9a-f]{1,8}", pos[1])):
         refuse("over this connection, undeploy only removes previews")
+    if args[0] == "db" and len(pos) > 1:
+        refuse("over this connection, db only lists the databases; seed and psql are on the host")
     if args[0] == "config" and len(pos) > 1:
         refuse("over this connection, config is read-only; settings are changed on the host")
     if args[0] == "auth" and not (len(pos) == 2 or pos[2:3] == ["list"]):

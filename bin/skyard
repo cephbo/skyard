@@ -12,7 +12,7 @@ import sys
 # split into parts by topic. They are loaded in this order into this module's namespace, so the parts
 # work together like one file. Run as root (through sudo), every part must belong to root and be
 # writable by nobody else: this file runs with root rights, and so does everything it loads.
-PARTS = ("core", "editor", "conversation", "access", "session_containers", "sessions", "github", "runs", "review", "testgate", "notify", "cmd_projects", "cmd_sessions", "ui", "cmd_branches", "cmd_lifecycle", "deploy", "cmd_deploy", "approvals", "logins", "cli")
+PARTS = ("core", "editor", "conversation", "access", "session_containers", "sessions", "github", "runs", "review", "testgate", "notify", "cmd_projects", "cmd_sessions", "ui", "cmd_branches", "cmd_lifecycle", "deploy", "postgres", "cmd_deploy", "approvals", "logins", "cli")
 
 
 def _load_parts():

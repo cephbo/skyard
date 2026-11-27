@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.37.0"
+VERSION = "0.38.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -113,6 +113,7 @@ DEFAULTS = {
     "app_memory": "1g",
     "app_cpus": "1",
     "app_pids_limit": 256,
+    "postgres_image": "postgres:17-alpine",   # for apps with [postgres] in deploy.toml
     "public_build_prefixes": ["VITE_", "NEXT_PUBLIC_", "PUBLIC_", "REACT_APP_"],
     "staging_auth_file": f"{ETC}/secrets/staging-auth",
     # prod approvals
@@ -198,6 +199,7 @@ email = "skyard@localhost"
 # memory = "1g"
 # cpus = "1"
 # pids_limit = 256
+# postgres_image = "postgres:17-alpine"     # apps with [postgres] in deploy.toml (skyard images pin)
 
 [approvals]                  # prod deploys and host commands wait for a code (global only)
 # ntfy_url = "http://127.0.0.1:7884"
@@ -290,7 +292,8 @@ CONFIG_SCHEMA = {
                "build_timeout_minutes": "build_timeout_minutes", "health_timeout_seconds": "health_timeout_seconds",
                "env_inherit": "env_inherit", "backup_keep": "backup_keep",
                "public_build_prefixes": "public_build_prefixes"},
-    "apps": {"memory": "app_memory", "cpus": "app_cpus", "pids_limit": "app_pids_limit"},
+    "apps": {"memory": "app_memory", "cpus": "app_cpus", "pids_limit": "app_pids_limit",
+             "postgres_image": "postgres_image"},
     "approvals": {"ntfy_url": "approval_ntfy_url", "ntfy_topic": "approval_ntfy_topic",
                   "minutes": "approval_minutes"},
     "secrets": {"llm": "env_file", "github": "github_env", "ntfy": "approval_ntfy_env", "totp": "totp_file",

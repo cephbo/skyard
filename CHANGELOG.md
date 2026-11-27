@@ -4,6 +4,22 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.38.0 (2026-11-27): Postgres for apps that need it
+
+- `[postgres]` in `deploy.toml` gives each deployment a database and `DATABASE_URL`: prod on
+  its own server, staging and previews on a shared test server (a database and login each).
+  The servers (`[apps] postgres_image`, default `postgres:17-alpine`) run in gVisor on an
+  internal network without internet, which the app's containers join (`postgres:5432`).
+- A preview's database starts as a copy of staging's; staging's is filled once by the app's
+  `seed` command (made-up data), never from prod. Before every prod deploy, `pg_dump` writes a
+  backup next to the volume backups (the newest `backup_keep`).
+- `skyard db <project>` lists servers and databases; `skyard db <p> seed [--reset]`,
+  `skyard db <p> psql [<instance>]`. Purging a deployment drops its database, `skyard rm`
+  removes the servers.
+- The deploy rules tell agents about `[postgres]`, `DATABASE_URL` and seed data.
+- Pin the new image: `sudo skyard images pin --pull` (`skyard doctor` warns until then).
+- `tests/e2e.sh`: the seed app needs its database to start, and staging gets seeded.
+
 ## 0.37.0 (2026-11-27): tests before merge
 
 - A `[test]` section in `deploy.toml` (`runtime`, `command`, optional `dir`) makes `skyard

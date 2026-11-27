@@ -453,6 +453,16 @@ def build_parser():
                    help="merge although the tests haven't passed (needs an authenticator code)")
     s.set_defaults(fn=cmd_merge)
 
+    s = sub.add_parser("db", help="the project's Postgres databases ([postgres] in deploy.toml); "
+                                  "db <p> seed [--reset]; db <p> psql [staging|prod|preview-<id>]")
+    s.add_argument("name")
+    s.add_argument("action", nargs="?", choices=["seed", "psql"])
+    s.add_argument("instance", nargs="?", help="psql: which database (default staging)")
+    s.add_argument("--reset", action="store_true", help="seed: empty staging's database first")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_db)
+
     s = sub.add_parser("test", help="run a session's tests ([test] in deploy.toml) now, again if they ran")
     s.add_argument("name")
     s.add_argument("session")
@@ -623,7 +633,7 @@ def build_parser():
     s = sub.add_parser("undeploy", help="take a deployment offline")
     s.add_argument("name")
     s.add_argument("target")
-    s.add_argument("--purge", action="store_true", help="also delete its data volume")
+    s.add_argument("--purge", action="store_true", help="also delete its data volumes and database")
     s.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
     s.set_defaults(fn=cmd_undeploy)
 

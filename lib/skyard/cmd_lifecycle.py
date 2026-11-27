@@ -140,6 +140,7 @@ def cmd_rm(a):
             undeploy_instance(cfg, a.name, st["instance"], purge=True)
         except DeployError as e:
             print(f"skyard: warning: {st['instance']}: {e}", file=sys.stderr)
+    remove_pg_servers(a.name)
     leftovers = project_volumes(a.name)
     if leftovers:
         docker("volume", "rm", *leftovers, check=False)
@@ -172,7 +173,7 @@ def cmd_rename(a):
     busy = busy_sessions(a.name)
     if busy:
         die(f"sessions still running: {', '.join(busy)}; stop them first")
-    if all_instances(a.name):
+    if all_instances(a.name) or pg_servers(a.name):
         die(f"{a.name} has deployments; remove them first (skyard undeploy), since their names "
             f"and URLs contain the project name")
     volumes = project_volumes(a.name)
@@ -533,7 +534,8 @@ def configured_images(cfg):
     """[(where, section, key, ref)] of the images in skyard.toml (runtimes: also the built-in ones)."""
     out = [("[agent] image", "agent", "image", cfg["image"]),
            ("[network] llm_proxy_image", "network", "llm_proxy_image", cfg["proxy_image"]),
-           ("[network] egress_proxy_image", "network", "egress_proxy_image", cfg["egress_proxy_image"])]
+           ("[network] egress_proxy_image", "network", "egress_proxy_image", cfg["egress_proxy_image"]),
+           ("[apps] postgres_image", "apps", "postgres_image", cfg["postgres_image"])]
     for rt, spec in sorted(cfg["runtimes"].items()):
         for kind in ("build", "run"):
             if isinstance(spec.get(kind), str):
