@@ -4,6 +4,15 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.39.1 (2026-11-27)
+
+- Postgres: a new server counts as ready only once it answers over TCP. On its first start the
+  image runs a temporary server on the socket alone and shuts it down again, and the first
+  database was created right into that shutdown ("the database system is shutting down").
+- `tests/e2e.sh`: when the code is accepted but the approved command fails (e.g. the prod
+  deploy), the run stops there and says so, instead of asking for more codes (which then failed
+  with "request ... is approved").
+
 ## 0.39.0 (2026-11-27): other hosts, other people
 
 - `install.sh` also sets up Debian 13 and Ubuntu 24.04 hosts (apt, gVisor from its apt

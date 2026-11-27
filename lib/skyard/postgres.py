@@ -147,8 +147,10 @@ def ensure_pg_server(cfg, name, which, say):
                "-e", f"POSTGRES_PASSWORD={st['password']}", "-v", f"{vol}:/var/lib/postgresql/data",
                "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
                "--label", f"skyard.postgres={which}", cfg["postgres_image"], timeout=600)
+    # Over TCP, not the socket: on its first start the image runs a temporary server on the socket
+    # only (to create the database), shuts it down, then starts the real one.
     deadline = time.monotonic() + 120
-    while docker("exec", cname, "pg_isready", "-q", "-U", "postgres", check=False).returncode != 0:
+    while docker("exec", cname, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", check=False).returncode != 0:
         if time.monotonic() > deadline:
             logs = docker("logs", "--tail", "20", cname, check=False)
             raise DeployError(f"the {which} Postgres server didn't get ready:\n{(logs.stdout + logs.stderr)[-2000:]}")
