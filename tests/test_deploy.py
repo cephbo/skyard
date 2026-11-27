@@ -36,13 +36,27 @@ os.makedirs(f"{ROUTER}/caddy/manual"); os.makedirs(f"{ROUTER}/caddy/skyard")
 open(f"{ROUTER}/caddy/manual/oi.example.com", "w").write("http://oi.example.com:8080 {\n\timport proxy 127.0.0.1:1\n}\n")
 os.makedirs(f"{A.ETC}/secrets")
 open(f"{A.ETC}/secrets/openrouter.env", "w").write("OPENROUTER_API_KEY=x\n")
-open(A.GLOBAL_CONFIG, "w").write(f'''env_file = "{A.ETC}/secrets/openrouter.env"
+def conf(values, path=None):
+    """Set section.key values in a config file (default: skyard.toml), like the owner would."""
+    path = path or A.GLOBAL_CONFIG
+    text = open(path).read() if os.path.exists(path) else ""
+    for k, v in values.items():
+        sec, key = k.rsplit(".", 1)
+        text = A.toml_set(text, sec, key, v)
+    open(path, "w").write(text)
+open(A.GLOBAL_CONFIG, "w").write(f'''[review]
+model = "z-ai/glm-5.3-flash"
+
+[deploy]
 app_domain = "app.example.com"
 router_dir = "{ROUTER}"
-staging_auth_file = "{A.ETC}/secrets/staging-auth"
 max_previews = 2
 auto_preview = false
 auto_staging = false
+
+[secrets]
+llm = "{A.ETC}/secrets/openrouter.env"
+staging_auth = "{A.ETC}/secrets/staging-auth"
 ''')
 
 # --- 1. manifest validation

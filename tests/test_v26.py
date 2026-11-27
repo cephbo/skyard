@@ -50,9 +50,9 @@ def cfgset(key, value):
         A.cmd_config(ns(name="app", action="set", key=key, value=value, json=False)); return "ok"
     except SystemExit as e:
         return f"exit {e.code}"
-print("bad value:", cfgset("egress", "closed"), "| bad domain:", cfgset("egress_allow", "not a domain!"))
-print("extra domains:", cfgset("egress_allow", "api.stripe.com, .example.org"))
-print("on:", cfgset("egress", "allowlist"))
+print("bad value:", cfgset("egress.mode", "closed"), "| bad domain:", cfgset("egress.allow", "not a domain!"))
+print("extra domains:", cfgset("egress.allow", "api.stripe.com, .example.org"))
+print("on:", cfgset("egress.mode", "allowlist"))
 nets = json.load(open(STATE_FILE))["networks"]
 print("restricted network:", "skyard-restricted" in nets, nets.get("skyard-restricted"))
 print("LLM proxy also on it:", cont(A.LLM_PROXY).get("connected"))
@@ -69,7 +69,7 @@ tok = A.egress_token("app")
 print("network:", argval(args, "--network"), "| HTTPS_PROXY has the token:", envs["HTTPS_PROXY"] == f"http://app:{tok}@skyard-egress-proxy:3128",
       "| NO_PROXY:", envs["NO_PROXY"], "| hosts:", argval(args, "--add-host"))
 print("egress proxy script written:", os.path.isfile(f"{A.STATE}/egress/proxy.py"))
-print("off again:", cfgset("egress", "open"), "| agents back on:", argval(A.pi_container_args(A.load_config("app"), "app", s, f"{s}-4"), "--network"))
+print("off again:", cfgset("egress.mode", "open"), "| agents back on:", argval(A.pi_container_args(A.load_config("app"), "app", s, f"{s}-4"), "--network"))
 
 print("--- review gate")
 import fcntl
@@ -93,7 +93,7 @@ def commit_in(session, fname):
 def work(rid, output, exit_code="0"):
     os.environ["FAKE_REVIEW_OUTPUT"] = output; os.environ["FAKE_REVIEW_EXIT"] = exit_code
     A.review_worker("app", rid)
-print("on:", cfgset("review", "true"))
+print("on:", cfgset("review.enabled", "true"))
 s2 = A.create_session("app", A.load_config("app"), "review me", auto_title=True)[0]
 commit_in(s2, "r.txt")
 rec = A.maybe_review("app", s2)
@@ -164,7 +164,7 @@ print("request:", A.validate_command(["merge", "app", s4[:4]])[:2])
 print("with override:", A.validate_command(["merge", "app", s4, "--skip-review"])[1])
 gate = open(os.path.join(os.path.dirname(A.__file__), "skyard-gate")).read()
 print("merge not in the gate's direct commands:", '"merge":' not in gate)
-print("off:", cfgset("review", "false"), "| merge without review:", merge(s4))
+print("off:", cfgset("review.enabled", "false"), "| merge without review:", merge(s4))
 
 print("--- 0.26.1: fixes from the review")
 _lc = A.load_config
@@ -174,8 +174,8 @@ except SystemExit as e: print("unknown provider with llm_proxy: exit", e.code)
 A.load_config = lambda *a: dict(_lc(*a), provider="anthropic", llm_proxy=False)
 print("... with llm_proxy = false: key file:", "--env-file" in A.agent_access(A.load_config("app"), "app", pi))
 A.load_config = _lc
-print("egress on:", cfgset("egress", "allowlist"), "| proxy:", cont(A.EGRESS_PROXY) is not None)
-print("egress off:", cfgset("egress", "open"), "| proxy stopped:", cont(A.EGRESS_PROXY) is None,
+print("egress on:", cfgset("egress.mode", "allowlist"), "| proxy:", cont(A.EGRESS_PROXY) is not None)
+print("egress off:", cfgset("egress.mode", "open"), "| proxy stopped:", cont(A.EGRESS_PROXY) is None,
       "| allow.json emptied:", json.load(open(f"{A.STATE}/egress/allow/allow.json")) == {})
 A.drop_egress_token("app"); print("token dropped:", "app" not in (A.read_json(f"{A.STATE}/egress/tokens.json") or {}))
 print("--- prune keeps going when git fails for one session")

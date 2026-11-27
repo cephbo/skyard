@@ -85,8 +85,7 @@ class N(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 ns_srv = http.server.HTTPServer(("127.0.0.1", 0), N); threading.Thread(target=ns_srv.serve_forever, daemon=True).start()
 open(f"{A.ETC}/secrets/ntfy.env", "w").write("NTFY_TOKEN=tk_test\n")
-with open(A.GLOBAL_CONFIG, "a") as f:
-    f.write(f'approval_ntfy_url = "http://127.0.0.1:{ns_srv.server_port}"\napproval_ntfy_env = "{A.ETC}/secrets/ntfy.env"\n')
+conf({"approvals.ntfy_url": f"http://127.0.0.1:{ns_srv.server_port}", "secrets.ntfy": f"{A.ETC}/secrets/ntfy.env"})
 for _ in range(2):
     try:
         A.cmd_notify_test(ns())

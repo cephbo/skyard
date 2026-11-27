@@ -725,7 +725,7 @@ def run_deploy(rec, say, stopped):
     name, inst, job = rec["project"], rec["instance"], rec["run"]
     cfg = load_config(name)
     if not cfg["app_domain"]:
-        raise DeployError(f"set app_domain in {GLOBAL_CONFIG} first")
+        raise DeployError(f"set app_domain in [deploy] of {GLOBAL_CONFIG} first")
     gd = gitdir(name)
     envname = instance_env(inst)
 

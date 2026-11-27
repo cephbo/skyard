@@ -23,7 +23,7 @@ def cmd_deploy(a):
     require_project(a.name)
     inst = parse_target(a.target)
     if not load_config(a.name)["app_domain"]:
-        die(f"set app_domain in {GLOBAL_CONFIG} first")
+        die(f"set app_domain in [deploy] of {GLOBAL_CONFIG} first")
     if inst == "prod":
         st = instance_state(a.name, "staging")
         if not st:
@@ -363,11 +363,11 @@ def cmd_env(a):
         if len(args) == 1:
             on = cfg.get("env_inherit")
             print(f"{a.name}: staging and previews {'use prod.env, with staging.env overrides' if on else 'use only staging.env'}"
-                  f" (env_inherit = {'true' if on else 'false'})")
+                  f" (deploy.env_inherit = {'true' if on else 'false'})")
             return
-        set_project_key(a.name, "env_inherit", config_value("env_inherit", args[1]))
+        set_project_key(a.name, "deploy.env_inherit", config_value("deploy.env_inherit", args[1]))
         on = load_config(a.name)["env_inherit"]
-        print(f"{a.name}: env_inherit = {'true' if on else 'false'}. Takes effect with the next deploy.")
+        print(f"{a.name}: deploy.env_inherit = {'true' if on else 'false'}. Takes effect with the next deploy.")
         if on:
             print("Note: previews run unreviewed code; with this, they get your prod values.")
         return

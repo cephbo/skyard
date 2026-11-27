@@ -33,7 +33,7 @@ def completion_items(kind, project):
         return
     if kind == "config-keys":
         for k in sorted(CONFIG_KEYS):
-            yield k, CONFIG_KEYS[k].__name__
+            yield k, ("list of domains" if CONFIG_KEYS[k] is list else CONFIG_KEYS[k].__name__)
         return
     if not project or not NAME_RE.match(project) or not os.path.isdir(f"{PROJECTS_ETC}/{project}"):
         return
@@ -351,7 +351,7 @@ def build_parser():
     s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN (interactive)")
     s.add_argument("-t", "--title", help="the session's title (default: the task, or for interactive "
                    "sessions your first message to pi)")
-    s.add_argument("--dev-server", action="store_true", help="start the project's dev_command (interactive)")
+    s.add_argument("--dev-server", action="store_true", help="start the project's sessions.dev_command (interactive)")
     s.add_argument("--workstation", help=argparse.SUPPRESS)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_run)
@@ -372,7 +372,7 @@ def build_parser():
         g.add_argument("--new", action="store_true", help="a new session from the base branch, without an agent")
         s.add_argument("--share", action="store_true", help="open the session's dev server to the VPN")
         s.add_argument("-t", "--title", help="title for a new session (--new) or a new one for -s")
-        s.add_argument("--dev-server", action="store_true", help="start the project's dev_command")
+        s.add_argument("--dev-server", action="store_true", help="start the project's sessions.dev_command")
         if kind == "edit":
             s.add_argument("--clean", action="store_true", help="plain Neovim, without your config")
             s.add_argument("--no-sync", action="store_true", help="use the copy of your config already on the server")
@@ -546,7 +546,7 @@ def build_parser():
                        description="Sends a test event to [notify.runs] and, if configured, [notify.deploys] "
                                    "in skyard.toml (each with url and secret_file; without [notify.deploys], "
                                    "deploy events use the runs route), and a test push to the ntfy topic for "
-                                   "prod approvals (approval_ntfy_topic).")
+                                   "prod approvals (approvals.ntfy_topic).")
     s.set_defaults(fn=cmd_notify_test)
 
     s = sub.add_parser("deploy", help="deploy to staging or a preview; prod asks for approval")

@@ -45,7 +45,7 @@ staging for `main`, and prod after an approval code from your authenticator app.
 - **App containers** run a release: read-only, unprivileged, each environment in its own network
   from the app pool (`10.234.0.0/16`), published only on `127.0.0.1`. Static parts are served
   straight from the release folder.
-- **gVisor.** Agent, build and app containers run under gVisor (`runtime = "runsc"`), which gives
+- **gVisor.** Agent, build and app containers run under gVisor (`[agent] runtime = "runsc"`), which gives
   each container its own kernel in user space instead of the host's. Escaping a container then
   takes a bug in gVisor and one in the host kernel. Other containers on the host (Hermes, the
   router, your own services) keep Docker's default runtime.
@@ -172,7 +172,7 @@ container on its `127.0.0.1` port.
 
 | From | Can reach | Cannot reach |
 |---|---|---|
-| Agent containers | the internet (with `egress = "allowlist"`: only package registries, GitHub and listed domains), the LLM proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
+| Agent containers | the internet (with `egress.mode = "allowlist"`: only package registries, GitHub and listed domains), the LLM proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
 | Build containers | the internet | the host, LAN, VPN, other containers, credentials |
 | App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
 | Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
@@ -190,15 +190,15 @@ can be misled, and limits what that can cost:
   Caddy) on the agents' network holds it and adds it to each request; agents get a dummy key, and
   pi's `models.json` points at the proxy. The proxy only passes the model endpoints (not key
   management). Set a credit limit on the key at OpenRouter as well; `skyard doctor` warns
-  without one. `llm_proxy = false` turns the proxy off.
-- **Optional egress allowlist** per project: `skyard config <p> set egress allowlist`. Its
+  without one. `[network] llm_proxy = false` turns the proxy off.
+- **Optional egress allowlist** per project: `skyard config <p> set egress.mode allowlist`. Its
   agent containers then run on their own network (`skyard-restricted`), where the firewall lets
   them reach only the LLM proxy and an egress proxy (`skyard-egress-proxy`) that allows npm,
-  PyPI, Go modules, GitHub and the domains in `egress_allow`
-  (`skyard config <p> set egress_allow "api.stripe.com, .example.org"`). Tools find the proxy
+  PyPI, Go modules, GitHub and the domains in `egress.allow`
+  (`skyard config <p> set egress.allow "api.stripe.com, .example.org"`). Tools find the proxy
   through `HTTPS_PROXY`; anything else simply can't connect. Deploy builds keep normal internet
   access. Running session containers change with their next start.
-- **AI review before merge and prod**, per project: `skyard config <p> set review true`. A
+- **AI review before merge and prod**, per project: `skyard config <p> set review.enabled true`. A
   separate reviewer (pi in its own container, on a clean read-only checkout, fresh context)
   looks at a change for security problems and bugs and ends with `VERDICT: PASS` or `BLOCK`.
   Reviews start by themselves after runs with commits and after staging deploys, so they're
@@ -207,8 +207,44 @@ can be misled, and limits what that can cost:
   `--skip-review` goes ahead anyway with an authenticator code (for prod, the approval code
   covers it). Follow a review like any run (`skyard logs <id>`, the Runs panel); its result
   is also notified. A reviewer can be fooled too, so it's a second pair of eyes, not a proof.
+  The reviewer has its own model, `[review] model` in `skyard.toml`, required: without it the
+  gate refuses instead of quietly using the agent's model. Pick another model family than the
+  agent's, so the two don't share blind spots; `skyard doctor` warns when they're the same.
 - **Merges over Hermes need an approval code.** The gate no longer runs `merge`; Hermes asks with
   `skyard request merge <p> <session>`, which you approve like a prod deploy.
+
+## Configuration
+
+`/etc/skyard/skyard.toml` holds the global settings, in sections; each project's
+`/etc/skyard/projects/<name>/project.toml` uses the same sections and sets only what differs.
+`skyard setup` writes a commented file with every key the first time.
+
+| Section | What |
+|---|---|
+| `[agent]` | the coding agent: `model`, `provider`, `image`, `runtime`, limits, `timeout_minutes` |
+| `[review]` | `enabled` (per project) and the reviewer's `model` (required for reviews) |
+| `[egress]` | `mode` (`open` or `allowlist`) and `allow`, a list of extra domains (per project) |
+| `[sessions]` | session containers: dev server (`dev_port`, `dev_command`, …), `tmux`, your git name there |
+| `[share]` | `skyard share` over the VPN (global only) |
+| `[git]` | name and email of commits the CLI makes; per project `branch` and `upstream` |
+| `[deploy]` | `app_domain`, router, previews, staging, backups; per project `domain` |
+| `[apps]` | limits of deployed app containers |
+| `[approvals]` | ntfy address and topic, how long a request waits (global only) |
+| `[secrets]` | every secret file skyard reads: `llm`, `github`, `ntfy`, `totp`, `staging_auth` (global only) |
+| `[network]` | Docker networks, DNS for agents, the proxies (global only, except `llm_proxy`) |
+| `[test]` | what `tests/e2e.sh` runs: `prod`, `block_test` (global only) |
+| `[runtimes."<name>"]`, `[notify.runs]`, `[notify.deploys]`, `[notify.approvals]`, `[github]` | as before |
+
+- **Strict:** an unknown section or key, a value of the wrong type, or a global-only key in a
+  `project.toml` stops every command with the file and what's wrong ("unknown key
+  review.modle (did you mean review.model?)"), instead of being ignored.
+- **Per project from the command line:** `skyard config <p>` lists what a project ends up with
+  (`--json` in the same sections); `skyard config <p> set|unset <section.key> [value]` changes
+  `project.toml` and keeps its comments, e.g. `review.enabled true`, `agent.model <id>`,
+  `egress.allow "a.com, .b.org"`, `deploy.domain example.com`.
+- **From 0.29 and earlier:** files in the old flat layout are converted by `skyard setup`
+  (which `update.sh` runs), with a backup next to each (`*.0.29.bak`). Keys that don't belong
+  in a file are kept as comments at its end.
 
 ## Layout on the host
 
@@ -275,7 +311,7 @@ Options are environment variables, listed at the top of the script. Then:
 
 ### gVisor
 
-skyard's containers run under gVisor by default (`runtime = "runsc"` in
+skyard's containers run under gVisor by default (`[agent] runtime = "runsc"` in
 `/etc/skyard/skyard.toml`). There is no gVisor in Arch's repos, and the AUR packages (`gvisor`,
 `gvisor-bin`, `gvisor-git`) install only `runsc`: since late 2026 it also needs its sidecar
 binaries in `/usr/bin/gvisor-bin/`, and without them no container starts. So the repo has its own
@@ -296,7 +332,7 @@ it shows `runsc -> runc` until it is redeployed, and `skyard doctor` warns about
 - **Updates:** a new release means a new `pkgver` and checksum in the PKGBUILD (see its header).
   `update.sh` tells you when it changed in the repo; rebuild with `makepkg -si`. No Docker
   restart is needed: new containers get the new version.
-- **If a toolchain doesn't work under gVisor**, set `runtime = "runc"` in that project's
+- **If a toolchain doesn't work under gVisor**, set `[agent] runtime = "runc"` in that project's
   `project.toml`. It then runs its agents, builds and apps with Docker's default runtime.
 - **Name resolution:** on a user-defined Docker network, containers normally ask Docker's
   embedded DNS server at `127.0.0.11`, which gVisor can't reach. So skyard mounts its own
@@ -326,7 +362,7 @@ Keep a console (libvirt or IPMI) at hand the first time. After later edits:
 1. **Router.** Run Caddy with compose. `caddy/compose.yml` and `caddy/Caddyfile` are a working
    example: `network_mode: host`, port 8080, with `/srv/skyard/releases` mounted read-only. Create
    `caddy/skyard/` next to the Caddyfile; the CLI writes one file per deployed app there.
-2. **Settings.** In `/etc/skyard/skyard.toml`, set `app_domain`, `router_dir` and
+2. **Settings.** In `[deploy]` of `/etc/skyard/skyard.toml`, set `app_domain`, `router_dir` and
    `router_service`.
 3. **Edge.** Your edge proxy terminates TLS and forwards `*.<app_domain>` to `<host>:8080`. For
    on-demand TLS, its `ask` URL is `http://<host>:8080/_router/tls-allowed`.
@@ -367,7 +403,7 @@ By default, every project's prod runs at `<project>.<app_domain>`. A project can
 domain for prod instead:
 
 ```zsh
-skyard config myapp set domain myapp.example.com    # prod: https://myapp.example.com from its next deploy
+skyard config myapp set deploy.domain myapp.example.com    # prod: https://myapp.example.com from its next deploy
 skyard redeploy myapp prod                   # move it now (the old address goes away)
 ```
 
@@ -378,7 +414,7 @@ skyard redeploy myapp prod                   # move it now (the old address goes
   `*.<app_domain>`. With on-demand TLS, the same `ask` URL works: it allows any name skyard
   has a deployment for.
 - The domain can't be under `app_domain` or used by another project. `skyard config myapp
-  unset domain` goes back to the default.
+  unset deploy.domain` goes back to the default.
 - **`APP_URL`:** every deployment's services get their own public address as `APP_URL`
   (`https://staging.myapp.<app_domain>`, `https://myapp.example.com`, …), and the session container
   gets the dev server's (`http://localhost:<port>` on your computer). The agents' house rules
@@ -387,7 +423,7 @@ skyard redeploy myapp prod                   # move it now (the old address goes
   a third-party service allows only listed domains (OAuth redirects, API keys restricted by
   referrer), add the staging and preview names next to the prod domain.
 
-With `auto_preview` (on by default), a session's preview follows its commits: it deploys after
+With `deploy.auto_preview` (on by default), a session's preview follows its commits: it deploys after
 every run that ends with new commits, interactive or headless, and when a session container
 stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
 or if its last deploy of that commit failed (deploy it by hand then: `skyard deploy myapp <session>`).
@@ -616,7 +652,7 @@ Neither touches GitHub: the repo there, its branches and pull requests keep thei
 `skyard sessions` and `skyard runs` show what is unfinished, like `docker ps`; `-a` shows all.
 `skyard prune` removes what is finished, like `docker system prune`, and the timer runs it too:
 
-- session containers nobody has been attached to for `detached_timeout_minutes`;
+- session containers nobody has been attached to for `sessions.detached_timeout_minutes`;
 - merged sessions a day after their last use, with their runs and preview;
 - finished run records older than 30 days, and unused releases older than 30 days.
 
@@ -730,12 +766,12 @@ Started the dev server: uv run streamlit run app.py --server.port $PORT --server
 Dev server: http://localhost:30004   (in the container: 0.0.0.0:$PORT)
 ```
 
-- **What it runs:** the project's `dev_command`, one line that installs what it needs and listens
+- **What it runs:** the project's `sessions.dev_command`, one line that installs what it needs and listens
   on `0.0.0.0:$PORT`. `skyard deploy-setup <p>` lets the agent find it along with deploy.toml and
   saves it in `project.toml`, unless you set one of your own there, which always wins. By hand:
-  `skyard config <p> set dev_command '...'`. Lines that cover most projects:
+  `skyard config <p> set sessions.dev_command '...'`. Lines that cover most projects:
 
-  | Stack | `dev_command` |
+  | Stack | `sessions.dev_command` |
   |---|---|
   | Streamlit | `uv run streamlit run app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true` |
   | Flask | `uv run flask --app app run --host 0.0.0.0 --port $PORT --debug` |
@@ -749,8 +785,8 @@ Dev server: http://localhost:30004   (in the container: 0.0.0.0:$PORT)
   `/tmp/dev.log`. Watch it with `skyard shell <p>`, then `tmux attach -t dev`; when it stops, the
   window says so and `tmux respawn-pane -k -t dev` restarts it. pi's house rules know whether it
   runs, so pi restarts it instead of starting a second one.
-- **The port:** `$PORT` in the container is `dev_port` (default 3000). On the server it is
-  published only on `127.0.0.1`, with a port from `dev_port_range` that a session keeps, so its URL
+- **The port:** `$PORT` in the container is `sessions.dev_port` (default 3000). On the server it is
+  published only on `127.0.0.1`, with a port from `sessions.dev_port_range` that a session keeps, so its URL
   stays the same. The workstation wrapper forwards it to the same port on your machine while the
   session is open (see [Your workstation](#your-workstation)). `skyard sessions <p>` lists the URLs.
 
@@ -762,7 +798,7 @@ unshared.
 - The port is also published on the Tailscale address, and the container firewall lets traffic
   in only through `tailscale0` and only for shared ports (chain `SKYARD-SHARE`). Your Tailscale
   ACLs decide which devices that is.
-- The address and name come from `tailscale status`; set `share_address` and `share_host` in
+- The address and name come from `tailscale status`; set `address` and `host` in `[share]` of
   `skyard.toml` to override them. Without a VPN address, sharing is refused and the local URL
   still works.
 - The house rules tell the agent to allow that host name in the dev server (Vite, for example,
@@ -786,7 +822,7 @@ server reloads at once.
   agent image, so LazyVim's needs are met. Yanks reach your workstation's clipboard through the
   terminal (OSC 52), if your terminal supports it.
 - **Committing:** lazygit in Neovim (`<leader>gg` in LazyVim), or git in a `skyard shell`. Your
-  commits get your name (`editor_git_name`/`editor_git_email`, or your `~/.gitconfig` on the
+  commits get your name (`sessions.git_name`/`sessions.git_email`, or your `~/.gitconfig` on the
   server). When the container stops, skyard exports them to the bare repo, as after a run (in
   GitHub mode it also updates the pull request). Uncommitted changes stay in the workspace.
 - **tmux, and leaving a session in the background:** pi, `edit` and `shell` run inside tmux in the
@@ -796,11 +832,11 @@ server reloads at once.
   server; the same command brings you back where you were (`skyard run <p> -s <id>` back into
   the same pi, whose run shows as `detached` meanwhile). `skyard sessions <p>` shows the session
   as `detached`. Only skyard's own tmux sessions (`skyard-pi`, `skyard-edit`, `skyard-shell`)
-  keep it running; servers the agent starts in tmux end with the container. It stops by itself after `detached_timeout_minutes` (default 1440: 24 hours)
+  keep it running; servers the agent starts in tmux end with the container. It stops by itself after `sessions.detached_timeout_minutes` (default 1440: 24 hours)
   without anyone attached, or right away with
   `skyard close <p>`; that exports commits as usual, and Neovim's swap files survive for unsaved
   changes. While it runs, headless runs and `drop` treat the session as busy. `--no-tmux` (or
-  `editor_tmux = false`, also for pi) skips tmux if it causes trouble with your terminal; then
+  `[sessions] tmux = false`, also for pi) skips tmux if it causes trouble with your terminal; then
   closing the terminal ends the session as before. pi can't be suspended with `ctrl+z` in it.
 - **Suspending locally:** `Ctrl-z` doesn't reach your local shell, since the terminal belongs to
   the session on the server. Use `ctrl+s d` as above, or ssh's own escape: Enter, `~`, `Ctrl-z`.
@@ -825,15 +861,21 @@ Static checks: syntax, ruff (likely bugs, unused and undefined names), pyright i
 pyright`, `pacman -S shellcheck`).
 
 ```zsh
-sudo tests/e2e.sh [--model <model>] [--no-prod] [--keep]
+sudo tests/e2e.sh [--model <id>] [--review-model <id>] [--no-prod] [--no-block-test] [--keep]
 ```
 
-The end-to-end test, on the host itself, with real Docker, gVisor, Caddy, the proxies and the
-firewall. It creates a throwaway project (`e2e-<date>`) and takes it through init, staging,
-prod, a headless agent run, its preview, a merge through the review gate, staging and prod
-again and a rollback of both. On the way it probes the restricted network from a gVisor
-container: no direct internet, the LLM proxy answers and refuses other paths, the egress proxy
-wants its token and allows only the allowlist. The three prod steps need your approval on the
-phone; `--no-prod` leaves them out. The agent run and the reviews cost a few cents. The project
-is removed at the end (`--keep` keeps it). Run it after updates that touch containers,
-networking, the firewall or deploys.
+The end-to-end test, on the host itself, with real Docker, gVisor, Caddy, the proxies, the
+firewall and real model calls. It creates a throwaway project (`e2e-<date>`) and first probes
+the restricted network from a gVisor container (no direct internet, the LLM proxy answers and
+refuses other paths, the egress proxy wants its token and allows only the allowlist), before
+anything costs money. Then: staging, prod, a headless agent run, its preview, a merge through
+the review gate, a planted bad change (an API key and SQL built from input) that the reviewer
+must block, staging and prod again and a rollback of both.
+
+The agent and the reviewer use `[agent] model` and `[review] model` from `skyard.toml`, so it
+tests the models you work with; `--model` and `--review-model` override them for one run.
+`[test]` in `skyard.toml` sets what runs by default: `prod` (the three prod steps, each asking
+for your authenticator code in the terminal, or Enter to approve on the phone) and
+`block_test`; `--no-prod` and `--no-block-test` switch them off for one run. A full run costs a
+few cents. The project is removed at the end (`--keep` keeps it). Run it after updates that
+touch containers, networking, the firewall, deploys or the models.

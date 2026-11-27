@@ -187,10 +187,17 @@ act() {   # act "description" command...
 if ((${#ACTIONS[@]})); then
   say "Applying"
   if [ -n "${ACTIONS[reload]:-}" ]; then act "systemctl daemon-reload" systemctl daemon-reload; fi
+  # The firewall first (setup fills its chains), then setup: it converts config files to this
+  # version's layout, which the other restarted units read.
+  if [ -n "${ACTIONS[restart:skyard-firewall.service]:-}" ]; then
+    act "restart skyard-firewall (container firewall rules)" systemctl restart skyard-firewall.service
+  fi
+  if [ -n "${ACTIONS[cli]:-}" ]; then
+    act "skyard setup (directories, group, config for this version)" sh -c '/opt/skyard/bin/skyard setup >/dev/null'
+  fi
   for key in "${!ACTIONS[@]}"; do
     case "$key" in
-      restart:skyard-firewall.service)
-        act "restart skyard-firewall (container firewall rules)" systemctl restart skyard-firewall.service ;;
+      restart:skyard-firewall.service) ;;
       restart:*)
         unit=${key#restart:}
         if systemctl is-active --quiet "$unit" || systemctl is-enabled --quiet "$unit" 2>/dev/null; then
@@ -202,9 +209,6 @@ if ((${#ACTIONS[@]})); then
   done
   if [ -n "${ACTIONS[new-unit]:-}" ]; then
     note "new systemd unit(s) installed; they run once a migration or you enable them"
-  fi
-  if [ -n "${ACTIONS[cli]:-}" ]; then
-    act "skyard setup (directories, group, config for this version)" sh -c '/opt/skyard/bin/skyard setup >/dev/null'
   fi
 fi
 
