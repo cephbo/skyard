@@ -29,7 +29,7 @@ FLAGS = {
     "projects":  (set(), set()),
     "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model", "-t", "--title"},
                   {"-c", "--continue", "--allow-stale"} | JSON),
-    "runs":      (set(), {"-a", "--all"} | JSON),
+    "runs":      ({"-k", "--kind"}, {"-a", "--all"} | JSON),
     "status":    (set(), {"--deploy"} | JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),

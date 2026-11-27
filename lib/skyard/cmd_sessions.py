@@ -171,16 +171,18 @@ def cmd_runs(a):
     if a.name:
         require_project(a.name)
     recs, hidden = run_rows(a.name, a.all)
+    if getattr(a, "kind", None):
+        recs = [r for r in recs if run_kind(r) == a.kind]
     if not a.json:
         if not recs:
             print("No current runs." if hidden else "No runs yet.")
         hidden_note(hidden, "runs (of merged sessions, or older deploys)", older=False)
     if a.json:
-        print(json.dumps(recs, indent=2, ensure_ascii=False))
+        print(json.dumps([{**r, "kind": run_kind(r)} for r in recs], indent=2, ensure_ascii=False))
         return
-    rows = [{**r, "started": r["started"][:16].replace("T", " "), "cost": fmt_cost(r.get("usage")),
+    rows = [{**r, "kind": run_kind(r), "started": r["started"][:16].replace("T", " "), "cost": fmt_cost(r.get("usage")),
              "task": run_label(r)[:40]} for r in recs]
-    print_table(rows, ["run", "project", "session", "status", "started", "cost", "task"])
+    print_table(rows, ["run", "project", "session", "kind", "status", "started", "cost", "task"])
 
 
 def cmd_status(a):
@@ -284,7 +286,7 @@ def session_merged(gd, m, base_branch):
                                         check=False).returncode == 0
 
 
-def session_rows(name, show_all=False):
+def session_rows(name, show_all=False, history=False):
     """A project's sessions, most recently used first, and how many were left out. Like docker
     ps, only the unfinished ones by default: everything not merged yet (and anything with a
     running session container)."""
@@ -320,6 +322,8 @@ def session_rows(name, show_all=False):
         else:
             hidden += 1
     rows.sort(key=lambda m: m["is_merged"])   # merged ones (still open, or with -a) at the end
+    if show_all and history:
+        rows += history_rows(name)   # sessions that are gone: dropped, or merged and pruned
     return rows, hidden
 
 
@@ -351,11 +355,11 @@ def cmd_sessions(a):
     if getattr(a, "project", None):
         die("skyard sessions <project> takes no second project")
     require_project(a.name)
-    metas, hidden = session_rows(a.name, getattr(a, "all", False))
+    metas, hidden = session_rows(a.name, getattr(a, "all", False), history=True)
     if a.json:
         print(json.dumps(metas, indent=2, ensure_ascii=False))
         return
-    rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]),
+    rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]) if m.get("last_used") else "-",
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
     if rows:
         print_table(rows, ["session", "merge", "last_used", "runs", "state", "dev", "title"])

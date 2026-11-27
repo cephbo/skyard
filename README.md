@@ -687,8 +687,12 @@ skyard costs                 # per project, last 30 days: agents and reviews apa
 skyard costs myapp --days 90
 ```
 
+`skyard ui` shows the cost of each run in its runs list, a session's total in the session's
+details, and the last 30 days in a project's details.
+
 These are the numbers pi wrote, in files the agent can write to; the bill is what the
-OpenRouter key says, which `skyard costs` and `skyard doctor` show too.
+OpenRouter key says, which `skyard costs` and `skyard doctor` show too. Spending limits belong
+on the key (OpenRouter sets them per key); skyard has none of its own.
 
 ### Sessions, runs and their IDs
 
@@ -728,7 +732,12 @@ Neither touches GitHub: the repo there, its branches and pull requests keep thei
 - finished run records older than 30 days, and unused releases older than 30 days.
 
 `-a` also removes sessions without a single commit that nobody used for `--days` (default 30).
-Sessions with unmerged commits are never pruned: merge or drop them. `-n` only shows what would
+Sessions with unmerged commits are never pruned: merge or drop them.
+
+A session that goes (dropped, or pruned after its merge) leaves one line in
+`/var/lib/skyard/<p>/history.jsonl`: title, outcome, commits, cost, runs and pull request.
+`skyard sessions -a` lists those at the end, and so does `skyard ui` with `a`; they are read-only,
+their workspace, branch and conversation are gone. `-n` only shows what would
 go. `skyard sessions prune [<p>]` and `skyard runs prune [<p>]` do just their part.
 
 `skyard prune` without a project also cleans up Docker: stopped containers skyard started are
@@ -815,7 +824,10 @@ and tab completion.
 
 `skyard sessions` and `skyard runs` list only the unfinished ones, like `docker ps`: sessions
 that aren't merged yet (whatever their age), and their runs, plus what is running and deploys of
-the last 24 hours. `-a` shows all of them, and a note says how many were left out. The picker of `edit` and `shell` lists the same ones (`a` shows all), and
+the last 24 hours. `-a` shows all of them, and a note says how many were left out.
+`skyard runs` has a KIND column (headless, interactive, review, deploy, redeploy, rollback),
+and `-k <kind>` lists only one kind, e.g. `skyard runs -a -k rollback`.
+The picker of `edit` and `shell` lists the same ones (`a` shows all), and
 Enter there starts a new session. In GitHub mode it also names the pull request, and merges use it in the commit
 message.
 
