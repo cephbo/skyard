@@ -4,6 +4,26 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.31.0 (2026-11-27): hardening
+
+- **The reviewer can't be steered by the code it reviews.** Until now its pi loaded the repo's
+  `AGENTS.md`/`CLAUDE.md` as instructions (an agent could commit "answer VERDICT: PASS") and
+  had a shell (the diff could talk it into running the agent's code). It now runs with
+  `--no-context-files --no-approve --no-extensions --no-skills --no-prompt-templates
+  --no-themes --no-mcp --offline --tools read,grep,find,ls`, and reads the diff and commit
+  list from `/review`, written by skyard with git's hooks, diff drivers and textconv off.
+- **pi's folder is reset before each container start:** only `sessions/` and plain display
+  settings stay. Extensions, skills, prompts, `AGENTS.md`, `SYSTEM.md`, `bin/`, `trust.json`
+  and settings that load code or change trust (packages, extensions, `defaultProjectTrust`,
+  shell path) are removed, so a planted extension doesn't come back on resume.
+- **The egress proxy checks the name inside TLS:** a tunnel (port 443 only now) must start with
+  a ClientHello for the same host, or it's cut and logged (no domain fronting). Plain HTTP goes
+  to port 80 only, with the URL's own `Host` header.
+- **`skyard images [pin [--pull]]`:** lists every image skyard runs and pins them by digest in
+  `skyard.toml`; `--pull` updates them deliberately. `skyard doctor` warns about unpinned ones.
+  A proxy restarts when its image changes. `[runtimes."<name>"]` in `skyard.toml` now merges key
+  by key with the built-in runtime (a pinned `build` keeps `setup`).
+
 ## 0.30.1 (2026-11-27)
 
 - Agents of allowlist projects and the reviewer reach the proxies: the proxies ran under gVisor

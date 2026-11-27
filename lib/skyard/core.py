@@ -37,7 +37,7 @@ from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
-VERSION = "0.30.1"
+VERSION = "0.31.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -712,8 +712,8 @@ def load_config(name=None):
             flat = config_flatten(data, path, path == GLOBAL_CONFIG)
             runtimes = flat.pop("runtimes", None)
             cfg.update(flat)
-            if runtimes:
-                cfg["runtimes"].update(runtimes)
+            for rt, spec in (runtimes or {}).items():   # per runtime, key by key (e.g. a pinned build image)
+                cfg["runtimes"][rt] = {**cfg["runtimes"].get(rt, {}), **spec}
     if not BRANCH_RE.match(str(cfg["branch"])):
         die(f"invalid branch name in config: {cfg['branch']!r}")
     return cfg

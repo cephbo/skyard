@@ -524,6 +524,12 @@ def build_parser():
                         "untagged leftovers)")
     s.set_defaults(fn=cmd_prune)
 
+    s = sub.add_parser("images", help="the images skyard runs, and pinning them by digest")
+    s.add_argument("action", nargs="?", choices=["pin"],
+                   help="pin: write the digest of each image here into skyard.toml")
+    s.add_argument("--pull", action="store_true", help="with pin: fetch the newest image of each tag first")
+    s.set_defaults(fn=cmd_images)
+
     s = sub.add_parser("audit", help="show the audit log")
     s.add_argument("name", nargs="?")
     s.add_argument("-n", type=int, default=50)

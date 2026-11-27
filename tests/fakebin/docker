@@ -105,6 +105,24 @@ if cmd == "ps":
                 print(name)
     sys.exit(0)
 
+if cmd == "pull":   # a pull of a tag makes its digest change (a newer image)
+    tag = args[-1].split("@", 1)[0]
+    s.setdefault("pulls", {})[tag] = s.setdefault("pulls", {}).get(tag, 0) + 1
+    save(s)
+    sys.exit(0)
+
+if cmd == "image" and args[1:2] == ["inspect"] and "{{json .RepoDigests}}" in args:
+    import hashlib
+    ref = args[-1]
+    tag = ref.split("@", 1)[0]
+    if tag in os.environ.get("FAKE_IMAGES_MISSING", "").split(","):
+        sys.exit(1)
+    last = tag.rsplit("/", 1)[-1]
+    repo = tag[: len(tag) - len(last)] + last.split(":", 1)[0]
+    epoch = s.get("pulls", {}).get(tag, 0)
+    print(json.dumps([f"{repo}@sha256:" + hashlib.sha256(f"{tag}#{epoch}".encode()).hexdigest()]))
+    sys.exit(0)
+
 if cmd == "run":
     name = args[args.index("--name") + 1] if "--name" in args else None
     lab = labels_of(args)
