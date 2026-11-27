@@ -4,6 +4,37 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.32.0 (2026-11-27): fixes from the independent review
+
+All seven findings (R-1 to R-7) were confirmed in the code and are fixed, each with a
+regression test (`tests/test_v26.py`, end).
+
+- **R-1 (high): the health check followed redirects.** An app could answer its health path
+  with a redirect, and the CLI (root, on the host, outside the app's network) followed it to
+  the LAN, the host's own services or metadata addresses. It now sends one GET to
+  `127.0.0.1:<port>` and never follows a redirect (a 3xx still counts as an answer).
+- **R-2 (high): IPv6 and `host.nft`.** `host.nft` didn't drop `br-skyard-r`, and its blanket
+  `br-*` accept let any container reach the host over IPv6. Docker already turns IPv6 off in
+  IPv4-only networks, but skyard no longer relies on it: `sbin/firewall` drops IPv6 from and
+  to skyard's bridges (ip6tables), and the `host.nft` template drops `br-skyard-r` and all IPv6
+  from containers. **Your `/etc/nftables.d/host.nft` is yours: copy the two changed lines
+  from the repo's `nftables/host.nft`**; `skyard doctor` checks for them.
+- **R-3 (high): Hermes could revert without approval.** `revert` writes the base branch but
+  was in the gate's allowlist. **Breaking:** the gate refuses it; Hermes asks with
+  `skyard request revert <p> <commit>` (approved with a code, bound to the full commit hash).
+- **R-4 (medium): prune could delete work.** A merged session resumed with new commits still
+  counted as merged, so prune deleted its unmerged commits. A merge now records the merged tip;
+  new commits after it make the session unmerged again.
+- **R-5 (medium): escape sequences from agents and apps reached the terminal** through status,
+  logs, deployment logs, diffs, commit subjects and the audit log. Everything skyard prints now
+  passes a filter that keeps plain colors and drops other escape sequences and control
+  characters (clipboard writes, window titles, cursor moves).
+- **R-6 (medium): `skyard rm a` deleted project `a-b`'s data volumes** (matched by name prefix;
+  also `undeploy --purge`). Data volumes now carry `skyard.project` and `skyard.instance` labels;
+  older unlabelled ones belong to the longest project name that matches.
+- **R-7 (low): a symlinked `pi/sessions`** made root read conversation files elsewhere. A
+  sessions folder that is a symlink or leads outside the session is ignored.
+
 ## 0.31.0 (2026-11-27): hardening
 
 - **The reviewer can't be steered by the code it reviews.** Until now its pi loaded the repo's

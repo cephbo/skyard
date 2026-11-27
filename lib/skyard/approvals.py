@@ -130,7 +130,7 @@ class ApprovalError(Exception):
 
 
 QUEUE_MAX_WAIT_MINUTES = 60          # a request still waiting after this long expires
-APPROVABLE = ("init", "drop", "undeploy", "redeploy", "config", "env", "rename", "merge")
+APPROVABLE = ("init", "drop", "undeploy", "redeploy", "config", "env", "rename", "merge", "revert")
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(\.git)?$")
 REPLY_CODE_RE = re.compile(r"^(?:([0-9a-f]{6})\s+)?(\d{3}\s?\d{3})$")
 REPLY_NO_RE = re.compile(r"^(?:no|n|reject|deny)(?:\s+([0-9a-f]{6}))?$")
@@ -388,6 +388,16 @@ def validate_command(argv):
         require_session(ns.name, session)
         out = ["merge", ns.name, session] + (["--skip-review"] if ns.skip_review else [])
         return out, " ".join(out), ns.name
+    if cmd == "revert":   # writes the base branch, so Hermes needs your code (the gate refuses it)
+        if not SHA_RE.match(ns.commit):
+            die("give a commit hash (7-40 hex characters)")
+        gd = gitdir(ns.name)
+        c = git(gd, "rev-parse", "--verify", "-q", f"{ns.commit}^{{commit}}", check=False)
+        if c.returncode != 0:
+            die(f"unknown commit {ns.commit}")
+        full = c.stdout.strip()   # the approval names exactly this commit
+        subject = clean_text(git(gd, "log", "-1", "--format=%s", full).stdout.strip())[:80]
+        return ["revert", ns.name, full], f"revert {ns.name} {full[:12]} ({subject})", ns.name
     if cmd in ("undeploy", "redeploy"):
         if not ns.target:
             die(f"request {cmd} <project> <target>")

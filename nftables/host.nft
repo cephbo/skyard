@@ -25,10 +25,11 @@ table inet host {
 
 		iifname $VPN accept                                  # VPN: everything
 		iifname $LAN ip saddr $EDGE tcp dport 8080 accept    # edge -> router
-		iifname "br-hermes" tcp dport 22 accept              # Hermes -> skyard-gate
-		iifname { "br-hermes", "br-skyard" } drop            # nothing else from those two
+		iifname "br-hermes" ip protocol tcp tcp dport 22 accept   # Hermes -> skyard-gate (IPv4)
+		iifname { "br-hermes", "br-skyard", "br-skyard-r" } drop  # nothing else from skyard's networks
 		ip saddr $APPS drop                                  # deployed apps -> host: nothing
-		iifname { "docker0", "br-*" } accept                 # own containers -> host
+		iifname { "docker0", "br-*" } meta nfproto ipv6 drop # containers -> host over IPv6: nothing
+		iifname { "docker0", "br-*" } accept                 # own containers -> host (IPv4)
 		udp sport 67 udp dport 68 accept                     # DHCP replies
 		udp sport 547 udp dport 546 accept                   # DHCPv6 replies
 

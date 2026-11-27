@@ -245,3 +245,68 @@ print("timer (no terminal): containers removed:", removed_ctrs, "| images kept:"
 A.cmd_prune(ns(name=None, all=False, dry_run=False, days=30, images=True))
 print("--images:", removed_imgs)
 sys.stdin = _stdin; A.subprocess.run = _run
+
+import shutil
+print("--- 0.32: fixes from the independent review")
+# R-4: a session merged, then resumed with new commits, is unmerged work again
+s5 = A.create_session("app", A.load_config("app"), "merge then resume", auto_title=True)[0]
+commit_in(s5, "m1.txt")
+print("merge:", merge(s5), "| merged:", A.session_merged(A.gitdir("app"), A.require_session("app", s5), "main"))
+commit_in(s5, "m2.txt")
+print("after new commits, merged:", A.session_merged(A.gitdir("app"), A.require_session("app", s5), "main"))
+m5 = A.require_session("app", s5); m5["last_used"] = "2020-01-01T00:00:00+00:00"
+A.write_json(f"{A.sess_dir('app', s5)}/meta.json", m5)
+removed, kept = A.prune_sessions(["app"], False, False)
+print("prune keeps it:", os.path.isdir(A.sess_dir("app", s5)), "| removed:", removed)
+print("merge again:", merge(s5), "| merged:", A.session_merged(A.gitdir("app"), A.require_session("app", s5), "main"))
+
+# R-3: revert only as an approval request
+gate = open(os.path.join(os.path.dirname(A.__file__), "skyard-gate")).read()
+print("revert not in the gate's direct commands:", '"revert":' not in gate)
+head = subprocess.run(
+    ["git", "-C", A.gitdir("app"), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+argv, text, proj = A.validate_command(["revert", "app", head[:8]])
+print("request revert:", argv == ["revert", "app", head], "|", text.split(" (")[0] == f"revert app {head[:12]}")
+for bad in (["revert", "app", "--help"], ["revert", "app", "zzzz"], ["revert", "app", "deadbeef"]):
+    try:
+        A.validate_command(bad); print("accepted?!", bad)
+    except SystemExit as e:
+        print("refused:", bad[2], f"(exit {e.code})")
+
+# R-7: a symlinked sessions folder isn't followed
+pid = A.sess_dir("app", s5) + "/pi"
+os.makedirs(f"{R}/elsewhere/x"); open(f"{R}/elsewhere/x/secret.jsonl", "w").write('{"type":"session"}\n')
+if os.path.isdir(f"{pid}/sessions"):
+    shutil.rmtree(f"{pid}/sessions")
+os.makedirs(pid, exist_ok=True); os.symlink(f"{R}/elsewhere", f"{pid}/sessions")
+print("symlinked sessions: files", A.pi_files("app", s5), "| first message", A.first_pi_message("app", s5))
+
+# R-6: volumes of project a-b are not project a's
+import subprocess as sp
+for v in ("skyard-app-prod-web-data", "skyard-app-x-prod-web-data"):
+    sp.run(["docker", "volume", "create", v])
+sp.run(["docker", "volume", "create", "--label", "skyard.project=app-y", "--label", "skyard.instance=prod", "skyard-app-y-prod-db-data"])
+os.makedirs(A.proj_etc("app-x"), exist_ok=True)
+print("app's volumes:", A.owned_volumes("app"), "| app prod:", A.owned_volumes("app", "prod"),
+      "| app-x:", A.owned_volumes("app-x"), "| app-y (labels):", A.owned_volumes("app-y"))
+shutil.rmtree(A.proj_etc("app-x"))
+
+# R-1: the health check doesn't follow redirects
+import http.server, threading
+hits = []
+class Target(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+tgt = http.server.HTTPServer(("127.0.0.1", 0), Target); threading.Thread(target=tgt.serve_forever, daemon=True).start()
+class Redirect(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/internal"); self.end_headers()
+    def log_message(self, *a): pass
+app = http.server.HTTPServer(("127.0.0.1", 0), Redirect); threading.Thread(target=app.serve_forever, daemon=True).start()
+print("health status:", A.health_status(app.server_port, "/health"), "| redirect followed:", bool(hits))
+
+# R-5: what skyard prints passes the terminal filter
+import io
+buf = io.StringIO(); safe = A.TerminalSafe(buf)
+print("run result \x1b]52;c;cm0gLXJmIH4K\x07with \x1b[2Jclipboard write, \x1b[32mcolor\x1b[0m", file=safe)
+print("filtered:", repr(buf.getvalue()))

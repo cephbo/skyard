@@ -130,8 +130,9 @@ Details for any run: `skyard status <run>`. Recent runs: `skyard runs <project>`
 - If a merge reports a conflict: `skyard rebase <project> <session>` lets the
   agent resolve it; merge after that run is done.
 - Undo: `skyard log <project>` shows the history with hashes;
-  `skyard revert <project> <hash>` undoes a commit (on GitHub projects via a
-  revert pull request that is merged right away). Only on the user's request.
+  `skyard request revert <project> <hash>` asks to undo a commit (on GitHub
+  projects via a revert pull request that is merged right away). The user
+  approves it with a code, like a merge. Only on the user's request.
 
 ## Deploying
 
