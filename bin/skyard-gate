@@ -30,6 +30,7 @@ FLAGS = {
     "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model", "-t", "--title"},
                   {"-c", "--continue", "--allow-stale"} | JSON),
     "runs":      ({"-k", "--kind"}, {"-a", "--all"} | JSON),
+    "test":      (set(), {"-w", "--wait"} | JSON),
     "status":    (set(), {"--deploy"} | JSON),
     "stop":      (set(), set()),
     "wait":      ({"-t", "--timeout"}, JSON),

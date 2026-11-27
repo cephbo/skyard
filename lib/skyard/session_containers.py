@@ -322,6 +322,10 @@ def stop_session_container(name, session, report=False):
             maybe_review(name, session)
         except (OSError, SystemExit, DeployError) as e:
             say(f"review not started: {e}", "warn")
+        try:
+            maybe_test(name, session)
+        except (OSError, SystemExit, DeployError) as e:
+            say(f"tests not started: {e}", "warn")
         url = maybe_preview(name, session)
         if url and report:
             say(f"Deploying the preview: {url}   (follow it: skyard logs {name} preview-{session} --deploy)")

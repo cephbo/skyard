@@ -423,6 +423,10 @@ def prune_runs(names, dry, days=RUNS_KEEP_DAYS):
                 if not dry:
                     delete_run_files(r["run"])
                 n += 1
+        for d in (reviews_dir(name), tests_dir(name)):   # results of old commits: a few bytes each
+            for f in sorted(os.listdir(d)) if os.path.isdir(d) and not dry else []:
+                if time.time() - os.path.getmtime(f"{d}/{f}") >= days * 86400:
+                    os.remove(f"{d}/{f}")
     return n
 
 

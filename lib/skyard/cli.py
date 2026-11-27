@@ -294,6 +294,10 @@ def main():
         require_root()
         review_worker(sys.argv[2], sys.argv[3])
         return
+    if len(sys.argv) == 4 and sys.argv[1] == "_test":
+        require_root()
+        test_worker(sys.argv[2], sys.argv[3])
+        return
     if first == "_devports":   # for the workstation wrapper: dev ports to forward, URLs to open
         require_root()
         for b in running_session_boxes():
@@ -445,7 +449,16 @@ def build_parser():
     s.add_argument("session")
     s.add_argument("--skip-review", action="store_true",
                    help="merge although the review hasn't passed (needs an authenticator code)")
+    s.add_argument("--skip-tests", action="store_true",
+                   help="merge although the tests haven't passed (needs an authenticator code)")
     s.set_defaults(fn=cmd_merge)
+
+    s = sub.add_parser("test", help="run a session's tests ([test] in deploy.toml) now, again if they ran")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.add_argument("-w", "--wait", action="store_true", help="wait for the result (exit 0 passed)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_test)
 
     s = sub.add_parser("rebase", help="let the agent rebase its branch and resolve conflicts")
     s.add_argument("name")

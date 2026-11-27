@@ -91,6 +91,7 @@ def cmd_merge(a):
     cfg = load_config(a.name)
     base, tip = merge_range(a.name, a.session)
     if tip:
+        test_gate(a.name, base, tip, a.session, getattr(a, "skip_tests", False))
         review_gate(a.name, base, tip, f"session {a.session}", getattr(a, "skip_review", False), session=a.session)
     if gh_repo(cfg):
         return gh_merge(a, cfg)

@@ -249,8 +249,8 @@ def money(x):
 
 def run_kind(r):
     """What a run was: headless, interactive (pi), review, deploy, redeploy, rollback."""
-    if r.get("kind") == "review":
-        return "review"
+    if r.get("kind") in ("review", "test"):
+        return r["kind"]
     if r.get("kind") == "deploy":
         task = r.get("task") or ""
         return r.get("action") or ("rollback" if task.startswith("rollback") else
@@ -258,7 +258,7 @@ def run_kind(r):
     return r.get("mode") or "headless"
 
 
-RUN_KINDS = ("headless", "interactive", "review", "deploy", "redeploy", "rollback")
+RUN_KINDS = ("headless", "interactive", "review", "test", "deploy", "redeploy", "rollback")
 
 
 def record_cost(rec):

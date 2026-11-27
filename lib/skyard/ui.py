@@ -348,6 +348,8 @@ class SkyardUI:
         if pane == "sessions":   # what the branch needs: merge it, look at its review, nothing
             if r.get("is_merged") or not r.get("ahead"):
                 return curses.A_DIM
+            if r.get("tests") in ("failed", "running"):
+                return curses.color_pair(3 if r["tests"] == "failed" else 4) | curses.A_BOLD
             return {"pass": curses.color_pair(2) | curses.A_BOLD, "block": curses.color_pair(3) | curses.A_BOLD,
                     "failed": curses.color_pair(3) | curses.A_BOLD,
                     "running": curses.color_pair(4) | curses.A_BOLD}.get(r.get("review"), curses.A_BOLD)

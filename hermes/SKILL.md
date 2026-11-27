@@ -128,6 +128,12 @@ Details for any run: `skyard status <run>`. Recent runs: `skyard runs <project>`
   findings (`skyard logs <review id>`) and offer a run that fixes them. Only on
   the user's explicit word: `skyard request merge <project> <session>
   --skip-review` (the approval code then also overrides the review).
+- Projects with tests (`[test]` in deploy.toml): a merge needs them to pass on
+  the session's last commit. They start by themselves after a run with commits;
+  `skyard test <project> <session> -w` runs them again and waits. If they failed,
+  show the end of `skyard logs <test run>` and offer a run that fixes them. Only on
+  the user's explicit word: `skyard request merge <project> <session> --skip-tests`.
+  A notification with event `test_finished` means the tests failed.
 - A notification with event `review_finished` reports a review's verdict
   (pass, block or failed) and its findings; relay it briefly.
 - If a merge reports a conflict: `skyard rebase <project> <session>` lets the

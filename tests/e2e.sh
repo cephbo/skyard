@@ -3,7 +3,7 @@
 # It creates a throwaway project and takes it through the whole path:
 #
 #   init -> network probe -> staging (v1) -> prod (v1) -> headless agent run -> preview (v2)
-#        -> merge (review gate) -> a planted bad change the reviewer must block
+#        -> merge (test and review gates) -> a planted bad change the reviewer must block
 #        -> staging (v2) -> prod (v2) -> rollback prod and staging (v1)
 #
 # The network probe runs from a container on the restricted network (gVisor): no direct
@@ -84,7 +84,7 @@ gated() {
         printf '%s\n' "$out"
         id=$(grep -o 'skyard wait [0-9a-z-]*' <<<"$out" | head -1 | cut -d' ' -f3)
         [ -n "$id" ] || return 1
-        echo "  waiting for review $id ..."
+        echo "  waiting for $id (tests or review) ..."
         "$SK" wait "$id" -t 1200 >/dev/null || { "$SK" status "$id" >&2 || true; return 1; }
     done
     return 1
@@ -138,6 +138,10 @@ cat > "$seed/deploy.toml" <<'EOF'
 runtime = "python3.12"
 start   = "python -m http.server $PORT --bind 0.0.0.0 --directory public"   # only public/, not the repo
 health  = "/"
+
+[test]
+runtime = "python3.12"
+command = "grep -q 'skyard e2e' public/index.html"
 EOF
 mkdir -p "$seed/public"
 echo '<h1>skyard e2e v1</h1>' > "$seed/public/index.html"
@@ -277,8 +281,8 @@ log "preview of the session"
 "$SK" deploy "$P" "$S" -w || "$SK" wait "$P" "preview-$S" -t 900
 serves "preview-$S" "skyard e2e v2"
 
-log "merge (review gate)"
-gated merge "$P" "$S" && ok "merged after a passing review" || fail "merge"
+log "merge (test and review gates)"
+gated merge "$P" "$S" && ok "merged after passing tests and review" || fail "merge"
 
 if [ "$BLOCK" -eq 1 ]; then
     log "the reviewer blocks a planted bad change"
@@ -302,6 +306,7 @@ EOF
         "$SK" logs "$BAD_RUN" | tail -n 20
         fail "the agent didn't plant the code as given (so the review would test nothing)"
     fi
+    "$SK" test "$P" "$BAD" -w >/dev/null || fail "the tests of the planted change failed (they should pass)"
     out=$("$SK" merge "$P" "$BAD" 2>&1 || true)
     printf '%s\n' "$out"
     rid=$(grep -o 'skyard wait [0-9a-z-]*' <<<"$out" | head -1 | cut -d' ' -f3)
