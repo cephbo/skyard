@@ -35,7 +35,9 @@ print("pin again changes nothing:", out(A.cmd_images, ns(action="pin", pull=Fals
 print("--- pin --pull: newer images, new digests")
 os.environ["FAKE_IMAGES_MISSING"] = ""
 before = A.load_config()["image"]
-print(out(A.cmd_images, ns(action="pin", pull=True)).count("(was "), "updated")
+pulled = out(A.cmd_images, ns(action="pin", pull=True))
+print(pulled.count("(was "), "updated")
+print("\n".join(l for l in pulled.splitlines() if "pulling" in l or l.startswith(("skyard: [", "  done")))[:600])
 after = A.load_config()["image"]
 print("agent image changed:", before != after, "| still the same tag:", before.split("@")[0] == after.split("@")[0])
 print("doctor says:", [l for l in out(A.cmd_doctor, ns(fix=False)).splitlines() if "pinned" in l])
