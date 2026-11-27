@@ -140,6 +140,10 @@ if cmd == "run":
                              "  --no-approve, -na\n  --no-extensions, -ne\n  --tools, -t <tools>\n  --offline"))
         sys.exit(0)
     if "--rm" in args:
+        if name and name.startswith("skyard-seed-"):
+            s.setdefault("seeds", []).append(args)
+            save(s)
+            sys.exit(int(os.environ.get("FAKE_SEED_EXIT", "0")))
         if lab.get("skyard.review"):
             print(os.environ.get("FAKE_REVIEW_OUTPUT", ""))
             print(os.environ.get("FAKE_REVIEW_STDERR", ""), file=sys.stderr)
@@ -215,6 +219,42 @@ if cmd == "exec":
         sys.exit(0)
     if argv[:2] == ["test", "-f"]:
         sys.exit(0 if c.get("tools") else 1)
+    if argv[:1] == ["pg_isready"]:
+        sys.exit(0)
+    if argv[:1] == ["psql"] and "-c" in argv:   # a tiny Postgres: databases and roles by name
+        import re as _re
+        sql = argv[argv.index("-c") + 1]
+        dbs, roles = c.setdefault("dbs", []), c.setdefault("roles", [])
+        m = _re.match(r"SELECT 1 FROM pg_(database|roles) WHERE (?:datname|rolname) = '(\w+)'", sql)
+        if m:
+            print("1" if m.group(2) in (dbs if m.group(1) == "database" else roles) else "")
+        elif sql.startswith("SELECT datname"):
+            print("\n".join(sorted(dbs)))
+        elif m := _re.match(r"CREATE DATABASE (\w+)", sql):
+            dbs.append(m.group(1))
+        elif m := _re.match(r"DROP DATABASE IF EXISTS (\w+)", sql):
+            dbs[:] = [d for d in dbs if d != m.group(1)]
+        elif m := _re.match(r"CREATE ROLE (\w+)", sql):
+            roles.append(m.group(1))
+        elif m := _re.match(r"DROP ROLE IF EXISTS (\w+)", sql):
+            roles[:] = [r for r in roles if r != m.group(1)]
+        c.setdefault("sql", []).append(sql)
+        save(s)
+        sys.exit(0)
+    if argv[:2] == ["sh", "-c"] and "pg_dump" in argv[2]:
+        c.setdefault("dumps", []).append(argv[2])
+        save(s)
+        if "gzip" in argv[2]:
+            sys.stdout.write("fake dump")
+        sys.exit(0)
+    sys.exit(0)
+
+if cmd == "start":
+    c = s["containers"].get(args[-1])
+    if not c:
+        sys.exit(1)
+    c["state"] = "running"
+    save(s)
     sys.exit(0)
 
 if cmd == "stop":
@@ -287,7 +327,7 @@ if cmd == "network":
         sys.exit(0)
     if sub == "create":
         subnet = args[args.index("--subnet") + 1]
-        s["networks"][args[-1]] = {"subnet": subnet}
+        s["networks"][args[-1]] = {"subnet": subnet, "internal": "--internal" in args}
         save(s)
         sys.exit(0)
     if sub == "rm":

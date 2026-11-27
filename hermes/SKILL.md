@@ -128,6 +128,9 @@ Details for any run: `skyard status <run>`. Recent runs: `skyard runs <project>`
   findings (`skyard logs <review id>`) and offer a run that fixes them. Only on
   the user's explicit word: `skyard request merge <project> <session>
   --skip-review` (the approval code then also overrides the review).
+- Apps with `[postgres]` in deploy.toml get a database per deployment (prod
+  its own server; staging and previews a test server, previews as a copy of
+  staging). `skyard db <project>` lists them; seeding and psql are on the host.
 - Projects with tests (`[test]` in deploy.toml): a merge needs them to pass on
   the session's last commit. They start by themselves after a run with commits;
   `skyard test <project> <session> -w` runs them again and waits. If they failed,

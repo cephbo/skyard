@@ -66,6 +66,20 @@ data    = "/data"               # optional: a directory that survives deploys
   URL baked into it would be wrong in prod.
 - Cookies: don't set a `Domain` attribute (cookies stay on the exact host);
   prefer the `__Host-` prefix for session cookies.
+- Database: an app that needs one declares `[postgres]` (it may be empty) and
+  reads `DATABASE_URL` (postgresql://...) at runtime; don't list it in
+  `.env.example`. Every deployment gets its own database: prod its own server,
+  staging and previews a shared test server, where a preview starts as a copy of
+  staging. Create the schema at startup (run the migrations before listening).
+  `seed` fills staging's empty database once, with made-up example data that
+  looks real (names, dates, amounts); it runs in a service's container with
+  `DATABASE_URL` set, after that service started:
+
+```toml
+[postgres]
+seed         = "python seed.py"   # optional; only staging is seeded, never prod
+seed_service = "web"              # optional: the service whose image runs it
+```
 - Tests: if the project has tests, add a `[test]` section; a merge needs them to
   pass. They run in the runtime's build image with internet, without the app's
   environment variables or secrets, so install dependencies in the command:
@@ -115,9 +129,10 @@ def parse_manifest(text, cfg):
     except tomllib.TOMLDecodeError as e:
         raise DeployError(f"deploy.toml is not valid TOML: {e}")
     errors = []
-    extra = set(data) - {"services", "test"}
+    extra = set(data) - {"services", "test", "postgres"}
     if extra:
-        errors.append(f"unknown top-level keys: {', '.join(sorted(extra))} (only [services.<name>] and [test])")
+        errors.append(f"unknown top-level keys: {', '.join(sorted(extra))} "
+                      f"(only [services.<name>], [test] and [postgres])")
     if "test" in data:
         errors += parse_test_section(data["test"], cfg)[1]
     services = data.get("services")
@@ -200,6 +215,8 @@ def parse_manifest(text, cfg):
                 paths[p] = name
             spec["path"] = p
         out[name] = spec
+    if "postgres" in data:
+        errors += parse_postgres_section(data["postgres"], out)[1]
     if errors:
         raise DeployError("deploy.toml has problems:\n  - " + "\n  - ".join(errors))
     return out
@@ -701,7 +718,7 @@ def router_remove(cfg, domain):
 
 # --- Deploy: containers -----------------------------------------------------------
 
-def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken, addrs, app_url=None):
+def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, taken, addrs, app_url=None, db=None):
     """addrs: {service: IP} of this release's containers; each one gets its own IP and the
     others' names in /etc/hosts (Docker's name resolution doesn't work under gVisor)."""
     rt = cfg["runtimes"][spec["runtime"]]
@@ -724,6 +741,9 @@ def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, take
         args += ["--env-file", env_file]
     if app_url:   # after --env-file, so it wins: skyard knows the address
         args += ["-e", f"APP_URL={app_url}"]
+    if db:   # a second network: the Postgres server's (the first keeps --ip and the alias)
+        args += ["--network", f"name={db['network']}", "--add-host", f"postgres:{db['ip']}",
+                 "-e", f"DATABASE_URL={db['url']}"]
     port = None
     if spec["type"] == "http":
         port = free_port(cfg, taken)
@@ -790,7 +810,8 @@ def run_deploy(rec, say, stopped):
             raise DeployError(f"the repo has no deploy.toml; let the agent write one: "
                               f"skyard deploy-setup {name}")
         services = parse_manifest(text, cfg)
-        missing = sorted(required_env(name, commit, services) - set(effective_env(name, envname)))
+        missing = sorted(required_env(name, commit, services) - set(effective_env(name, envname))
+                         - ({"DATABASE_URL"} if "postgres" in tomllib.loads(text) else set()))
         if missing:
             raise DeployError(f"missing in the {envname} environment: {', '.join(missing)}; "
                               f"set with: skyard env {name} {envname} set <NAME>")
@@ -798,6 +819,8 @@ def run_deploy(rec, say, stopped):
 
     rec.update({"commit": commit, "release": release})
     write_json(run_path(job), {**load_run(job), "commit": commit, "release": release})
+    manifest = repo_file(name, commit, "deploy.toml")
+    pg = postgres_spec(manifest, cfg) if manifest else None
     auth = auth_for(cfg, name, inst)
     if inst != "prod" and not auth:
         raise DeployError("set a staging login first, on the host: skyard staging-login")
@@ -817,6 +840,12 @@ def run_deploy(rec, say, stopped):
         raise DeployError("stopped")
     if inst == "prod":
         backup_volumes(cfg, name, inst, services, say)
+        if pg:
+            backup_postgres(cfg, name, say)
+    db = ensure_database(cfg, name, inst, say) if pg else None
+    seeded = (old_state or {}).get("seeded")
+    if db and db["new"]:
+        seeded = None
     before = set(instance_containers(name, inst))
     net = ensure_network(cfg, name, inst)
     started, ports = {}, {}
@@ -828,7 +857,7 @@ def run_deploy(rec, say, stopped):
                 continue
             say(f"starting {svc}")
             started[svc], port = start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file,
-                                               ports.values(), addrs, f"https://{domain}" if routed else None)
+                                               ports.values(), addrs, f"https://{domain}" if routed else None, db)
             if port:
                 ports[svc] = port
         for svc, spec in services.items():
@@ -852,6 +881,12 @@ def run_deploy(rec, say, stopped):
         if old_domain and old_domain != (domain if routed else None):
             say(f"removing the old address {old_domain}")
             router_remove(cfg, old_domain)
+        if db and inst == "staging" and pg.get("seed") and not seeded:
+            err = run_seed(cfg, name, inst, release, rdir, services, pg, db, env_file, say)
+            if err:   # the app runs; the data can come later: skyard db <p> seed
+                say(f"warning: {err.splitlines()[0]} (again with: skyard db {name} seed)")
+            else:
+                seeded = now()
     except BaseException:
         remove_containers(list(started.values()))
         raise
@@ -864,7 +899,8 @@ def run_deploy(rec, say, stopped):
         "project": name, "instance": inst, "domain": domain if routed else None,
         "release": release, "commit": commit, "rdir": rdir, "services": services,
         "containers": started,
-        "ports": ports, "env": envname, "updated": now(), "history": history[-5:]})
+        "ports": ports, "env": envname, "updated": now(), "history": history[-5:],
+        **({"seeded": seeded} if seeded else {})})
     audit("deploy", project=name, instance=inst, release=release, commit=commit)
     return (f"https://{domain}" if routed else None), commit, release
 
@@ -897,6 +933,7 @@ def undeploy_instance(cfg, name, inst, purge=False):
         router_remove(cfg, st["domain"])
     docker("network", "rm", f"skyard-{name}-{inst}", check=False)
     if purge:
+        drop_database(name, inst)
         vols = owned_volumes(name, inst)
         if vols:
             docker("volume", "rm", *vols, check=False)

@@ -486,6 +486,31 @@ skyard redeploy myapp prod                   # move it now (the old address goes
   a third-party service allows only listed domains (OAuth redirects, API keys restricted by
   referrer), add the staging and preview names next to the prod domain.
 
+#### Databases
+
+An app that needs a database says so in `deploy.toml` with `[postgres]` (it may be empty) and
+reads `DATABASE_URL`. skyard runs at most two Postgres servers per project (`[apps]
+postgres_image`, `postgres:17-alpine`), each in its own container (gVisor) on an internal
+network without internet, which the app's containers join to reach it as `postgres`:
+
+- **prod**: prod's database, nothing else. Before every prod deploy, `pg_dump` writes a backup
+  to `/srv/skyard/backups/<p>/` (the newest `backup_keep`). A rollback doesn't roll back data.
+- **test**: staging's database and one per preview, each with its own login (they can't open
+  each other's). A preview's database starts as a copy of staging's, so it has data to show,
+  and goes with the preview.
+- **Example data, never prod data:** `seed` (a command, e.g. `python seed.py`) fills staging's
+  database once, when it's new, in a container of a service (`seed_service`) with
+  `DATABASE_URL` set. A failing seed is a warning; the app is deployed anyway.
+
+```zsh
+skyard db myapp                    # the servers and their databases
+skyard db myapp seed [--reset]     # seed staging again (--reset: empty it first)
+skyard db myapp psql [prod]        # psql on a database (default staging), at a terminal
+```
+
+The schema is the app's job (migrations at startup). Purging a deployment (`undeploy --purge`,
+a dropped preview) drops its database; `skyard rm` removes the servers and their volumes.
+
 With `deploy.auto_preview` (on by default), a session's preview follows its commits: it deploys after
 every run that ends with new commits, interactive or headless, and when a session container
 stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
@@ -619,6 +644,7 @@ skyard sessions / branches / diff / log    look at the work (sessions: unfinishe
 skyard prune [<p>] [-a] [-n]               remove what is finished (sessions prune, runs prune: one part)
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
 skyard test <p> <session> [-w]             run its tests ([test] in deploy.toml) again
+skyard db <p> [seed | psql [<instance>]]   the app's Postgres databases ([postgres] in deploy.toml)
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
 skyard approve <request> <code>            approve the active request (or reply with the code in ntfy)

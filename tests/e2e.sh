@@ -136,8 +136,12 @@ mkdir -p "$seed"
 cat > "$seed/deploy.toml" <<'EOF'
 [services.web]
 runtime = "python3.12"
-start   = "python -m http.server $PORT --bind 0.0.0.0 --directory public"   # only public/, not the repo
+# it needs its database first: fails (and so does the deploy) if Postgres isn't reachable
+start   = "python -c \"import socket; socket.create_connection(('postgres', 5432), 10)\" && python -m http.server $PORT --bind 0.0.0.0 --directory public"
 health  = "/"
+
+[postgres]
+seed = "python -c \"import os, socket; socket.create_connection(('postgres', 5432), 10); print('seed reached', os.environ['DATABASE_URL'].rsplit('/', 1)[1])\""
 
 [test]
 runtime = "python3.12"
@@ -257,6 +261,8 @@ agent_fetch && ok "agents reach the LLM proxy" || fail "agents can't reach the L
 log "staging v1"
 "$SK" deploy "$P" staging -w
 serves staging "skyard e2e v1"
+"$SK" db "$P" | grep -q 'staging' && ok "staging has its own Postgres database (the app reached it to start)" \
+    || { "$SK" db "$P"; fail "no staging database"; }
 
 if [ "$PROD" -eq 1 ]; then
     log "prod v1 (approval)"
