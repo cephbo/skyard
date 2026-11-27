@@ -1196,8 +1196,11 @@ def cmd_doctor(a):
             path = runtimes["runsc"].get("path") or "runsc"
             path = shutil.which(path) or path
             sentry = os.path.join(os.path.dirname(path), "gvisor-bin", "gvisor_sentry")
-            check(os.path.isfile(sentry), f"gVisor sidecars next to {path}",
-                  f"{sentry} is missing (the AUR packages lack it): install packaging/gvisor")
+            starts = os.path.isfile(sentry) or subprocess.run(   # packages without sidecars (apt) just start
+                [path, "--network=none", "do", "true"], capture_output=True, timeout=60).returncode == 0
+            check(starts, f"gVisor starts ({path})",
+                  f"{sentry} is missing (the AUR packages lack it): install packaging/gvisor"
+                  if shutil.which("pacman") else f"try: sudo {path} --network=none do true")
         stale = [f"{st['project']} {st['instance']} ({actual}, config: {configured})"
                  for st, actual, configured in app_runtimes(all_instances()) if runtime_outdated(actual, configured)]
         if stale:
@@ -1401,7 +1404,9 @@ def cmd_doctor(a):
         else:
             warn("no authenticator set up; prod deploys need: skyard otp-setup")
         token = read_env(cfg["approval_ntfy_env"]).get("NTFY_TOKEN")
-        check(bool(token), f"{cfg['approval_ntfy_env']} has NTFY_TOKEN")
+        if not token:   # optional: without ntfy, codes go in at the host (skyard approve <id>)
+            warn(f"no ntfy ({cfg['approval_ntfy_env']} has no NTFY_TOKEN): approval requests don't reach "
+                 "your phone; approve them at the host with skyard approve <id>")
         if token:
             for label, auth, want in (("the skyard user can read", token, True),
                                       ("anonymous users cannot read", None, False)):
@@ -1414,7 +1419,9 @@ def cmd_doctor(a):
                       f"anyone else: ntfy access skyard {cfg['approval_ntfy_topic']} rw; "
                       "auth-default-access: deny-all")
         rc, _ = out(["systemctl", "is-active", "--quiet", "skyard-approvals.service"])
-        if rc == 0:
+        if not token:
+            pass
+        elif rc == 0:
             check(True, "skyard-approvals.service is running (replies in the ntfy topic work)")
         else:
             warn("skyard-approvals.service is not running: codes only work through skyard approve "

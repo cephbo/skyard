@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
-# install.sh - set up skyard on an Arch Linux host, from scratch. Safe to re-run:
-# every step checks what is already there, and existing configs are never overwritten.
+# install.sh - set up skyard on a host from scratch: Arch Linux, Debian 13 or Ubuntu 24.04.
+# Safe to re-run: every step checks what is already there, and existing configs are never
+# overwritten.
 #
 #   sudo ./install.sh
+#   sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
 #
 # Options (environment variables):
 #   SKYARD_ADMIN=alice              users who may run skyard without a password (space-separated;
 #                                default: the user who called sudo)
-#   SKYARD_HERMES=1              also set up the "hermes" user for the Hermes link (default: 1)
+#   SKYARD_APP_DOMAIN=apps.example.com   where apps live (<project>.<domain>, staging.<project>...);
+#                                needs a wildcard DNS record *.<domain> pointing at this host or your edge
+#   SKYARD_ROUTER=caddy          also set up the router (Caddy in Docker, /var/lib/docker/compose/router)
+#   SKYARD_TLS_EMAIL=me@example.com  the router gets its own certificates (Let's Encrypt, ports 80
+#                                and 443); without it, an edge proxy in front does TLS and forwards to :8080
+#   SKYARD_EDGE_IP=10.0.0.3      that edge proxy's address (the router trusts its X-Forwarded-* headers)
+#   SKYARD_HERMES=1              also set up the "hermes" user for the Hermes link (default: 1 if
+#                                that user exists already, else 0)
 #   SKYARD_HERMES_PUBKEY=...     Hermes' public key (the key itself, or a path to the .pub file)
 #   SKYARD_HERMES_NET=172.31.0.0/24   Hermes' compose network (allowed to SSH in)
 #   SKYARD_AGENT_SUBNET=172.30.0.0/24 subnet of the coding agents' network (skyard-net)
@@ -19,7 +28,11 @@ set -Eeuo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADMINS="${SKYARD_ADMIN:-${SUDO_USER:-}}"
-HERMES="${SKYARD_HERMES:-1}"
+if id hermes >/dev/null 2>&1; then HERMES="${SKYARD_HERMES:-1}"; else HERMES="${SKYARD_HERMES:-0}"; fi
+APP_DOMAIN="${SKYARD_APP_DOMAIN:-}"
+ROUTER="${SKYARD_ROUTER:-}"
+TLS_EMAIL="${SKYARD_TLS_EMAIL:-}"
+EDGE_IP="${SKYARD_EDGE_IP:-127.0.0.1}"
 HERMES_NET="${SKYARD_HERMES_NET:-172.31.0.0/24}"
 AGENT_SUBNET="${SKYARD_AGENT_SUBNET:-172.30.0.0/24}"
 ROUTER_DIR="${SKYARD_ROUTER_DIR:-}"
@@ -32,37 +45,79 @@ die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
 trap 'die "install.sh stopped at line $LINENO. Fix the problem and run it again; finished steps are skipped."' ERR
 
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo ./install.sh"
-command -v pacman >/dev/null || die "this script is for Arch Linux (pacman not found)"
+# shellcheck disable=SC1091
+. /etc/os-release
+case " ${ID:-} ${ID_LIKE:-} " in
+  *" arch "*)   DISTRO=arch ;;
+  *" debian "*|*" ubuntu "*) DISTRO=debian ;;
+  *) die "this script knows Arch Linux, Debian 13 and Ubuntu 24.04 (found: ${PRETTY_NAME:-unknown})" ;;
+esac
+[ -z "$ROUTER" ] || [ "$ROUTER" = caddy ] || die "SKYARD_ROUTER: only \"caddy\" (or leave it out)"
+[ -z "$TLS_EMAIL" ] || [ "$ROUTER" = caddy ] || die "SKYARD_TLS_EMAIL needs SKYARD_ROUTER=caddy"
+[ -z "$APP_DOMAIN" ] || [[ "$APP_DOMAIN" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || die "SKYARD_APP_DOMAIN: not a domain"
 [ -f "$REPO/bin/skyard" ] || die "run it from the skyard repo (bin/skyard not found next to install.sh)"
 if [ -d /opt/agents ] || [ -d /etc/agents ]; then
   die "found an old 'agents' setup (/opt/agents or /etc/agents); this installer only sets up new hosts"
 fi
 
 # --- 1. Packages ---------------------------------------------------------------
-say "Packages"
+say "Packages ($PRETTY_NAME)"
 pkgs=()
-command -v git      >/dev/null || pkgs+=(git)
-command -v python3  >/dev/null || pkgs+=(python)
-command -v docker   >/dev/null || pkgs+=(docker)
-docker compose version >/dev/null 2>&1 || pkgs+=(docker-compose)
-command -v nft      >/dev/null || pkgs+=(nftables)
-command -v iptables >/dev/null || pkgs+=(iptables-nft)
-command -v sudo     >/dev/null || pkgs+=(sudo)
-command -v sshd     >/dev/null || pkgs+=(openssh)
-command -v chattr   >/dev/null || pkgs+=(e2fsprogs)
+need() {   # need <command> <arch package> <debian package>
+  command -v "$1" >/dev/null && return 0
+  if [ "$DISTRO" = arch ]; then pkgs+=("$2"); else pkgs+=("$3"); fi
+}
+need git      git          git
+need python3  python       python3
+need docker   docker       docker.io
+need nft      nftables     nftables
+need iptables iptables-nft iptables
+need sudo     sudo         sudo
+need sshd     openssh      openssh-server
+need chattr   e2fsprogs    e2fsprogs
+need curl     curl         curl
+if ! docker compose version >/dev/null 2>&1; then
+  if [ "$DISTRO" = arch ]; then pkgs+=(docker-compose)
+  elif apt-cache show docker-compose-v2 >/dev/null 2>&1; then pkgs+=(docker-compose-v2)   # Ubuntu
+  else pkgs+=(docker-compose); fi                                                         # Debian
+fi
 if [ ${#pkgs[@]} -gt 0 ]; then
-  pacman -S --needed --noconfirm "${pkgs[@]}"
+  note "installing: ${pkgs[*]}"
+  if [ "$DISTRO" = arch ]; then
+    pacman -S --needed --noconfirm "${pkgs[@]}"
+  else
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" >/dev/null
+  fi
 else
   note "all there"
 fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "python 3.11+ needed (tomllib)"
 systemctl enable --now docker.service >/dev/null
 docker info >/dev/null 2>&1 || die "docker is not running"
+dver=$(docker version -f '{{.Server.Version}}' 2>/dev/null || echo 0)
+[ "${dver%%.*}" -ge 25 ] 2>/dev/null || die "Docker $dver is too old: skyard needs 25 or newer (containers on several networks)"
+note "Docker $dver"
 
 # --- 1b. gVisor --------------------------------------------------------------------
 # Agent, build and app containers run under gVisor (runtime = "runsc"). The AUR packages lack
 # its sidecar binaries, so we build our own package from packaging/gvisor (see its PKGBUILD).
-if [ "$GVISOR" = 1 ]; then
+if [ "$GVISOR" = 1 ] && [ "$DISTRO" = debian ]; then
+  say "gVisor"
+  if command -v runsc >/dev/null; then
+    note "runsc $(runsc --version 2>/dev/null | head -1 | awk '{print $3}') installed"
+  else
+    # gVisor's own apt repository (https://gvisor.dev/docs/user_guide/install/), with its key
+    command -v gpg >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gnupg >/dev/null
+    curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
+      >/etc/apt/sources.list.d/gvisor.list
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq runsc >/dev/null
+    note "runsc installed from gVisor's apt repository (updates come with apt upgrade)"
+  fi
+fi
+if [ "$GVISOR" = 1 ] && [ "$DISTRO" = arch ]; then
   say "gVisor"
   want=$(sed -n 's/^pkgver=//p' "$REPO/packaging/gvisor/PKGBUILD")
   have=$(pacman -Q gvisor-local 2>/dev/null | awk '{print $2}' | cut -d- -f1)
@@ -87,6 +142,8 @@ if [ "$GVISOR" = 1 ]; then
     rm -rf "$build"
     note "gvisor-local $want installed"
   fi
+fi
+if [ "$GVISOR" = 1 ]; then
   if ! docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'; then
     runsc install >/dev/null 2>&1
     systemctl restart docker.service
@@ -119,6 +176,16 @@ if [ "$GVISOR" != 1 ] && grep -qE '^runtime[[:space:]]*=[[:space:]]*"runsc"' /et
   note "[agent] runtime = \"runc\" in /etc/skyard/skyard.toml (SKYARD_GVISOR=0)"
 fi
 
+if [ -n "$APP_DOMAIN" ]; then
+  if grep -qE '^app_domain[[:space:]]*=' /etc/skyard/skyard.toml; then
+    note "app_domain is already set in /etc/skyard/skyard.toml, left as it is"
+  else
+    sed -i -E "s|^#[[:space:]]*app_domain[[:space:]]*=.*$|app_domain = \"$APP_DOMAIN\"            # global only|" /etc/skyard/skyard.toml
+    grep -q "^app_domain = \"$APP_DOMAIN\"" /etc/skyard/skyard.toml || die "couldn't set app_domain in /etc/skyard/skyard.toml"
+    note "[deploy] app_domain = \"$APP_DOMAIN\""
+  fi
+fi
+
 # --- 4. Network for the coding agents -------------------------------------------------
 say "Docker network skyard-net"
 if docker network inspect skyard-net >/dev/null 2>&1; then
@@ -149,7 +216,16 @@ if [ -f /etc/nftables.d/host.nft ]; then
   note "/etc/nftables.d/host.nft exists, left as it is"
 else
   install -m 644 "$REPO/nftables/host.nft" /etc/nftables.d/host.nft
-  note "installed /etc/nftables.d/host.nft (adjust LAN, VPN, EDGE before enabling it)"
+  lan=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')
+  [ -n "$lan" ] && sed -i -E "s|^define LAN  = \"[^\"]*\"|define LAN  = \"$lan\"|" /etc/nftables.d/host.nft
+  [ "$EDGE_IP" != 127.0.0.1 ] && sed -i -E "s|^define EDGE = [^ ]+|define EDGE = $EDGE_IP|" /etc/nftables.d/host.nft
+  # shellcheck disable=SC2016  # $LAN is nft's, not the shell's
+  [ -n "$TLS_EMAIL" ] && sed -i -E 's|^#[[:space:]]*(iifname \$LAN tcp dport \{ 80, 443 \} accept.*)$|\t\t\1|' /etc/nftables.d/host.nft
+  if ! ip link show tailscale0 >/dev/null 2>&1; then   # no VPN: keep SSH open, or you lock yourself out
+    # shellcheck disable=SC2016
+    sed -i -E 's|^#[[:space:]]*(iifname \$LAN tcp dport 22 accept.*)$|\t\t\1|' /etc/nftables.d/host.nft
+  fi
+  note "installed /etc/nftables.d/host.nft (LAN = ${lan:-?}; check LAN, VPN, EDGE before enabling it)"
 fi
 if [ "${SKYARD_HOST_FIREWALL:-0}" = 1 ]; then
   nft -c -f /etc/nftables.d/host.nft
@@ -224,6 +300,44 @@ except Exception: c={}
 print(c.get("agent",{}).get("image","ghcr.io/hambn/pi-agent:ubuntu-browser"))')
 docker image inspect "$image" >/dev/null 2>&1 && note "$image present" || docker pull -q "$image"
 
+if [ "$ROUTER" = caddy ]; then
+  say "Router (Caddy)"
+  rdir=/var/lib/docker/compose/router
+  install -d -m 755 "$rdir" "$rdir/caddy" "$rdir/caddy/manual" "$rdir/caddy/skyard" "$rdir/caddy/tls"
+  [ -f "$rdir/caddy/Caddyfile" ] || install -m 644 "$REPO/caddy/Caddyfile" "$rdir/caddy/Caddyfile"
+  if [ ! -f "$rdir/compose.yml" ]; then
+    install -m 644 "$REPO/caddy/compose.yml" "$rdir/compose.yml"
+    printf 'SKYARD_EDGE_IP=%s\n' "$EDGE_IP" >"$rdir/.env"
+  fi
+  if [ -n "$TLS_EMAIL" ] && [ ! -f "$rdir/caddy/tls/global" ]; then
+    # Certificates on demand, for the names the router has a site for (it asks itself first).
+    cat >"$rdir/caddy/tls/global" <<EOF
+email $TLS_EMAIL
+on_demand_tls {
+	ask http://127.0.0.1:8080/_router/tls-allowed
+}
+EOF
+    cat >"$rdir/caddy/tls/sites" <<'EOF'
+# HTTPS for every name the router knows: the sites on :8080 answer, with X-Forwarded-Proto https.
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+
+http:// {
+	redir https://{host}{uri} 308
+}
+EOF
+    note "TLS: certificates from Let's Encrypt on demand ($TLS_EMAIL); ports 80 and 443 must reach this host"
+  fi
+  (cd "$rdir" && docker compose up -d --quiet-pull 2>&1 | sed 's/^/    /')
+  sleep 2
+  (cd "$rdir" && docker compose exec -T router caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1) \
+    || die "the router doesn't accept its Caddyfile: cd $rdir && docker compose exec router caddy validate --config /etc/caddy/Caddyfile"
+  note "router running: $rdir (router_dir and router_service \"router\" are skyard's defaults)"
+fi
 if [ -n "$ROUTER_DIR" ]; then
   say "Router"
   [ -d "$ROUTER_DIR/caddy" ] || die "$ROUTER_DIR/caddy does not exist"
@@ -239,9 +353,10 @@ say "Check"
 /opt/skyard/bin/skyard doctor || true
 cat <<EOF
 
-Next steps (see README.md for details):
+Next steps (README.md, "Getting started"):
   1. Put the OpenRouter key into /etc/skyard/secrets/openrouter.env (OPENROUTER_API_KEY=..., chmod 600)
-  2. Edit /etc/skyard/skyard.toml: [deploy] app_domain, router_dir, router_service; [review] model; [notify.*]
-  3. Add a project:  skyard init <name> --from <path or git URL>
-  4. Deploys: skyard staging-login, skyard otp-setup, ntfy token in /etc/skyard/secrets/ntfy.env
+  2. Edit /etc/skyard/skyard.toml: [agent] model and [review] model (two different models)
+  3. Add a project:  skyard init <name> --from <path or git URL>   (or --empty)
+  4. Deploys: DNS *.<app_domain> to this host (or your edge), skyard staging-login, skyard otp-setup
+  Optional: ntfy for approvals on your phone, Hermes (Telegram), Tailscale for sharing dev servers
 EOF

@@ -18,6 +18,50 @@ staging for `main`, and prod after an approval code from your authenticator app.
   authenticator.
 - **Everything is logged.** Every action goes to `/var/log/skyard/audit.jsonl` (append-only).
 
+What a change goes through: an agent writes it on a session branch → the app's tests and an AI
+review (a second model) must pass → you merge → staging deploys by itself → prod after your
+authenticator code, with a backup of its data first.
+
+## Getting started
+
+**You need:**
+
+- a Linux host (a VM is fine) with **Arch Linux, Debian 13 or Ubuntu 24.04**, 4 GB RAM or
+  more, and root;
+- an **OpenRouter API key** (the agents' and the reviewer's models); set a spending limit on the
+  key itself, skyard has none;
+- for deploys, a **domain** with a wildcard DNS record `*.<app_domain>` pointing at the host
+  (or at an edge proxy in front of it).
+
+Optional, each on its own: **ntfy** (approval requests on your phone, answered with a code),
+**Hermes** (an agent in Telegram that drives skyard for you), **Tailscale** (share a dev server
+with someone), **GitHub** (mirror projects, pull requests). Without them you work at the host.
+
+**Install** (details in [Install from scratch](#install-from-scratch)):
+
+```zsh
+git clone <this repo> ~/skyard && cd ~/skyard
+sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
+```
+
+This sets up Docker, gVisor, the firewall, skyard itself, and a Caddy router that gets its own
+certificates (ports 80 and 443 must reach the host). Leave out the three variables for a host
+without deploys, or `SKYARD_TLS_EMAIL` when an edge proxy in front does TLS.
+
+**Then:**
+
+```zsh
+sudoedit /etc/skyard/secrets/openrouter.env     # OPENROUTER_API_KEY=sk-or-...
+sudoedit /etc/skyard/skyard.toml                # [agent] model, [review] model: two different ones
+skyard doctor                                   # what's still missing
+skyard init myapp --empty                       # or: --from <path or git URL>
+skyard run myapp -p "A small Flask app that shows a todo list"   # headless; or: skyard run myapp
+skyard sessions myapp                           # what it did; skyard ui for the terminal UI
+skyard staging-login && skyard otp-setup        # once, before the first deploy
+skyard deploy-setup myapp                       # an agent writes deploy.toml; its preview deploys
+skyard merge myapp <session>                    # staging follows; prod: skyard deploy myapp prod
+```
+
 ## How it works
 
 ### Components
@@ -330,7 +374,7 @@ hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.ym
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 workstation/                     wrapper and its installer for your workstation (laptop, desktop)
 packaging/gvisor/PKGBUILD        gVisor package (the AUR ones lack its sidecar binaries)
-install.sh                       set up a host from scratch (Arch Linux)
+install.sh                       set up a host from scratch (Arch Linux, Debian 13, Ubuntu 24.04)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
 tests/                           scenario scripts with a fake docker (run.sh), static checks
@@ -338,25 +382,42 @@ tests/                           scenario scripts with a fake docker (run.sh), s
 CHANGELOG.md                     what changed in each version, and what to do when updating
 ```
 
-## Install from scratch (Arch Linux)
+## Install from scratch
 
 ```zsh
 git clone <this repo> ~/skyard && cd ~/skyard
 sudo SKYARD_ADMIN=alice ./install.sh
 ```
 
-`install.sh` is safe to re-run, and it never overwrites existing configs. It does the following:
+It works on Arch Linux, Debian 13 and Ubuntu 24.04. `install.sh` is safe to re-run, and it never
+overwrites existing configs. It does the following:
 
-- installs missing packages (git, python, docker, docker-compose, nftables, sudo, openssh)
-- builds and installs gVisor from `packaging/gvisor` (`makepkg` runs as the user who called
-  `sudo`) and registers it with Docker; `SKYARD_GVISOR=0` skips it and uses `runc` instead
+- installs missing packages (git, python, Docker 25 or newer with compose, nftables, iptables,
+  sudo, openssh) with pacman or apt
+- installs gVisor and registers it with Docker: on Debian and Ubuntu from gVisor's apt
+  repository (`runsc`, updated with `apt upgrade`), on Arch built from `packaging/gvisor`
+  (`makepkg` runs as the user who called `sudo`); `SKYARD_GVISOR=0` skips it and uses `runc`
 - installs the files to `/opt/skyard` and runs `skyard setup` (directories, the `skyard` git
-  group, `/etc/skyard/skyard.toml`)
+  group, `/etc/skyard/skyard.toml`), with `app_domain` from `SKYARD_APP_DOMAIN`
 - creates `skyard-net`, a bridge `br-skyard` with no traffic between containers
-- enables `skyard-firewall.service` and `skyard-autodeploy.timer`
-- writes `/etc/sudoers.d/skyard` for you and `hermes`
-- creates the `hermes` user
-- installs `host.nft`, but doesn't enable it
+- enables `skyard-firewall.service`, `skyard-autodeploy.timer` and `skyard-approvals.service`
+- writes `/etc/sudoers.d/skyard` for you (and `hermes`)
+- with `SKYARD_HERMES=1`: creates the `hermes` user for the Hermes link
+- with `SKYARD_ROUTER=caddy`: the router (below)
+- installs `host.nft` with your network interface filled in, but doesn't enable it
+
+The router (`SKYARD_ROUTER=caddy`) is Caddy in Docker, in `/var/lib/docker/compose/router`
+(skyard's default `router_dir`), from `caddy/compose.yml` and `caddy/Caddyfile`. Apps' sites
+answer on port 8080 over plain HTTP; TLS comes from one of two places:
+
+- **The router itself** (`SKYARD_TLS_EMAIL=you@example.com`): it listens on 80 and 443 too and
+  gets a Let's Encrypt certificate for each app name when it's first asked for (on demand, only
+  for names that have a site). Open 80 and 443 in `host.nft` (the line is there, uncommented
+  for you on a fresh install).
+- **An edge proxy in front** (no `SKYARD_TLS_EMAIL`): it terminates TLS for `*.<app_domain>` and
+  forwards to `<host>:8080`; `SKYARD_EDGE_IP` is its address, so the router trusts its
+  `X-Forwarded-*` headers. For on-demand certificates there, the `ask` URL is
+  `http://<host>:8080/_router/tls-allowed`.
 
 Options are environment variables, listed at the top of the script. Then:
 
@@ -375,7 +436,9 @@ skyard's containers run under gVisor by default (`[agent] runtime = "runsc"` in
 binaries in `/usr/bin/gvisor-bin/`, and without them no container starts. So the repo has its own
 package, `gvisor-local`, built from the official release archive with its checksum.
 
-`install.sh` builds and installs it. By hand (remove an AUR gVisor package first):
+On Debian and Ubuntu, `install.sh` uses gVisor's apt repository instead, whose `runsc` package
+works as it is. On Arch, `install.sh` builds and installs it. By hand (remove an AUR gVisor
+package first):
 
 ```zsh
 cd ~/skyard/packaging/gvisor && makepkg -si     # as your user
@@ -403,8 +466,10 @@ it shows `runsc -> runc` until it is redeployed, and `skyard doctor` warns about
 
 `/etc/nftables.d/host.nft` drops everything inbound except:
 - your VPN interface
-- the edge proxy on port 8080
+- the edge proxy on port 8080 (or, uncommented, 80 and 443 for a router that does TLS)
 - Hermes' SSH to the gate
+- SSH from your network, if there's no VPN (`install.sh` uncomments that line when it finds no
+  `tailscale0`)
 
 Adjust the defines at the top (`LAN`, `VPN`, `EDGE`), then enable it:
 
@@ -422,8 +487,9 @@ either layer alone keeps containers off the host.
 
 ### Deploys (router, previews, staging, prod)
 
-1. **Router.** Run Caddy with compose. `caddy/compose.yml` and `caddy/Caddyfile` are a working
-   example: `network_mode: host`, port 8080, with `/srv/skyard/releases` mounted read-only. Create
+1. **Router.** `install.sh` with `SKYARD_ROUTER=caddy` sets it up (above). By hand: run Caddy
+   with compose; `caddy/compose.yml` and `caddy/Caddyfile` are a working example
+   (`network_mode: host`, port 8080, `/srv/skyard/releases` mounted read-only). Create
    `caddy/skyard/` next to the Caddyfile; the CLI writes one file per deployed app there.
 2. **Settings.** In `[deploy]` of `/etc/skyard/skyard.toml`, set `app_domain`, `router_dir` and
    `router_service`.

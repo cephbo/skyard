@@ -1,15 +1,18 @@
-# Router Caddy on the skyard host, e.g. in /var/lib/docker/compose/caddy.
-# In /etc/skyard/skyard.toml: router_dir = "<this directory>", router_service = "caddy".
+# Router Caddy on the skyard host: install.sh (SKYARD_ROUTER=caddy) puts it in
+# /var/lib/docker/compose/router, which is skyard's default router_dir, and the service name
+# "router" is its default router_service. Elsewhere, set both in [deploy] of skyard.toml.
 services:
-  caddy:
+  router:
     image: caddy:2
     restart: unless-stopped
-    network_mode: host          # listens on :8080; reaches apps on 127.0.0.1:20000-29999
+    network_mode: host          # listens on :8080 (and :80/:443 with tls/); reaches apps on 127.0.0.1
+    environment:
+      SKYARD_EDGE_IP: ${SKYARD_EDGE_IP:-127.0.0.1}         # the edge proxy in front, if any (.env)
     volumes:
-      - ./caddy:/etc/caddy:ro                              # Caddyfile, manual/, skyard/
+      - ./caddy:/etc/caddy:ro                              # Caddyfile, manual/, skyard/, tls/
       - /srv/caddy:/srv/caddy:ro                           # your own static sites
       - /srv/skyard/releases:/srv/skyard/releases:ro       # static parts of deployed apps
-      - data:/data
+      - data:/data                                         # certificates
       - config:/config
 
 volumes:

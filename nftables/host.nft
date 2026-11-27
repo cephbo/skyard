@@ -4,7 +4,8 @@
 # Loaded by host-firewall.service. After editing:
 #   nft -c -f /etc/nftables.d/host.nft && systemctl reload host-firewall
 #
-# Adjust the four defines to your machine before enabling host-firewall.service.
+# Adjust the four defines to your machine before enabling host-firewall.service. Without a
+# VPN (Tailscale), uncomment the SSH line below, or you lock yourself out.
 
 define LAN  = "eth0"       # the VM's network interface
 define VPN  = "tailscale0"   # WireGuard / Tailscale interface (your way in)
@@ -25,6 +26,8 @@ table inet host {
 
 		iifname $VPN accept                                  # VPN: everything
 		iifname $LAN ip saddr $EDGE tcp dport 8080 accept    # edge -> router
+#		iifname $LAN tcp dport { 80, 443 } accept            # the router does TLS itself: the internet -> router
+#		iifname $LAN tcp dport 22 accept                     # SSH, if you have no VPN
 		iifname "br-hermes" ip protocol tcp tcp dport 22 accept   # Hermes -> skyard-gate (IPv4)
 		iifname { "br-hermes", "br-skyard", "br-skyard-r" } drop  # nothing else from skyard's networks
 		ip saddr $APPS drop                                  # deployed apps -> host: nothing
