@@ -755,7 +755,7 @@ Each session in `[2]` says what its branch needs: `+3 commits` (bold) and, with 
 `✓ ready` (green), `✗ blocked` (red) or `… reviewing` (yellow); `no commits` and merged ones
 dimmed. Merged sessions are hidden (`a` shows all), except one whose container is still open
 (`merged · open`, at the end). In GitHub mode, a pull request merged on GitHub (also squash or
-rebase) counts as merged once the timer or `skyard sync` sees it. `skyard sessions` has the same
+rebase) counts as merged once the timer or `skyard sync <project>` sees it. `skyard sessions` has the same
 in its MERGE column.
 
 Below that, the command log: actions run in the background, one at a time, with their output,

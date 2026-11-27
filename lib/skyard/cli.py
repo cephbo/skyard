@@ -510,9 +510,10 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_wait)
 
-    s = sub.add_parser("sync", help="export a session's branch now (and publish it to GitHub)")
+    s = sub.add_parser("sync", help="export a session's branch now (and publish it to GitHub); "
+                                     "without a session: fetch main and check every pull request (GitHub mode)")
     s.add_argument("name")
-    s.add_argument("session")
+    s.add_argument("session", nargs="?")
     s.set_defaults(fn=cmd_sync)
 
     s = sub.add_parser("prune", help="remove what is finished: merged sessions, old runs and releases")

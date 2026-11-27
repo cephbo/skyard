@@ -72,3 +72,13 @@ for line in lines[:4]:
     rest = line[g.end(1):] if g else line
     p = A.GRAPH_REST_RE.match(rest)
     print(repr(g.group(1) if g else ""), "|", {k: v for k, v in (p.groupdict() if p else {}).items() if v})
+
+print("--- skyard sync <project>: fetch main, check every pull request")
+A.sync_base = lambda name, cfg, strict=False: print("  (fetched)")
+s4 = sess("four"); commit_in(s4, "four")
+m = A.require_session("app", s4); m["pr"] = {"number": 9, "url": "u"}; A.write_json(f"{A.sess_dir('app', s4)}/meta.json", m)
+h4 = subprocess.run(["git", "-C", A.gitdir("app"), "rev-parse", A.branch_ref(A.gitdir("app"), s4)], capture_output=True, text=True).stdout.strip()
+A.gh_api = lambda token, method, path, body=None: (200, {"merged_at": "x", "head": {"sha": h4}} if path.endswith("/9") else {})
+print(out(A.cmd_sync, ns(name="app", session=None)).strip())
+A.gh_repo = lambda cfg: None
+print(out(A.cmd_sync, ns(name="app", session=None)).strip()[:80])

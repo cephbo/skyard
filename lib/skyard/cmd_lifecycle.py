@@ -267,6 +267,16 @@ def cmd_logs(a):
 def cmd_sync(a):
     require_root()
     require_project(a.name)
+    if not a.session:   # the whole project: what the timer does every few minutes
+        cfg = load_config(a.name)
+        if not gh_repo(cfg):
+            die(f"{a.name} isn't in GitHub mode, so there's nothing to fetch. "
+                f"skyard sync {a.name} <session> exports a session's branch.")
+        sync_base(a.name, cfg, strict=True)
+        merged = gh_check_merged_prs(a.name, cfg)
+        print(f"{a.name}: {cfg['branch']} fetched from GitHub; "
+              + (f"merged there: {', '.join(merged)}" if merged else "no newly merged pull requests"))
+        return
     meta = require_session(a.name, a.session)
     fd = lock_session(a.name, a.session)
     if fd is None:

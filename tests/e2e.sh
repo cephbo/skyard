@@ -97,10 +97,30 @@ approve() {
     head -n -1 <<<"$out"   # the review gate's messages, if there was a review
     id=$(tail -n 1 <<<"$out" | json - 'd["request"]')
     printf '  %sRequest %s waits for your approval.%s\n' "$B" "$id" "$N"
-    read -r -p "  Code from your authenticator (or Enter, then approve on your phone): " code </dev/tty
-    if [ -n "$code" ]; then
-        "$SK" approve "$id" "$code" -w || fail "approving $id with the code"
-    fi
+    # A wrong or reused code asks again, so a typo doesn't end a run that costs money. skyard
+    # counts both as failed attempts and locks approvals after 5, so this stops at 3 and leaves
+    # the rest to the phone.
+    local tries=0
+    while :; do
+        read -r -p "  Code from your authenticator (or Enter, then approve on your phone): " code </dev/tty
+        [ -n "$code" ] || break
+        if "$SK" approve "$id" "$code" -w 2>&1 | tee "$WORK/approve.txt"; then
+            break
+        fi
+        if grep -q "locked" "$WORK/approve.txt"; then
+            fail "approvals are locked; unlock with: sudo skyard otp-unlock"
+        fi
+        tries=$((tries + 1))
+        if [ "$tries" -ge 3 ]; then
+            echo "  That's 3 codes that didn't work; approve on your phone instead (waiting for it)."
+            break
+        fi
+        if grep -q "already used" "$WORK/approve.txt"; then
+            echo "  Codes change every 30 seconds; enter the next one."
+        else
+            echo "  Try again ($((3 - tries)) more here)."
+        fi
+    done
     if "$SK" wait "request:$id" -t 900 --json > "$WORK/req.json"; then ok "request $id approved"
     else cat "$WORK/req.json"; fail "request $id was not approved"; fi
 }
