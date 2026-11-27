@@ -13,7 +13,7 @@
 # --no-prod skips them (staging is rolled back instead). The agent run costs a few cents.
 #
 #   sudo tests/e2e.sh [--model <model>] [--no-prod] [--keep]
-set -euo pipefail
+set -Eeuo pipefail
 
 MODEL="" PROD=1 KEEP=0
 while [ $# -gt 0 ]; do
@@ -30,10 +30,10 @@ SK=/opt/skyard/bin/skyard
 P="e2e-$(date +%m%d%H%M%S)"
 STATE=/var/lib/skyard
 WORK=$(mktemp -d)
-step=0 failed=""
+step=0 failed="" current=""
 B=$'\e[1m' G=$'\e[32m' R=$'\e[31m' N=$'\e[0m'
 
-log() { printf '\n%s[%d] %s%s\n' "$B" "$((step += 1))" "$*" "$N"; }
+log() { current="$*"; printf '\n%s[%d] %s%s\n' "$B" "$((step += 1))" "$*" "$N"; }
 ok() { printf '%s  ok%s %s\n' "$G" "$N" "$*"; }
 fail() { printf '%s  FAILED%s %s\n' "$R" "$N" "$*"; failed="$failed\n  - $*"; return 1; }
 
@@ -46,11 +46,15 @@ cleanup() {
         printf '\nKept %s. Remove it with: sudo skyard rm %s -y\n' "$P" "$P"
     fi
     rm -rf "$WORK"
-    if [ -n "$failed" ]; then printf '\n%sFailed:%s%b\n' "$R" "$N" "$failed"; exit 1; fi
-    [ "$rc" -eq 0 ] && printf '\n%sAll end-to-end steps passed.%s\n' "$G" "$N"
+    if [ -n "$failed" ] || [ "$rc" -ne 0 ]; then
+        printf '\n%sStopped at step %d (%s).%s%b\n' "$R" "$step" "$current" "$N" "$failed"
+        exit 1
+    fi
+    printf '\n%sAll end-to-end steps passed.%s\n' "$G" "$N"
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'printf "%s  FAILED%s line %s: %s\n" "$R" "$N" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 # json <file-or-> <python expression on d>
 json() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1]) if sys.argv[1]!="-" else sys.stdin); print(eval(sys.argv[2]))' "$@"; }
@@ -80,11 +84,17 @@ gated() {
 
 # approve <command...>: runs a skyard command that asks for approval, then waits for it.
 approve() {
-    local out id
+    local out id code
     out=$(gated "$@" --json) || { printf '%s\n' "$out"; fail "skyard $*"; }
+    head -n -1 <<<"$out"   # the review gate's messages, if there was a review
     id=$(tail -n 1 <<<"$out" | json - 'd["request"]')
-    printf '  %sApprove request %s on your phone%s (or: sudo skyard approve %s <code>)\n' "$B" "$id" "$N" "$id"
-    "$SK" wait "request:$id" -t 900 --json | tee "$WORK/req.json" | tail -n 3
+    printf '  %sRequest %s waits for your approval.%s\n' "$B" "$id" "$N"
+    read -r -p "  Code from your authenticator (or Enter, then approve on your phone): " code </dev/tty
+    if [ -n "$code" ]; then
+        "$SK" approve "$id" "$code" -w || fail "approving $id with the code"
+    fi
+    if "$SK" wait "request:$id" -t 900 --json > "$WORK/req.json"; then ok "request $id approved"
+    else cat "$WORK/req.json"; fail "request $id was not approved"; fi
 }
 
 log "host checks"
