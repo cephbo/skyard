@@ -4,6 +4,20 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.35.0 (2026-11-27): what needs merging, and a branch graph
+
+- Pull requests merged on GitHub itself are noticed, also squash and rebase merges (their
+  commits never appear in main, so such sessions stayed "unmerged" with all their commits
+  forever). The timer (and `skyard sync`) asks GitHub about each open session's pull request and
+  marks it merged at the PR's head commit; commits after that stay unmerged work.
+- Sessions say what their branch needs: `+3 commits`, with review on also `✓ ready`,
+  `✗ blocked` or `… reviewing`; `no commits`; `merged · open` for a merged session whose
+  container is still running, listed last. In `skyard ui` coloured (bold, green, red, yellow,
+  dimmed), in `skyard sessions` as the MERGE column (instead of STARTED and AHEAD).
+- `skyard ui`: a Graph tab for projects: main and the session branches as `git log --graph`
+  draws them (the last 200 commits), lines coloured per column, branch names with their
+  session's title.
+
 ## 0.34.1 (2026-11-27)
 
 - `skyard images pin --pull` shows what it's doing: "[2/9] <image>" before each pull, Docker's

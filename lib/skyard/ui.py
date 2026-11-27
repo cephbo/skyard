@@ -11,7 +11,7 @@
 # output in the command log.
 
 UI_PANES = ("projects", "sessions", "runs", "deployments")
-UI_TABS = {"projects": ("Overview",), "sessions": ("Overview", "Diff", "Conversation", "Commits"),
+UI_TABS = {"projects": ("Overview", "Graph"), "sessions": ("Overview", "Diff", "Conversation", "Commits"),
            "runs": ("Log",), "deployments": ("Logs", "Last deploy", "Info")}
 UI_GLOBAL = [("↑ / ↓", "move up / down (scroll in the main view)"),
              ("← / →", "previous / next panel (also leaves the main view)"),
@@ -201,6 +201,42 @@ def ui_actions(ui, pane, r):
     return []
 
 
+GRAPH_LINE_RE = re.compile(r"^([*|/\\_ .\-]*?)(?=[0-9a-f]{7,40} |$)")
+GRAPH_REST_RE = re.compile(r"^(?P<hash>[0-9a-f]{7,40} )(?P<refs>\([^)]*\) )?(?P<subject>.*?)(?P<age> · [^·]*)?$")
+
+
+def branch_graph(name, limit=200):
+    """The project's branches as git draws them: main and the session branches, newest first,
+    each commit with its branch names (sessions with their title), subject and age."""
+    gd = gitdir(name)
+    cfg = load_config(name)
+    base = f"refs/heads/{cfg['branch']}"
+    if git(gd, "rev-parse", "--verify", "-q", base, check=False).returncode != 0:
+        return ["(no base branch yet)"]
+    refs = git(gd, "for-each-ref", "--format=%(refname)", "refs/heads/skyard", "refs/heads/agent",
+               check=False).stdout.split()
+    r = git(gd, "log", "--graph", "--date-order", "--decorate=short", "--decorate-refs=refs/heads/",
+            "--color=never", f"-n{limit}", "--format=%h%d %s · %ar", base, *refs, check=False)
+    if r.returncode != 0:
+        return ["(git log failed)"] + clean_text(r.stderr).splitlines()[:5]
+    titles = {}
+    for ref in refs:
+        s = ref.rsplit("/", 1)[-1]
+        meta = read_json(f"{sess_dir(name, s)}/meta.json") if ID_RE.match(s) else None
+        if meta and meta.get("title"):
+            titles[ref[len("refs/heads/"):]] = clean_text(meta["title"])[:40].replace(")", "]").replace("(", "[")
+    out = []
+    for line in clean_text(r.stdout).splitlines():
+        m = re.search(r" \(([^)]*)\) ", line)
+        if m:
+            names = [f"{n} “{titles[n]}”" if n in titles else n for n in m.group(1).split(", ")]
+            line = line[:m.start()] + " (" + ", ".join(names) + ") " + line[m.end():]
+        out.append(line)
+    if len(out) >= limit:
+        out.append(f"(the last {limit} commits)")
+    return out or ["(no commits)"]
+
+
 class SkyardUI:
     def __init__(self, workstation=None):
         import threading
@@ -294,9 +330,7 @@ class SkyardUI:
             return r
         if pane == "sessions":
             state = {"open": "●", "detached": "◐"}.get(r["state"], " ")
-            ahead = "" if r["ahead"] is None else f"+{r['ahead']}"
-            done = " merged" if r.get("is_merged") else ""
-            return f"{state} {r['session']} {ahead:>4}  {r['title']}{done}"
+            return f"{state} {r['session']} {r.get('merge', ''):<22} {r['title']}"
         if pane == "runs":
             task = run_label(r)
             label = f"#{r['n']}" if r.get("n") else r["run"]
@@ -307,8 +341,12 @@ class SkyardUI:
     def state_attr(self, pane, r):
         import curses
         state = r.get("state") if pane in ("sessions", "deployments") else r.get("status")
-        if pane == "sessions" and r.get("is_merged"):
-            return curses.A_DIM
+        if pane == "sessions":   # what the branch needs: merge it, look at its review, nothing
+            if r.get("is_merged") or not r.get("ahead"):
+                return curses.A_DIM
+            return {"pass": curses.color_pair(2) | curses.A_BOLD, "block": curses.color_pair(3) | curses.A_BOLD,
+                    "failed": curses.color_pair(3) | curses.A_BOLD,
+                    "running": curses.color_pair(4) | curses.A_BOLD}.get(r.get("review"), curses.A_BOLD)
         if state in ("open", "running", "done"):
             return curses.color_pair(2)
         if state in ("failed", "stale", "timeout", "blocked", "stopped", "degraded"):
@@ -333,6 +371,8 @@ class SkyardUI:
         p, r = self.project, self.selected()
         if rid is None or r is None:
             return None, 0
+        if pane == "projects" and tab == "Graph":
+            return (lambda: branch_graph(p)), 10
         if pane == "sessions" and tab == "Diff":
             return ["diff", p, rid], 5
         if pane == "sessions" and tab == "Commits":
@@ -751,6 +791,10 @@ class SkyardUI:
         pos = scroll_position(top, page, len(lines))
         right = f"[ ] tabs · {pos}" if len(tabs) > 1 and len(full) + len(pos) + 20 < w else pos
         self.box(y, x, h, w, full, self.in_main or self.maximised, right)
+        if vk[2] == "Graph":
+            for j, line in enumerate(lines[top:top + page]):
+                self.graph_line(y + 1 + j, x + 2, line, w - 4)
+            return
         diff = vk[2] == "Diff"
         chat = vk[2] in ("Conversation", "Log") and vk[0] in ("sessions", "runs")
         for j, line in enumerate(lines[top:top + page]):
@@ -763,6 +807,33 @@ class SkyardUI:
                         curses.A_DIM if line.startswith(("  ▸", "          ↳", "          │", "  think")) else
                         curses.color_pair(3) if "↳ error" in line or line.startswith("===== errors") else 0)
             self.put(y + 1 + j, x + 2, line, attr, w - 4)
+
+    def graph_line(self, y, x, line, width):
+        """One line of the branch graph: its lines coloured by column, the hash dim, branch
+        names bold (main in green, sessions in cyan)."""
+        import curses
+        m = GRAPH_LINE_RE.match(line)
+        graph, rest = (m.group(1), line[m.end(1):]) if m else ("", line)
+        palette = (curses.color_pair(1), curses.color_pair(2), curses.color_pair(4), curses.A_BOLD)
+        col = 0
+        for i, ch in enumerate(graph):
+            if col >= width:
+                return
+            attr = curses.A_BOLD if ch == "*" else palette[(i // 2) % len(palette)] if ch.strip() else 0
+            self.put(y, x + col, ch, attr)
+            col += 1
+        parts = GRAPH_REST_RE.match(rest)
+        if not parts:
+            self.put(y, x + col, rest, 0, max(0, width - col))
+            return
+        for text, attr in ((parts.group("hash"), curses.A_DIM),
+                           (parts.group("refs") or "", curses.A_BOLD | (curses.color_pair(2) if "main" in (parts.group("refs") or "")
+                                                                        else curses.color_pair(1))),
+                           (parts.group("subject"), 0), (parts.group("age") or "", curses.A_DIM)):
+            if not text or col >= width:
+                continue
+            self.put(y, x + col, text, attr, width - col)
+            col += len(text)
 
     def command_log(self, y, x, h, w):
         import curses

@@ -746,10 +746,17 @@ and `]` switch):
 
 | Selected | Tabs |
 |---|---|
-| Project | Overview |
+| Project | Overview, Graph (main and the session branches as `git log --graph` draws them, with session titles) |
 | Session | Overview (branch, container, commits, last run), Diff, Conversation (pi's, all runs), Commits |
 | Run | Log: pi's conversation in that run (follows the end while it runs) |
 | Deployment | Logs (what it prints, live), Last deploy (its deploy job), Info |
+
+Each session in `[2]` says what its branch needs: `+3 commits` (bold) and, with review on,
+`✓ ready` (green), `✗ blocked` (red) or `… reviewing` (yellow); `no commits` and merged ones
+dimmed. Merged sessions are hidden (`a` shows all), except one whose container is still open
+(`merged · open`, at the end). In GitHub mode, a pull request merged on GitHub (also squash or
+rebase) counts as merged once the timer or `skyard sync` sees it. `skyard sessions` has the same
+in its MERGE column.
 
 Below that, the command log: actions run in the background, one at a time, with their output,
 a spinner while they run and ✓ or ✗ at the end. pi, the editor and shells take over the terminal
