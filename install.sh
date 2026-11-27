@@ -116,7 +116,7 @@ say "Directories and config"
 /opt/skyard/bin/skyard setup | sed 's/^/    /'
 if [ "$GVISOR" != 1 ] && grep -qE '^runtime[[:space:]]*=[[:space:]]*"runsc"' /etc/skyard/skyard.toml; then
   sed -i -E 's|^runtime[[:space:]]*=[[:space:]]*"runsc".*$|runtime = "runc"            # Docker'"'"'s default runtime; "runsc" = gVisor (packaging/gvisor)|' /etc/skyard/skyard.toml
-  note "runtime = \"runc\" in /etc/skyard/skyard.toml (SKYARD_GVISOR=0)"
+  note "[agent] runtime = \"runc\" in /etc/skyard/skyard.toml (SKYARD_GVISOR=0)"
 fi
 
 # --- 4. Network for the coding agents -------------------------------------------------
@@ -221,14 +221,14 @@ image=$(python3 -c '
 import tomllib,sys
 try: c=tomllib.load(open("/etc/skyard/skyard.toml","rb"))
 except Exception: c={}
-print(c.get("image","ghcr.io/hambn/pi-agent:ubuntu-browser"))')
+print(c.get("agent",{}).get("image","ghcr.io/hambn/pi-agent:ubuntu-browser"))')
 docker image inspect "$image" >/dev/null 2>&1 && note "$image present" || docker pull -q "$image"
 
 if [ -n "$ROUTER_DIR" ]; then
   say "Router"
   [ -d "$ROUTER_DIR/caddy" ] || die "$ROUTER_DIR/caddy does not exist"
   install -d -m 755 "$ROUTER_DIR/caddy/skyard"
-  note "$ROUTER_DIR/caddy/skyard ready; set router_dir = \"$ROUTER_DIR\" in /etc/skyard/skyard.toml"
+  note "$ROUTER_DIR/caddy/skyard ready; set router_dir = \"$ROUTER_DIR\" in [deploy] of /etc/skyard/skyard.toml"
 fi
 
 # --- Done ------------------------------------------------------------------------------
@@ -241,7 +241,7 @@ cat <<EOF
 
 Next steps (see README.md for details):
   1. Put the OpenRouter key into /etc/skyard/secrets/openrouter.env (OPENROUTER_API_KEY=..., chmod 600)
-  2. Edit /etc/skyard/skyard.toml: app_domain, router_dir, router_service, [notify]
+  2. Edit /etc/skyard/skyard.toml: [deploy] app_domain, router_dir, router_service; [review] model; [notify.*]
   3. Add a project:  skyard init <name> --from <path or git URL>
   4. Deploys: skyard staging-login, skyard otp-setup, ntfy token in /etc/skyard/secrets/ntfy.env
 EOF

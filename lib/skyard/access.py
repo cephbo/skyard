@@ -182,7 +182,7 @@ def restricted_exists(cfg):
 
 
 def ensure_proxies(cfg, need_egress=False):
-    """Start what agents need to get out: the LLM proxy (unless llm_proxy = false) and, for
+    """Start what agents need to get out: the LLM proxy (unless network.llm_proxy = false) and, for
     allowlist projects, the restricted network and the egress proxy. Returns
     {"llm": {net: ip}, "egress": {net: ip}} of what runs."""
     os.makedirs(STATE, exist_ok=True)
@@ -331,7 +331,7 @@ def agent_access(cfg, name, pi_dir):
     """Environment of an agent container for the model API and the internet."""
     if cfg["llm_proxy"] and cfg["provider"] not in LLM_UPSTREAMS:
         die(f"there is no LLM proxy for provider {cfg['provider']} yet, so agents would get the API key "
-            "itself. If that's what you want, set llm_proxy = false (skyard.toml or project.toml).")
+            "itself. If that's what you want, set llm_proxy = false in [network] (skyard.toml or project.toml).")
     egress = cfg["egress"] == "allowlist"
     px = ensure_proxies(cfg, need_egress=egress)
     net = agent_network(cfg)

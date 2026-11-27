@@ -6,6 +6,7 @@ import argparse
 import base64
 import contextlib
 import datetime as dt
+import difflib
 import fcntl
 import getpass
 import grp
@@ -36,7 +37,7 @@ from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
-VERSION = "0.29.2"
+VERSION = "0.30.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -71,7 +72,7 @@ DEFAULTS = {
     "restricted_network": "skyard-restricted",
     "restricted_subnet": "172.30.1.0/24",
     "review": False,                   # per project: an AI review before merge and prod
-    "review_model": "",                # default: model
+    "review_model": "",                # required for reviews: [review] model
     "dns": ["1.1.1.1", "9.9.9.9"],
     "env_file": f"{ETC}/secrets/openrouter.env",
     "provider": "openrouter",
@@ -94,6 +95,7 @@ DEFAULTS = {
     "git_name": "skyard",
     "git_email": "skyard@localhost",
     "branch": "main",
+    "upstream": "",                    # per project: where the repo was imported from
     "github_env": f"{ETC}/secrets/github.env",
     # deploys
     "app_domain": "",
@@ -119,6 +121,8 @@ DEFAULTS = {
     "approval_ntfy_env": f"{ETC}/secrets/ntfy.env",
     "approval_minutes": 15,
     "backup_keep": 5,
+    "test_prod": True,                 # tests/e2e.sh: the prod steps
+    "test_block_test": True,           # tests/e2e.sh: the reviewer must block a planted bad change
     "env_inherit": False,             # staging/previews use prod.env, with staging.env overrides
     "runtimes": {
         "python3.12": {"build": "python:3.12-slim", "run": "python:3.12-slim"},
@@ -129,60 +133,98 @@ DEFAULTS = {
     },
 }
 
-GLOBAL_TEMPLATE = """\
-# Global settings for the skyard CLI. Projects can override any key
-# in /etc/skyard/projects/<name>/project.toml.
+GLOBAL_TEMPLATE = '''\
+# Global settings for the skyard CLI, in sections. A project's project.toml
+# (/etc/skyard/projects/<name>/project.toml) uses the same sections and overrides
+# single keys; sections marked "global only" can't be set there. Unknown keys are
+# errors. `skyard config <project>` shows what a project ends up with.
 
-image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
-runtime = "runsc"           # gVisor (packaging/gvisor); "runc" = Docker's default runtime
-network = "skyard-net"
-dns = ["1.1.1.1", "9.9.9.9"]
-env_file = "/etc/skyard/secrets/openrouter.env"
-
-provider = "openrouter"
+[agent]                      # the coding agent (pi) and its container
 model = "deepseek/deepseek-v4.1-flash-1017"
-# llm_proxy = true         # agents reach the model through a proxy that holds the key; they never see it
-
-# Guards, usually set per project (skyard config <p> set ...):
-# egress = "open"            # "allowlist": agents reach only package registries, GitHub and egress_allow
-# egress_allow = ""          # extra domains, e.g. "api.stripe.com, .example.org"
-# review = false             # true: an AI review must pass before merge and prod (--skip-review: code)
-# review_model = ""          # default: model
-
-timeout_minutes = 60        # headless runs only
+provider = "openrouter"
+image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
+runtime = "runsc"            # gVisor (packaging/gvisor); "runc" = Docker's default runtime
+timeout_minutes = 60         # headless runs only
 memory = "4g"
 cpus = "2"
 pids_limit = 512
 shm_size = "1g"
 
-# Identity for merge and revert commits made by the CLI
-git_name = "skyard"
-git_email = "skyard@localhost"
+[review]                     # an AI review must pass before merge and prod (--skip-review: code)
+model = "z-ai/glm-5.3-flash" # required; ideally another model family than [agent] model
+# enabled = false            # usually per project: skyard config <p> set review.enabled true
 
-# GitHub token for projects with a [github] section (never mounted into containers)
-github_env = "/etc/skyard/secrets/github.env"
+[egress]                     # usually per project
+# mode = "open"              # "allowlist": agents reach only package registries, GitHub and allow
+# allow = []                 # extra domains, e.g. ["api.stripe.com", ".example.org"]
 
-# Interactive sessions run in a session container. Its dev server listens on $PORT
-# (dev_port) and is published on 127.0.0.1 with a port from dev_port_range, which the
-# workstation wrapper forwards; `skyard share` also opens it to the VPN.
-# dev_port = 3000
-# dev_port_range = [30000, 30999]
+[sessions]                   # interactive session containers, their dev server and editor
+# dev_port = 3000            # the dev server listens on $PORT in the container
+# dev_port_range = [30000, 30999]   # host ports for it (127.0.0.1), forwarded by the workstation
 # dev_command = ""           # per project: started by --dev-server, listens on 0.0.0.0:$PORT
-# detached_timeout_minutes = 1440   # left in tmux (Ctrl-s d) and nobody back: stop it (0: never)
-# share_address = ""         # empty: from `tailscale status`
-# share_host = ""            # empty: the MagicDNS name
-# editor_tmux = true         # skyard edit/shell start in tmux; false: never (or --no-tmux once)
-# editor_git_name = ""       # author of commits you make there; empty: from your ~/.gitconfig
-# editor_git_email = ""
+# detached_timeout_minutes = 1440   # left in tmux (ctrl+s d) and nobody back: stop it (0: never)
+# tmux = true                # edit/shell/pi in tmux; false: never (or --no-tmux once)
+# git_name = ""              # author of commits you make there; empty: from your ~/.gitconfig
+# git_email = ""
 
-# Deploys: apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
-# (a project's own `domain` in its project.toml moves only prod there: skyard config <p> set domain)
-# app_domain = "app.example.com"
-# router_dir = "/var/lib/docker/compose/router"
+[share]                      # skyard share: open a dev server to the VPN (global only)
+# interface = "tailscale0"   # must match sbin/firewall
+# address = ""               # empty: from `tailscale status`
+# host = ""                  # host name in shared URLs; empty: the MagicDNS name
+
+[git]                        # commits the CLI makes (merges, reverts)
+name = "skyard"
+email = "skyard@localhost"
+# branch = "main"            # usually set per project by skyard init
+
+[deploy]                     # apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
+# app_domain = "app.example.com"            # global only
+# router_dir = "/var/lib/docker/compose/router"   # global only
+# router_service = "router"                 # global only
+# port_range = [20000, 29999]               # global only
+# domain = ""                # project.toml only: prod at its own domain (skyard config <p> set deploy.domain)
 # max_previews = 3
-# auto_preview = true          # deploy a preview when a session gets new commits (after a run, or when its container stops)
-# auto_staging = true          # deploy staging when main changes
-# [runtimes."python3.12"]      # runtimes deploy.toml may choose (defaults built in)
+# auto_preview = true        # deploy a preview when a session gets new commits
+# auto_staging = true        # deploy staging when main changes
+# build_timeout_minutes = 20
+# health_timeout_seconds = 90
+# env_inherit = false        # staging/previews use prod.env, with staging.env overrides
+# backup_keep = 5            # prod data backups kept per project
+# public_build_prefixes = ["VITE_", "NEXT_PUBLIC_", "PUBLIC_", "REACT_APP_"]
+
+[apps]                       # limits of deployed app containers
+# memory = "1g"
+# cpus = "1"
+# pids_limit = 256
+
+[approvals]                  # prod deploys and host commands wait for a code (global only)
+# ntfy_url = "http://127.0.0.1:7884"
+# ntfy_topic = "skyard-approvals"
+# minutes = 15               # a request expires after this
+
+[secrets]                    # every secret file skyard reads (global only)
+llm = "/etc/skyard/secrets/openrouter.env"     # the model API key (OPENROUTER_API_KEY)
+github = "/etc/skyard/secrets/github.env"      # for projects with a [github] section
+# ntfy = "/etc/skyard/secrets/ntfy.env"
+# totp = "/etc/skyard/secrets/totp.json"
+# staging_auth = "/etc/skyard/secrets/staging-auth"
+
+[network]                    # Docker networks and the proxies (global only, except llm_proxy)
+# agents = "skyard-net"
+# restricted = "skyard-restricted"          # agents of egress allowlist projects
+# restricted_subnet = "172.30.1.0/24"
+# apps_subnet_pool = "10.234.0.0/16"
+dns = ["1.1.1.1", "9.9.9.9"]                # resolvers for agent containers
+# llm_proxy = true           # agents reach the model through a proxy that holds the key
+# llm_proxy_image = "caddy:2-alpine"
+# egress_proxy_image = "python:3.13-alpine"
+
+[test]                       # tests/e2e.sh (global only)
+# prod = true                # the prod steps, approved with your authenticator code (--no-prod)
+# block_test = true          # plant an obviously bad change; the reviewer must block it (--no-block-test)
+
+# Runtimes deploy.toml may choose (defaults built in):
+# [runtimes."python3.12"]
 # build = "python:3.12-slim"
 # run = "python:3.12-slim"
 
@@ -192,31 +234,255 @@ github_env = "/etc/skyard/secrets/github.env"
 # url = "http://127.0.0.1:8644/webhooks/skyard-runs"
 # secret_file = "/etc/skyard/secrets/hermes-runs.secret"
 #
-# [notify.deploys]             # optional: without it, deploy events go to the runs route
+# [notify.deploys]           # optional: without it, deploy events go to the runs route
 # url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
 # secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
 #
-# [notify.approvals]           # optional: approval results (fields: title, status, request, message)
+# [notify.approvals]         # optional: approval results (fields: title, status, request, message)
 # url = "http://127.0.0.1:8644/webhooks/skyard-approvals"
 # secret_file = "/etc/skyard/secrets/hermes-approvals.secret"
-"""
+'''
 
-PROJECT_TEMPLATE = """\
-# Project "{name}". Any key from /etc/skyard/skyard.toml can be overridden here.
+PROJECT_TEMPLATE = '''\
+# Project "{name}". Same sections as /etc/skyard/skyard.toml; set here what differs.
+# Change keys with: skyard config {name} set <section.key> <value>
 
+[git]
 branch = {branch}
-upstream = {upstream}       # where the repo was imported from (informational)
+upstream = {upstream}        # where the repo was imported from (informational)
 
+# [agent]
 # model = "deepseek/deepseek-v4.1-flash-1017"
 # timeout_minutes = 60
-# memory = "4g"
-# cpus = "2"
-# runtime = "runc"          # if a toolchain doesn't work under gVisor
+# runtime = "runc"           # if a toolchain doesn't work under gVisor
+
+# [review]
+# enabled = true
 
 # GitHub mode: main lives on GitHub, agent branches become pull requests.
 {github}
 # merge_method = "merge"     # in [github]: or "squash", "rebase" (pull requests on GitHub)
-"""
+'''
+
+# --- Config layout: sections in skyard.toml and project.toml -----------------------------
+# The files are in sections ([agent] model = ...); the code reads flat internal names
+# (cfg["model"]). CONFIG_SCHEMA maps one to the other. Unknown keys are errors.
+CONFIG_SCHEMA = {
+    "agent": {"model": "model", "provider": "provider", "image": "image", "runtime": "runtime",
+              "timeout_minutes": "timeout_minutes", "memory": "memory", "cpus": "cpus",
+              "pids_limit": "pids_limit", "shm_size": "shm_size"},
+    "review": {"enabled": "review", "model": "review_model"},
+    "egress": {"mode": "egress", "allow": "egress_allow"},
+    "sessions": {"dev_port": "dev_port", "dev_port_range": "dev_port_range", "dev_command": "dev_command",
+                 "detached_timeout_minutes": "detached_timeout_minutes", "tmux": "editor_tmux",
+                 "git_name": "editor_git_name", "git_email": "editor_git_email"},
+    "share": {"interface": "share_interface", "address": "share_address", "host": "share_host"},
+    "git": {"name": "git_name", "email": "git_email", "branch": "branch", "upstream": "upstream"},
+    "deploy": {"app_domain": "app_domain", "domain": "domain", "router_dir": "router_dir",
+               "router_service": "router_service", "port_range": "port_range", "max_previews": "max_previews",
+               "auto_preview": "auto_preview", "auto_staging": "auto_staging",
+               "build_timeout_minutes": "build_timeout_minutes", "health_timeout_seconds": "health_timeout_seconds",
+               "env_inherit": "env_inherit", "backup_keep": "backup_keep",
+               "public_build_prefixes": "public_build_prefixes"},
+    "apps": {"memory": "app_memory", "cpus": "app_cpus", "pids_limit": "app_pids_limit"},
+    "approvals": {"ntfy_url": "approval_ntfy_url", "ntfy_topic": "approval_ntfy_topic",
+                  "minutes": "approval_minutes"},
+    "secrets": {"llm": "env_file", "github": "github_env", "ntfy": "approval_ntfy_env", "totp": "totp_file",
+                "staging_auth": "staging_auth_file"},
+    "network": {"agents": "network", "restricted": "restricted_network", "restricted_subnet": "restricted_subnet",
+                "apps_subnet_pool": "deploy_subnet_pool", "dns": "dns", "llm_proxy": "llm_proxy",
+                "llm_proxy_image": "proxy_image", "egress_proxy_image": "egress_proxy_image"},
+    "test": {"prod": "test_prod", "block_test": "test_block_test"},
+}
+CONFIG_TABLES = ("notify", "runtimes", "github")   # free-form tables, read as they are
+CONFIG_KEY = {internal: f"{sec}.{key}" for sec, keys in CONFIG_SCHEMA.items() for key, internal in keys.items()}
+GLOBAL_ONLY = ({f"{s}.{k}" for s in ("share", "approvals", "secrets", "test") for k in CONFIG_SCHEMA[s]}
+               | {f"network.{k}" for k in CONFIG_SCHEMA["network"] if k != "llm_proxy"}
+               | {"deploy.app_domain", "deploy.router_dir", "deploy.router_service", "deploy.port_range"})
+PROJECT_ONLY = {"deploy.domain", "git.upstream"}
+
+
+def _flat_key(key, value):
+    """A key of the old flat layout? (review and egress were keys, now they're sections.)"""
+    if key in CONFIG_TABLES:
+        return False
+    if key in CONFIG_SCHEMA:
+        return not isinstance(value, dict)
+    return key in DEFAULTS or not isinstance(value, dict)
+
+
+def config_flatten(data, path, is_global):
+    """A parsed config file in sections -> {internal name: value}. Dies on unknown keys,
+    keys in the wrong file, values of the wrong type, and the old flat layout."""
+    out = {}
+    known = sorted(CONFIG_KEY.values())
+    for sec, val in data.items():
+        if sec in CONFIG_TABLES:
+            if not isinstance(val, dict):
+                die(f"{path}: {sec} is a table ([{sec}] ...)")
+            out[sec] = val
+            continue
+        if _flat_key(sec, val):
+            die(f"{path}: `{sec}` is from the flat layout of skyard 0.29 and earlier. Convert the file: "
+                f"sudo /opt/skyard/bin/skyard setup (see CHANGELOG.md, 0.30)")
+        if sec not in CONFIG_SCHEMA:
+            if not isinstance(val, dict):
+                die(f"{path}: `{sec}` is from the flat layout of skyard 0.29 and earlier. Convert the file: "
+                    f"sudo /opt/skyard/bin/skyard setup (see CHANGELOG.md, 0.30)")
+            near = difflib.get_close_matches(sec, list(CONFIG_SCHEMA) + list(CONFIG_TABLES), 1)
+            die(f"{path}: unknown section [{sec}]" + (f" (did you mean [{near[0]}]?)" if near else ""))
+        if not isinstance(val, dict):
+            die(f"{path}: {sec} is a section ([{sec}] ...)")
+        for key, v in val.items():
+            name = f"{sec}.{key}"
+            if key not in CONFIG_SCHEMA[sec]:
+                near = difflib.get_close_matches(name, known, 1)
+                die(f"{path}: unknown key {name}" + (f" (did you mean {near[0]}?)" if near else ""))
+            if is_global and name in PROJECT_ONLY:
+                die(f"{path}: {name} is set per project (project.toml), not in skyard.toml")
+            if not is_global and name in GLOBAL_ONLY:
+                die(f"{path}: {name} can only be set in skyard.toml")
+            internal = CONFIG_SCHEMA[sec][key]
+            if internal == "egress_allow":
+                if not (isinstance(v, list) and all(isinstance(d, str) for d in v)):
+                    die(f'{path}: {name} is a list of domains, e.g. ["api.stripe.com", ".example.org"]')
+                v = ", ".join(d.strip().lower() for d in v if d.strip())
+            else:
+                want = type(DEFAULTS[internal])
+                if want is bool and not isinstance(v, bool) or want is int and (isinstance(v, bool) or not isinstance(v, int)) \
+                        or want in (str, list) and not isinstance(v, want):
+                    die(f"{path}: {name} is {CONFIG_TYPE_NAMES[want]}, not {json.dumps(v)}")
+            out[internal] = v
+    return out
+
+
+CONFIG_TYPE_NAMES = {bool: "true or false", int: "a whole number", str: "a string (in quotes)", list: "a list"}
+
+
+def toml_value(value):
+    """A value as TOML (strings, numbers, booleans and lists of them)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    return json.dumps(value)   # a JSON string is a valid TOML basic string
+
+
+def _with_comment(new, line):
+    """new, followed by the trailing comment of line (a `key = value  # comment` line, also a
+    commented-out one) in the column it had. Finds where the old value really ends."""
+    rest = line.split("=", 1)[1]
+    for m in re.finditer(r"\s+#", rest):
+        try:
+            tomllib.loads("v = " + rest[:m.start()])
+        except tomllib.TOMLDecodeError:
+            continue
+        comment = rest[m.start():].lstrip()
+        col = len(line) - len(comment)
+        return (new.ljust(col) if len(new) < col else new + "  ") + comment
+    return new
+
+
+def toml_set(text, section, key, value):
+    """Set (value) or remove (None) key in [section] of a TOML text, keeping comments and
+    everything else. A commented-out `# key = ...` line in the section is replaced; a missing
+    section is added at the end. section is written as in its header (e.g. 'notify.runs')."""
+    lines = text.splitlines()
+    header = re.compile(r"^\s*\[\s*" + re.escape(section) + r"\s*\]\s*(#.*)?$")
+    any_header = re.compile(r"^\s*\[")
+    start = next((i for i, line in enumerate(lines) if header.match(line)), None)
+    new = None if value is None else f"{key} = {toml_value(value)}"
+    if start is None and new is not None:   # a commented-out header (as in the templates): use it
+        commented_header = re.compile(r"^\s*#\s*(\[\s*" + re.escape(section) + r"\s*\].*)$")
+        start = next((i for i, line in enumerate(lines) if commented_header.match(line)), None)
+        if start is not None:
+            lines[start] = commented_header.match(lines[start]).group(1)
+    if start is None:
+        if new is not None:
+            while lines and not lines[-1].strip():
+                lines.pop()
+            lines += ["", f"[{section}]", new]
+        return "\n".join(lines) + "\n"
+    end = next((i for i in range(start + 1, len(lines)) if any_header.match(lines[i])), len(lines))
+    active = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    commented = re.compile(rf"^\s*#\s*{re.escape(key)}\s*=")
+    idx = next((i for i in range(start + 1, end) if active.match(lines[i])), None)
+    if idx is not None:
+        if new is None:
+            del lines[idx]
+        else:
+            lines[idx] = _with_comment(new, lines[idx])
+    elif new is not None:
+        idx = next((i for i in range(start + 1, end) if commented.match(lines[i])), None)
+        if idx is not None:
+            lines[idx] = _with_comment(new, lines[idx])
+        else:
+            last = end
+            while last > start + 1 and not lines[last - 1].strip():
+                last -= 1
+            lines.insert(last, new)
+    return "\n".join(lines) + "\n"
+
+
+def write_config_file(path, text, mode=0o600):
+    """Write a config file in one step, after checking that it parses and passes the schema."""
+    try:
+        config_flatten(tomllib.loads(text), path, path == GLOBAL_CONFIG)
+    except tomllib.TOMLDecodeError as e:
+        die(f"refusing to write an invalid {path}: {e}")
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def migrate_config_file(path, is_global):
+    """Convert a config file of the flat layout (0.29 and earlier) into sections. Returns a
+    list of notes (empty if the file was in the new layout already). Keeps a backup."""
+    if not os.path.exists(path):
+        return []
+    with open(path, "rb") as f:
+        data = tomllib.load(f)
+    flat = {k: v for k, v in data.items() if _flat_key(k, v)}
+    if not flat:
+        return []
+    rename = {"approval_ntfy_url": "approvals.ntfy_url"}   # all others: CONFIG_KEY
+    if is_global:
+        text = GLOBAL_TEMPLATE
+    else:
+        text = PROJECT_TEMPLATE.format(name=os.path.basename(os.path.dirname(path)), branch='"main"',
+                                       upstream='""', github='# [github]\n# repo = "owner/name"')
+    notes, dropped = [], []
+    for k, v in flat.items():
+        name = rename.get(k) or CONFIG_KEY.get(k)
+        if not name or (is_global and name in PROJECT_ONLY) or (not is_global and name in GLOBAL_ONLY):
+            dropped.append(f"{k} = {toml_value(v)}")
+            continue
+        if k == "egress_allow" and isinstance(v, str):
+            v = [d.strip().lower() for d in re.split(r"[,\s]+", v) if d.strip()]
+        sec, key = name.split(".")
+        text = toml_set(text, sec, key, v)
+        notes.append(f"{k} -> {name}")
+    for k, v in data.items():
+        if k in flat:
+            continue
+        for sub, val in (v.items() if k in ("notify", "runtimes") and all(isinstance(x, dict) for x in v.values())
+                         else [(None, v)]):
+            sect = k if sub is None else f"{k}.{sub}" if re.fullmatch(r"[A-Za-z0-9_-]+", sub) else f'{k}."{sub}"'
+            for kk, vv in val.items():
+                text = toml_set(text, sect, kk, vv)
+    if dropped:
+        text += "\n# Not converted (unknown, or not allowed in this file):\n" + "".join(f"# {d}\n" for d in dropped)
+        notes.append("not converted (left as comments): " + ", ".join(d.split(" =")[0] for d in dropped))
+    backup = f"{path}.0.29.bak"
+    if not os.path.exists(backup):
+        shutil.copy2(path, backup)
+    write_config_file(path, text, mode=stat.S_IMODE(os.stat(path).st_mode))
+    return [f"{path}: converted to sections (backup: {backup})"] + [f"  {n}" for n in notes]
+
 
 AGENTS_MD_TEMPLATE = """\
 # House rules
@@ -438,12 +704,14 @@ def load_config(name=None):
     cfg["runtimes"] = dict(DEFAULTS["runtimes"])
     for path in [GLOBAL_CONFIG] + ([f"{proj_etc(name)}/project.toml"] if name else []):
         if os.path.exists(path):
-            with open(path, "rb") as f:
-                data = tomllib.load(f)
-            runtimes = data.pop("runtimes", None)
-            if path == GLOBAL_CONFIG:
-                data.pop("domain", None)   # a project's own domain, only in its project.toml
-            cfg.update(data)
+            try:
+                with open(path, "rb") as f:
+                    data = tomllib.load(f)
+            except tomllib.TOMLDecodeError as e:
+                die(f"{path}: {e}")
+            flat = config_flatten(data, path, path == GLOBAL_CONFIG)
+            runtimes = flat.pop("runtimes", None)
+            cfg.update(flat)
             if runtimes:
                 cfg["runtimes"].update(runtimes)
     if not BRANCH_RE.match(str(cfg["branch"])):

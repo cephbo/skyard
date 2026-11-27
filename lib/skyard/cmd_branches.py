@@ -230,7 +230,7 @@ def adopt_dev_command(name, output):
         return None
     try:
         with open(f"{proj_etc(name)}/project.toml", "rb") as f:
-            current = tomllib.load(f).get("dev_command")
+            current = (tomllib.load(f).get("sessions") or {}).get("dev_command")
     except (OSError, tomllib.TOMLDecodeError):
         return None
     state = f"{STATE}/{name}/dev-command.json"
@@ -238,7 +238,7 @@ def adopt_dev_command(name, output):
     if current and current != previous:
         audit("dev_command_kept", project=name, suggested=cmd)
         return None   # the owner's own value wins
-    set_project_key(name, "dev_command", cmd)
+    set_project_key(name, "sessions.dev_command", cmd)
     write_json(state, {"value": cmd, "set": now()})
     audit("dev_command_set", project=name, command=cmd)
     return cmd

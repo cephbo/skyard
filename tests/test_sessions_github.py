@@ -5,7 +5,7 @@ sh("git init -q -b main && git config user.name t && git config user.email t@t &
 sh(f"git clone -q --bare {src} {FAKE}")
 A.gh_url = lambda repo: FAKE
 open(f"{R}/etc/secrets/github.env","w").write("GITHUB_TOKEN=ghp_test\n")
-with open(A.GLOBAL_CONFIG,"w") as f: f.write(f'github_env = "{R}/etc/secrets/github.env"\n')
+conf({"secrets.github": f"{R}/etc/secrets/github.env"})
 PRS={}; COMMENTS=[]; CALLS=[]
 G=lambda *a: sh("git --git-dir="+FAKE+" "+" ".join(a)).strip()
 def fake_api(token, method, path, body=None):

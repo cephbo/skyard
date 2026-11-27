@@ -25,15 +25,15 @@ env = lambda *args, yes=False: A.cmd_env(ns(name="site", args=list(args), yes=ye
 
 print("--- config set/unset")
 pt = f"{A.PROJECTS_ETC}/site/project.toml"
-A.cmd_config(ns(name="site", action="set", key="env_inherit", value="on", json=False))
-A.cmd_config(ns(name="site", action="set", key="model", value="openai/gpt-x", json=False))
-A.cmd_config(ns(name="site", action="set", key="timeout_minutes", value="90", json=False))
-for bad in (("memory", "lots"), ("nonsense", "1"), ("auto_preview", "maybe")):
+A.cmd_config(ns(name="site", action="set", key="deploy.env_inherit", value="on", json=False))
+A.cmd_config(ns(name="site", action="set", key="agent.model", value="openai/gpt-x", json=False))
+A.cmd_config(ns(name="site", action="set", key="agent.timeout_minutes", value="90", json=False))
+for bad in (("agent.memory", "lots"), ("nonsense", "1"), ("deploy.auto_preview", "maybe")):
     try:
         A.cmd_config(ns(name="site", action="set", key=bad[0], value=bad[1], json=False))
     except SystemExit as e:
         print(f"  {bad[0]}={bad[1]} refused")
-A.cmd_config(ns(name="site", action="unset", key="model", value=None, json=False))
+A.cmd_config(ns(name="site", action="unset", key="agent.model", value=None, json=False))
 print(open(pt).read())
 
 print("--- inherit")

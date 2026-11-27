@@ -193,7 +193,9 @@ but only the user can approve them.
   - `undeploy <project> staging|prod` (takes it offline; previews you can
     undeploy directly)
   - `redeploy <project> <target>` (restart, e.g. after the user changed variables)
-  - `config <project> set <key> <value>` or `config <project> unset <key>`
+  - `config <project> set <section.key> <value>` or `config <project> unset <section.key>`,
+    e.g. `review.enabled true`, `agent.model <id>`, `egress.mode allowlist`
+    (`skyard config <project>` lists the settings in sections)
   - `env <project> inherit on|off`, or `env <project> copy prod staging`
   - `rename <project> <new-name>`
 

@@ -67,6 +67,17 @@ def clone_bare(src, dest):
     return src
 
 
+def migrate_configs():
+    """skyard.toml and every project.toml from the flat layout (0.29 and earlier) into
+    sections. Safe to run again: files in the new layout are left alone."""
+    notes = migrate_config_file(GLOBAL_CONFIG, True)
+    for name in sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []:
+        notes += migrate_config_file(f"{proj_etc(name)}/project.toml", False)
+    if notes:
+        audit("config_migrate", files=len([n for n in notes if not n.startswith(" ")]))
+    return notes
+
+
 def cmd_setup(a):
     """Create the directory layout, the git group and the global config (idempotent)."""
     require_root()
@@ -85,6 +96,8 @@ def cmd_setup(a):
             f.write(GLOBAL_TEMPLATE)
         os.chmod(GLOBAL_CONFIG, 0o600)
         print(f"Created {GLOBAL_CONFIG}")
+    for line in migrate_configs():
+        print(line, file=sys.stderr)
     if not os.path.exists(AUDIT_LOG):
         audit("setup", version=VERSION)
     cfg = load_config()

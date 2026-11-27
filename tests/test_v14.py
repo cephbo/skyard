@@ -24,7 +24,7 @@ print("--- apps: runs with the configured runtime")
 A.cmd_deployments(ns(name=None, json=False))
 
 print("--- project falls back to runc: the app still runs with runsc until it is redeployed")
-open(f"{A.proj_etc('app')}/project.toml", "a").write('\nruntime = "runc"\n')
+conf({"agent.runtime": "runc"}, f"{A.proj_etc('app')}/project.toml")
 print("configured now:", A.load_config("app")["runtime"])
 A.cmd_deployments(ns(name=None, json=False))
 print("outdated:", [(st["instance"], actual, conf) for st, actual, conf in A.app_runtimes(A.all_instances()) if A.runtime_outdated(actual, conf)])

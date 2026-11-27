@@ -4,6 +4,31 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.30.0 (2026-11-27): config in sections
+
+- **Breaking:** `skyard.toml` and `project.toml` are in sections: `[agent]`, `[review]`,
+  `[egress]`, `[sessions]`, `[share]`, `[git]`, `[deploy]`, `[apps]`, `[approvals]`, `[secrets]`,
+  `[network]`, `[test]` (README, "Configuration"). `update.sh` converts your files (through
+  `skyard setup`, migration 0006) and keeps a backup next to each (`*.0.29.bak`). Settings you
+  never changed come from the new commented template.
+- **Breaking:** `skyard config <p> set|unset` takes `section.key`: `review.enabled`,
+  `review.model`, `agent.model`, `egress.mode`, `egress.allow` (a list now), `deploy.domain`,
+  `sessions.dev_command`, … An old name says what it's called now. Hermes' skill knows.
+- **Breaking:** the reviewer needs its own model, `[review] model`: with reviews on and no model,
+  the gate refuses instead of quietly using the agent's model. The template sets
+  `z-ai/glm-5.3-flash` (another model family than the agent's DeepSeek). `skyard doctor` shows
+  both models and warns when they are the same.
+- Unknown sections and keys, values of the wrong type, and global-only keys in a project
+  (`[secrets]`, `[network]`, `[approvals]`, `[share]`, `[test]`, `app_domain`, …) are errors with
+  a "did you mean" instead of being ignored. A project can no longer point at other secret files.
+- `skyard config <p>` lists the settings in sections (`--json` too); `set` keeps comments.
+- `[test]` in `skyard.toml`: what `tests/e2e.sh` runs by default (`prod`, `block_test`). The test
+  uses your `[agent]` and `[review]` models (`--model`, `--review-model` override them), and a new
+  step plants an obviously bad change (an API key, SQL built from input) that the reviewer must
+  block. It also checked headless runs for status "ok" instead of "done".
+- `update.sh` restarts the firewall, then runs `skyard setup`, then the other units, so they read
+  converted files.
+
 ## 0.29.2 (2026-11-27)
 
 - The proxies' firewall exceptions (SKYARD-ALLOW) are no longer flushed and refilled every time
