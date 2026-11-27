@@ -55,9 +55,10 @@ print("extra domains:", cfgset("egress.allow", "api.stripe.com, .example.org"))
 print("on:", cfgset("egress.mode", "allowlist"))
 nets = json.load(open(STATE_FILE))["networks"]
 print("restricted network:", "skyard-restricted" in nets, nets.get("skyard-restricted"))
-print("LLM proxy also on it:", cont(A.LLM_PROXY).get("connected"))
+print("LLM proxy also on it, from the start (gVisor doesn't see networks connected later):",
+      argval(cont(A.LLM_PROXY)["args"], "--network"), "| connected later:", cont(A.LLM_PROXY).get("connected"))
 e = cont(A.EGRESS_PROXY)
-print("egress proxy:", argval(e["args"], "--network"), e.get("connected"), "| no key:", "--env-file" not in e["args"])
+print("egress proxy:", argval(e["args"], "--network"), "| connected later:", e.get("connected"), "| no key:", "--env-file" not in e["args"])
 print("firewall exceptions:", RULES[-1])
 allow = json.load(open(f"{A.STATE}/egress/allow/allow.json"))
 entry = list(allow.values())[0]

@@ -6,6 +6,20 @@ STATE = os.environ["FAKE_DOCKER_STATE"]
 LOG = os.environ.get("FAKE_DOCKER_LOG")
 
 
+
+def run_networks(a):
+    """[(network, ip)] of a docker run: --network NET --ip IP, or --network name=NET,ip=IP (repeatable)."""
+    out = []
+    for i, x in enumerate(a):
+        if x == "--network" and i + 1 < len(a):
+            v = a[i + 1]
+            if v.startswith("name="):
+                kv = dict(p.split("=", 1) for p in v.split(","))
+                out.append((kv["name"], kv.get("ip")))
+            else:
+                out.append((v, a[a.index("--ip") + 1] if "--ip" in a else None))
+    return out
+
 def load():
     try:
         return json.load(open(STATE))
@@ -142,7 +156,7 @@ if cmd == "inspect" and "-f" in args and "NetworkSettings.Networks" in args[args
     if not c:
         sys.exit(1)
     a = c["args"]
-    nets = ([a[a.index("--network") + 1]] if "--network" in a else []) + c.get("connected", [])
+    nets = [n for n, _ in run_networks(a)] + c.get("connected", [])
     print("true" if c["state"] == "running" else "false", *nets)
     sys.exit(0)
 
@@ -227,8 +241,9 @@ if cmd == "network":
             conts = {}
             for c in s["containers"].values():
                 a = c["args"]
-                if "--network" in a and a[a.index("--network") + 1] == net and "--ip" in a:
-                    conts[c["name"]] = {"IPv4Address": a[a.index("--ip") + 1] + "/24"}
+                for n, ip in run_networks(a):
+                    if n == net and ip:
+                        conts[c["name"]] = {"IPv4Address": ip + "/24"}
             print(f"{subnet} |{json.dumps(conts)}")
             sys.exit(0)
         if "--format" in args:
