@@ -255,8 +255,9 @@ can be misled, and limits what that can cost:
   into `skyard.toml` (`tag@sha256:…`), so a tag that moves (or is taken over) changes nothing
   until you decide. `skyard images pin --pull` fetches the newest image of each tag and pins
   those: the way to update. `skyard doctor` warns about unpinned images.
-- **Merges over Hermes need an approval code.** The gate no longer runs `merge`; Hermes asks with
-  `skyard request merge <p> <session>`, which you approve like a prod deploy.
+- **Merges and reverts over Hermes need an approval code.** Both write the base branch, so the
+  gate runs neither; Hermes asks with `skyard request merge <p> <session>` or
+  `skyard request revert <p> <commit>`, which you approve like a prod deploy.
 
 ## Configuration
 
@@ -401,6 +402,11 @@ nft -c -f /etc/nftables.d/host.nft && systemctl enable --now host-firewall
 
 Keep a console (libvirt or IPMI) at hand the first time. After later edits:
 `nft -c -f /etc/nftables.d/host.nft && systemctl reload host-firewall`.
+
+skyard's own networks (`br-skyard`, `br-skyard-r`, `br-hermes` except its SSH) never reach
+the host, and no container reaches it over IPv6; `skyard doctor` checks that your copy has
+those lines. `sbin/firewall` (iptables) enforces the same independently, for IPv6 too, so
+either layer alone keeps containers off the host.
 
 ### Deploys (router, previews, staging, prod)
 

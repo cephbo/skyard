@@ -75,3 +75,20 @@ iptables -A SKYARD-FWD -s "$APPS" -d "$APPS" -j RETURN
 for NET in $PRIVATE; do
   iptables -A SKYARD-FWD -s "$APPS" -d "$NET" -j DROP
 done
+
+# IPv6: skyard's networks are IPv4-only, and Docker turns IPv6 off inside their containers
+# (since 26.0.2). Should a container still have an IPv6 address (gVisor runs its own network
+# stack), nothing from or to skyard's bridges passes over IPv6: not to the host (link-local
+# addresses reach every service listening on ::), not forwarded.
+if command -v ip6tables >/dev/null 2>&1; then
+  for CHAIN in SKYARD-IN6 SKYARD-FWD6; do
+    ip6tables -N "$CHAIN" 2>/dev/null || ip6tables -F "$CHAIN"
+  done
+  ip6tables -C INPUT -j SKYARD-IN6 2>/dev/null || ip6tables -I INPUT -j SKYARD-IN6
+  ip6tables -C FORWARD -j SKYARD-FWD6 2>/dev/null || ip6tables -I FORWARD -j SKYARD-FWD6
+  for IF in "$AGENTS_IF" "$RESTRICTED_IF" "$HERMES_IF"; do
+    ip6tables -A SKYARD-IN6 -i "$IF" -j DROP
+    ip6tables -A SKYARD-FWD6 -i "$IF" -j DROP
+    ip6tables -A SKYARD-FWD6 -o "$IF" -j DROP
+  done
+fi

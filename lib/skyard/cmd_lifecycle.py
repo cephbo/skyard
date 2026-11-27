@@ -90,8 +90,7 @@ def project_paths(name):
 
 
 def project_volumes(name):
-    r = docker("volume", "ls", "-q", "--filter", f"name=skyard-{name}-", check=False)
-    return [v for v in r.stdout.split() if v.startswith(f"skyard-{name}-")]
+    return owned_volumes(name)
 
 
 def requests_naming(name):
@@ -929,6 +928,19 @@ def cmd_doctor(a):
                 print("ok    firewall rules for br-hermes active")
             else:
                 warn("no firewall rules for br-hermes (fine if Hermes uses host networking)")
+            ip6 = lambda *r: subprocess.run(["ip6tables", "-C", *r], capture_output=True).returncode == 0
+            if shutil.which("ip6tables"):
+                check(ip6("INPUT", "-j", "SKYARD-IN6") and ip6("SKYARD-IN6", "-i", RESTRICTED_IF, "-j", "DROP"),
+                      "firewall: no IPv6 from skyard's networks",
+                      "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+            # host.nft (host-firewall.service) is yours to keep; it must not let skyard's
+            # networks reach the host through its blanket "br-*" accept.
+            if subprocess.run(["systemctl", "is-active", "--quiet", "host-firewall.service"]).returncode == 0:
+                nft = subprocess.run(["nft", "list", "table", "inet", "host"], capture_output=True, text=True).stdout
+                check(RESTRICTED_IF in nft and "nfproto ipv6" in nft,
+                      "host firewall (host.nft) drops skyard-restricted and IPv6 from containers",
+                      "add the two lines from the repo's nftables/host.nft (br-skyard-r in the drop set, the "
+                      "IPv6 drop) to /etc/nftables.d/host.nft, then: sudo systemctl reload host-firewall")
 
     env_ok = os.path.isfile(cfg["env_file"])
     if env_ok:

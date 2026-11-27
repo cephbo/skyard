@@ -111,17 +111,19 @@ def cmd_merge(a):
               env=git_identity_env(cfg)).stdout.strip()
     git(gd, "update-ref", base_ref, new, head)
     git(gd, "update-ref", "-d", ref, tip)
-    mark_merged(a.name, a.session)
+    mark_merged(a.name, a.session, tip)
     audit("merge", project=a.name, session=a.session, branch_tip=tip, old=head, new=new)
     print(f"Merged {branch} into {cfg['branch']} ({new[:10]}). Undo with: "
           f"skyard revert {a.name} {new[:10]}")
     after_merge(a.name, a.session)
 
 
-def mark_merged(name, session):
+def mark_merged(name, session, tip):
+    """tip: the branch tip that was merged; commits after it make the session unmerged again."""
     meta = read_json(f"{sess_dir(name, session)}/meta.json")
     if meta:
         meta["merged"] = now()
+        meta["merged_tip"] = tip
         write_json(f"{sess_dir(name, session)}/meta.json", meta)
 
 
@@ -159,7 +161,7 @@ def gh_merge(a, cfg):
         die(f"merge failed: HTTP {st} {data}")
     gh_delete_branch(token, repo, branch)
     git(gd, "update-ref", "-d", f"refs/heads/{branch}", tip)
-    mark_merged(a.name, a.session)
+    mark_merged(a.name, a.session, tip)
     sync_base(a.name, cfg)
     audit("merge", project=a.name, session=a.session, branch_tip=tip, pr=pr["number"], new=data.get("sha"))
     print(f"Merged {pr['html_url']} ({(data.get('sha') or '')[:10]}). Undo with: "

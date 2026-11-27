@@ -38,7 +38,6 @@ FLAGS = {
     "branches":  (set(), JSON),
     "diff":      (set(), {"--stat"}),
     "rebase":    ({"-m", "--model"}, {"--allow-stale"} | JSON),
-    "revert":    (set(), set()),
     "log":       ({"-n", "-s", "--session"}, {"-a", "--all-commits"} | JSON),
     "logs":      ({"-n", "--tail", "-s", "--service"}, {"--deploy"}),
     "sync":      (set(), set()),

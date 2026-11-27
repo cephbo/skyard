@@ -37,7 +37,7 @@ from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
-VERSION = "0.31.0"
+VERSION = "0.32.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -671,6 +671,34 @@ def lchown_tree(path, uid, gid):
     for root, dirs, files in os.walk(path):
         for name in dirs + files:
             os.lchown(os.path.join(root, name), uid, gid)
+
+
+# --- Terminal output -------------------------------------------------------------------
+# Much of what skyard prints comes from agents and apps: run results, logs, diffs, commit
+# subjects, titles, audit details. An escape sequence in there could write your clipboard
+# (OSC 52), retitle the window, move the cursor to hide lines or hang the terminal. So
+# everything skyard writes to stdout and stderr passes this filter: plain colors (SGR) stay,
+# every other escape sequence and control character (except newline and tab) goes.
+_TERM_RE = re.compile(r"(?P<sgr>\x1b\[[0-9;]*m)"
+                      r"|\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+                      r"|[PX^_][^\x1b]*(?:\x1b\\)?|[ -~]?)"
+                      r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def terminal_safe(text):
+    return _TERM_RE.sub(lambda m: m.group("sgr") or "", text)
+
+
+class TerminalSafe:
+    """A text stream that passes everything through terminal_safe (binary .buffer stays raw)."""
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text):
+        return self._stream.write(terminal_safe(text))
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
 
 
 def remove_path(path):

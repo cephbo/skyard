@@ -263,9 +263,15 @@ def age_seconds(iso):
 def session_merged(gd, m, base_branch):
     """True if the session's work is in the base branch: merged by skyard (or on GitHub, where
     the branch stays until the next sync), or its branch was removed after commits."""
-    if m.get("merged"):
-        return True
     ref = branch_ref(gd, m["session"])
+    if m.get("merged"):
+        # Merged once. Still merged unless the session got new commits since (resumed after the
+        # merge): those are unmerged work, which prune must keep.
+        if ref is None:
+            return True
+        tip = git(gd, "rev-parse", ref).stdout.strip()
+        return tip == m.get("merged_tip") or git(gd, "merge-base", "--is-ancestor", tip,
+                                                 f"refs/heads/{base_branch}", check=False).returncode == 0
     if ref is None:
         last = read_json(run_path(m["last_run"])) if m.get("last_run") else None
         return bool(last and last.get("ahead"))
