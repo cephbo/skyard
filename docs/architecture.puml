@@ -22,6 +22,8 @@ actor "App users\n(browser)" as users
 cloud "Edge proxy\n(separate machine,\nTLS termination)" as edge
 cloud "Model API\n(OpenRouter)" as model
 cloud "GitHub\n(repos, PRs)" as github
+cloud "Internet" as internet
+cloud "Allowed domains\nnpm · PyPI · Go · GitHub\n+ egress.allow" as allowed
 
 node "Your workstation" {
   component "workstation/skyard\nwrapper (SSH mux,\nport forwards)" as wrapper #White
@@ -38,7 +40,7 @@ node "skyard host (Arch Linux + Docker)" as host {
   component "ntfy\n(topic skyard-approvals)" as ntfy
 
   database "/srv/skyard\ngit (bare repos) · workspaces\nreleases · cache · backups" as srv
-  database "/etc/skyard\nskyard.toml · projects/ · secrets/" as etc
+  database "/etc/skyard\nskyard.toml (sections) · projects/ · secrets/" as etc
   database "/var/lib/skyard\nruns · sessions · instances · approvals\n\n/var/log/skyard/audit.jsonl" as varlib
 
   component "Router\nCaddy :8080\n(one site file per app)" as router #E8F5E8
@@ -50,11 +52,22 @@ node "skyard host (Arch Linux + Docker)" as host {
     component "host-firewall.service\n(nftables host.nft)" as sHostFw
   }
 
-  rectangle "skyard-net (br-skyard): internet only, gVisor runsc" as agentnet #F3EEFF {
-    component "Agent containers\none per session\nbranch agent/<session>" as agent
+  rectangle "skyard-net (br-skyard): internet, no host/LAN, gVisor runsc" as agentnet #F3EEFF {
+    component "Agent containers\negress.mode = open\none per session\nbranch skyard/<session>" as agent
     component "Build containers\n(throwaway, deploy.toml)" as build
-    component "Bundle container\n(no network,\ngit bundle checks)" as bundle
   }
+
+  rectangle "skyard-restricted (br-skyard-r): no internet, no icc,\nonly the proxies (SKYARD-ALLOW), gVisor runsc" as restricted #FFF0F0 {
+    component "Agent containers\negress.mode = allowlist" as ragent
+  }
+
+  rectangle "Proxies: on both agent networks, gVisor runsc,\nread-only, nobody user, no capabilities" as proxies #FFFBE6 {
+    component "skyard-llm-proxy\nCaddy (caddy:2-alpine)\nadds the API key,\nonly model endpoints" as llmproxy
+    component "skyard-egress-proxy\nPython stdlib (python:3.13-alpine)\nCONNECT, token per project,\ndomain lists, ports 80/443" as egressproxy
+  }
+
+  component "Reviewer containers\npi with [review] model,\nread-only checkout,\nthe project's agent network" as reviewer
+  component "Bundle container\n(no network,\ngit bundle checks)" as bundle
 
   rectangle "App networks 10.234.0.0/16, gVisor runsc" as appnet #EEF8EE {
     component "App containers\npreview · staging · prod\nread-only, 127.0.0.1 ports" as apps
@@ -74,6 +87,7 @@ ntfy ..> sApprove : replies
 sApprove --> cli
 sAuto --> cli : autodeploy
 sFw ..> agentnet : isolation rules
+sFw ..> restricted : only the proxies
 sFw ..> appnet : isolation rules
 
 cli -- srv
@@ -81,13 +95,23 @@ cli -- etc
 cli -- varlib
 
 cli --> agent : start sessions,\nmount workspace
+cli --> ragent : start sessions,\nmount workspace
+cli --> reviewer : review before\nmerge and prod
+cli --> llmproxy : start (key from\nsecrets.llm)
+cli --> egressproxy : start, write\nallow.json
 cli --> bundle : pack + verify\nnew commits
 cli --> build : build releases
 cli --> apps : start, health check,\nswitch
 cli --> router : write site file,\nreload
 cli --> github : push branches,\nPRs, merge
 
-agent --> model : prompts
+agent --> llmproxy : prompts,\ndummy key
+ragent --> llmproxy : prompts,\ndummy key
+reviewer --> llmproxy : prompts
+llmproxy --> model : adds the key
+agent --> internet : packages, docs
+ragent --> egressproxy : HTTPS_PROXY\nwith project token
+egressproxy --> allowed : public addresses only
 build --> srv : release output
 
 users --> edge : HTTPS
@@ -98,89 +122,74 @@ router --> srv : static files\nfrom releases (ro)
 
 
 @startuml skyard-cli-modules
-title skyard CLI (bin/skyard): internal modules
+title skyard CLI: bin/skyard loads lib/skyard/*.py in order into one namespace
 skinparam shadowing false
 skinparam defaultFontName sans-serif
 skinparam packageStyle rectangle
 
 package "Entry" {
-  [CLI / argparse\n+ shell completion] as entry
+  [bin/skyard\nloader, checks the parts\nare root's] as loader
+  [cli\nargparse, completion, dispatch] as entry
 }
 
 package "Commands" {
-  [projects\nsetup · init · projects] as cProj
-  [runs & sessions\nrun · runs · status · stop\nsessions · edit · shell · share · wait] as cRuns
-  [branches\nbranches · diff · merge · rebase\nrevert · drop · deploy-setup] as cBr
-  [lifecycle\nrm · rename · log(s) · sync · prune\naudit · config · doctor · notify-test] as cLife
-  [deploy\ndeploy · redeploy · rollback · undeploy\napps · app-logs · env · staging-login\nrouter-sync · autodeploy] as cDep
-  [approvals & auth\nrequest · approve · reject · requests\napprovals-listen · otp-setup · auth] as cAppr
+  [cmd_projects\nsetup · init · projects\n(converts old configs)] as cProj
+  [cmd_sessions\nrun · runs · sessions · status\nstop · wait · logs] as cRuns
+  [cmd_branches\nbranches · diff · merge · rebase\nrevert · drop · deploy-setup] as cBr
+  [cmd_lifecycle\nconfig · doctor · prune · rm\nrename · audit · notify-test] as cLife
+  [cmd_deploy\ndeploy · redeploy · rollback · undeploy\ndeployments · env · staging-login] as cDep
+  [approvals\nrequest · approve · reject · requests\napprovals-listen · otp-setup] as cAppr
+  [ui\nterminal UI] as ui
 }
 
 package "Core" {
-  [Paths & config\n(skyard.toml, project.toml)] as cfg
-  [Docker helpers\n(runtime runsc/runc, labels)] as docker
-  [Session containers\n& editor tools] as sesc
-  [Sessions & titles] as sess
-  [Runs\n(bundles, import to bare repo)] as runs
-  [GitHub\n(push, PR, merge)] as gh
-  [Notifications\n(signed webhooks, ntfy)] as notify
-  [Audit log] as audit
+  [core\npaths, config schema (sections),\nstrict loader, TOML editor, audit] as cfg
+  [access\nLLM proxy, egress proxy,\nrestricted network, SKYARD-ALLOW] as access
+  [session_containers · editor\nsession containers, tmux,\nNeovim/lazygit] as sesc
+  [sessions · conversation\nsessions, titles,\npi's conversation log] as sess
+  [runs\nheadless runs, bundles,\nimport to bare repo] as runs
+  [review\nreviewer containers,\nthe gate] as review
+  [github\npush, PR, merge] as gh
+  [notify\nsigned webhooks] as notify
+  [logins\nper-project staging logins] as logins
 }
 
-package "Deploy engine" {
-  [Manifest\n(deploy.toml)] as manifest
-  [Environment files\n(env, inherit)] as envf
-  [Build\n(build containers -> releases)] as dbuild
-  [Instances\n(per env state)] as inst
-  [Containers\n(start, health, switch)] as dcont
-  [Router\n(Caddy site files)] as drouter
-  [Jobs\n(locking, backups)] as jobs
+package "Deploy engine (deploy)" {
+  [manifest · env files · builds\ninstances · containers · router\njobs, backups] as deploy
 }
 
-package "Security" {
-  [OTP\n(TOTP secret, codes)] as otp
-  [Approval queue\n(one active request)] as queue
-  [Per-project logins] as logins
-}
-
+loader --> entry
 entry --> cProj
 entry --> cRuns
 entry --> cBr
 entry --> cLife
 entry --> cDep
 entry --> cAppr
+entry --> ui
 
 cRuns --> sess
 cRuns --> sesc
 cRuns --> runs
-runs --> docker
+runs --> access
+sesc --> access
+review --> access
 runs --> gh
 runs --> notify
+runs ..> review : starts after\ncommits
+cBr --> review : gate before merge
 cBr --> gh
-cBr --> runs
-cProj --> gh
-cProj --> cfg
-
-cDep --> jobs
-jobs --> manifest
-jobs --> dbuild
-jobs --> dcont
-jobs --> drouter
-jobs --> inst
-dcont --> envf
-dbuild --> docker
-dcont --> docker
-cDep --> notify
-
-cAppr --> queue
-queue --> otp
-queue --> notify
-queue ..> cDep : runs approved\nprod deploy
-queue ..> cProj : runs approved\nhost command
+cDep --> review : gate before prod
+cDep --> deploy
 cDep --> logins
+deploy --> notify
+cLife --> cfg
+cProj --> cfg
+cProj --> access
+review --> notify
 
-cProj --> audit
-cRuns --> audit
-cDep --> audit
-cAppr --> audit
+cAppr ..> cDep : runs approved\nprod deploy
+cAppr ..> cBr : runs approved\nmerge
+cAppr ..> cLife : runs approved\nhost command
+cAppr --> notify
+ui ..> cRuns : runs commands
 @enduml
