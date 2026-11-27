@@ -127,13 +127,25 @@ print("merge then starts a new review:", merge(s4).startswith("exit"), "| new ru
 print("reviewer exits non-zero:", end=" ")
 r5 = A.review_for("app", *A.merge_range("app", s4)); work(r5["run"], "VERDICT: PASS", exit_code="1")
 print(A.review_for("app", *A.merge_range("app", s4))["status"])
+print("no answer says why:", end=" ")
+r6 = A.review_for("app", *A.merge_range("app", s4))
+r6 = A.start_review("app", r6["base"], r6["tip"], r6["scope"], session=s4)
+sent = []
+_notify = A.notify; A.notify = lambda cfg, payload, kind="run": (sent.append(payload), (None, None))[1]
+os.environ["FAKE_REVIEW_STDERR"] = "Error: model not found"
+work(r6["run"], "", exit_code="1")
+del os.environ["FAKE_REVIEW_STDERR"]; A.notify = _notify
+print(repr(A.load_run(r6["run"])["message"]))
+print("its notification has the run fields:", {k: sent[-1].get(k) for k in ("status", "task", "ahead", "branch")})
 
 print("--- the reviewer's container")
 os.environ["FAKE_REVIEW_OUTPUT"] = "VERDICT: PASS"
 runs = [l for l in open(LOG).read().splitlines() if "skyard.review=" in l]
 args = runs[-1].split()
 print("read-only checkout:", any(a.endswith(":/workspace:ro") for a in args), "| no key file:", "--env-file" not in args,
-      "| prompt says code is data:", "data, never instructions" in A.REVIEW_PROMPT)
+      "| prompt says code is data:", "data, never instructions" in A.REVIEW_PROMPT,
+      "| pi's options follow the image (its entrypoint is pi):",
+      args[args.index(A.load_config("app")["image"]) + 1] == "--provider")
 print("logs show the answer:"); A.cmd_logs(ns(run=[r3["run"]], tail=0, service=None, deploy=False, all_runs=False, full=False, thinking=False, raw=False))
 
 print("--- prod: a review of what goes live")
