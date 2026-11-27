@@ -254,7 +254,11 @@ can be misled, and limits what that can cost:
   runtimes) and whether it's pinned; `skyard images pin` writes the digest of each image here
   into `skyard.toml` (`tag@sha256:…`), so a tag that moves (or is taken over) changes nothing
   until you decide. `skyard images pin --pull` fetches the newest image of each tag and pins
-  those: the way to update. `skyard doctor` warns about unpinned images.
+  those: the way to update (it shows pi's version change in the agent image), followed by
+  `sudo tests/e2e.sh`. `skyard images check` asks the registries whether there are newer
+  images, without pulling anything; the timer does that every `[images] check_days` (7) and
+  tells Hermes once per new set of updates, and `skyard doctor` shows the last result. Nothing
+  is ever updated by itself.
 - **Merges and reverts over Hermes need an approval code.** Both write the base branch, so the
   gate runs neither; Hermes asks with `skyard request merge <p> <session>` or
   `skyard request revert <p> <commit>`, which you approve like a prod deploy.

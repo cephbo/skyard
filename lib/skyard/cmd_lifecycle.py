@@ -498,10 +498,152 @@ def local_digest(ref):
     return None
 
 
+# --- Images: is there a newer one? -------------------------------------------------------
+# Asks each registry for the digest its tag points to now (a HEAD request, anonymous token; no
+# pull), and compares it with the pinned digest. Nothing is applied: updating stays
+# `skyard images pin --pull`, then tests/e2e.sh.
+
+MANIFEST_TYPES = ", ".join(("application/vnd.oci.image.index.v1+json",
+                            "application/vnd.docker.distribution.manifest.list.v2+json",
+                            "application/vnd.oci.image.manifest.v1+json",
+                            "application/vnd.docker.distribution.manifest.v2+json"))
+
+
+def parse_image_ref(ref):
+    """(registry, repository, tag) of an image reference, as docker reads it."""
+    name = ref.split("@", 1)[0]
+    first, _, rest = name.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        registry, name = first, rest
+    else:
+        registry = "registry-1.docker.io"
+        if "/" not in name:
+            name = f"library/{name}"
+    last = name.rsplit("/", 1)[-1]
+    repo, _, tag = name.rpartition(":") if ":" in last else (name, "", "latest")
+    return registry, repo, tag or "latest"
+
+
+def registry_digest(ref, timeout=15):
+    """The digest the tag of ref points to now, from its registry (HEAD, with an anonymous
+    token when the registry asks for one)."""
+    registry, repo, tag = parse_image_ref(ref)
+    url = f"https://{registry}/v2/{repo}/manifests/{tag}"
+    headers = {"Accept": MANIFEST_TYPES, "User-Agent": "skyard"}
+    def head(h):
+        return urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers=h), timeout=timeout)
+    try:
+        r = head(headers)
+    except urllib.error.HTTPError as e:
+        challenge = e.headers.get("WWW-Authenticate", "")
+        if e.code != 401 or not challenge.lower().startswith("bearer "):
+            raise
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        if not params.get("realm", "").startswith("https://"):
+            raise
+        query = urllib.parse.urlencode({k: v for k, v in params.items() if k in ("service", "scope")}
+                                       or {"scope": f"repository:{repo}:pull"})
+        with urllib.request.urlopen(f"{params['realm']}?{query}", timeout=timeout) as t:
+            data = json.load(t)
+        token = data.get("token") or data.get("access_token")
+        if not token:
+            raise
+        r = head({**headers, "Authorization": f"Bearer {token}"})
+    with r:
+        digest = r.headers.get("Docker-Content-Digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise OSError(f"{registry} gave no digest for {repo}:{tag}")
+    return digest
+
+
+def check_images(cfg):
+    """[{where, ref, current, latest, update, error}] for the configured images."""
+    out = []
+    for where, _, _, ref in configured_images(cfg):
+        tag = ref.split("@", 1)[0]
+        current = ref.split("@", 1)[1] if is_pinned(ref) else local_digest(tag)
+        row = {"where": where, "ref": tag, "current": current, "latest": None, "update": False, "error": None}
+        try:
+            row["latest"] = registry_digest(tag)
+            row["update"] = row["latest"] != current
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            row["error"] = str(e)[:120]
+        out.append(row)
+    return out
+
+
+def images_state_path():
+    return f"{STATE}/images-check.json"
+
+
+def image_updates(rows):
+    """{image: [where it's configured]} of the rows with a newer image (one entry per image)."""
+    out = {}
+    for r in rows:
+        if r.get("update"):
+            out.setdefault(r["ref"], []).append(r["where"])
+    return out
+
+
+def save_images_check(rows):
+    state = read_json(images_state_path()) or {}
+    state.update({"checked": now(), "updates": sorted(image_updates(rows)),
+                  "latest": {r["ref"]: r["latest"] for r in rows if r["latest"]}})
+    write_json(images_state_path(), state)
+    return state
+
+
+def pi_version(ref):
+    """pi's version in an agent image that is here, or None."""
+    r = subprocess.run(["docker", "run", "--rm", "--network", "none", "--cap-drop=ALL", "--entrypoint", "pi",
+                        ref, "--version"], capture_output=True, text=True, timeout=120)
+    v = (r.stdout or r.stderr).strip().splitlines()
+    return clean_text(v[-1])[:40] if r.returncode == 0 and v else None
+
+
+def scheduled_images_check(cfg):
+    """For the timer: every [images] check_days, look for newer images; tell Hermes once per
+    new set of updates."""
+    days = int(cfg.get("images_check_days") or 0)
+    state = read_json(images_state_path()) or {}
+    last = parse_ts(state.get("checked"))
+    if days <= 0 or (last and (dt.datetime.now(dt.timezone.utc) - last).total_seconds() < days * 86400):
+        return
+    rows = check_images(cfg)
+    state = save_images_check(rows)
+    updates = image_updates(rows)
+    latest = {r["ref"]: r["latest"] for r in rows}
+    key = sorted(f"{ref}@{latest[ref]}" for ref in updates)
+    if not updates or key == state.get("notified"):
+        return
+    lines = [f"{ref} ({', '.join(where)})" for ref, where in updates.items()]
+    ok, info = notify(cfg, {"event": "images_update", "project": "skyard", "status": f"{len(updates)} image update(s)",
+                            "task": "Update: sudo skyard images pin --pull, then sudo tests/e2e.sh",
+                            "message": "\n".join(lines), "run": "", "started": now(), "ended": now()})
+    if ok:
+        state["notified"] = key
+        write_json(images_state_path(), state)
+    audit("images_check", updates=sorted(updates), notified=ok)
+
+
 def cmd_images(a):
     require_root()
     cfg = load_config()
     images = configured_images(cfg)
+    if a.action == "check":
+        rows = check_images(cfg)
+        save_images_check(rows)
+        if a.json:
+            print(json.dumps(rows, indent=2))
+            return
+        print(f"{'WHERE':34} {'STATE':16}  IMAGE")
+        for r in rows:
+            state = ("unknown" if r["error"] else "UPDATE" if r["update"] else "up to date")
+            print(f"{r['where']:34} {state:16}  {r['ref']}" + (f"   ({r['error']})" if r["error"] else ""))
+        n = len(image_updates(rows))
+        if n:
+            print(f"\n{n} newer image(s). Update: sudo skyard images pin --pull, then sudo tests/e2e.sh")
+        return
     if a.action != "pin":
         print(f"{'WHERE':34} {'PINNED':6}  IMAGE")
         for where, _, _, ref in images:
@@ -513,6 +655,7 @@ def cmd_images(a):
         return
     with open(GLOBAL_CONFIG, encoding="utf-8") as f:
         text = f.read()
+    pi_before = pi_version(cfg["image"]) if a.pull and local_digest(cfg["image"].split("@", 1)[0]) else None
     changed, missing = [], []
     for where, sec, key, ref in images:
         tag = ref.split("@", 1)[0]
@@ -536,7 +679,13 @@ def cmd_images(a):
         audit("images_pin", images={w: n for w, _, n in changed})
         for where, old, new in changed:
             print(f"{where}: {new}" + (f"\n  (was {old})" if is_pinned(old) else ""))
+        if any(w == "[agent] image" for w, _, _ in changed):
+            pi_after = pi_version(load_config()["image"])
+            if pi_after:
+                print(f"pi in the agent image: {pi_before or '?'} -> {pi_after}")
         print("Agents, builds and apps use them from their next start; the proxies restart now.")
+        save_images_check([{"where": w, "ref": n.split("@")[0], "latest": n.split("@")[1], "update": False}
+                           for w, _, n in changed])
         ensure_proxies(load_config(), need_egress=any_egress_allowlist())
     else:
         print("Nothing to change: everything here is pinned." if not missing else "Nothing else to pin.")
@@ -1045,7 +1194,12 @@ def cmd_doctor(a):
         warn("the reviewer uses the agent's model: it shares the agent's blind spots "
              "(another model family in [review] model is better)")
 
-    # Images pinned by digest (a moving tag could bring a different image)
+    # Images pinned by digest (a moving tag could bring a different image), and newer ones
+    checked = read_json(images_state_path()) or {}
+    if checked.get("updates"):
+        warn(f"{len(checked['updates'])} newer image(s) found on {str(checked.get('checked'))[:10]} "
+             f"({', '.join(checked['updates'][:3])}{', ...' if len(checked['updates']) > 3 else ''}): "
+             "sudo skyard images pin --pull, then sudo tests/e2e.sh")
     loose = [where for where, _, _, ref in configured_images(cfg) if not is_pinned(ref)]
     if loose:
         warn(f"{len(loose)} image(s) not pinned by digest ({', '.join(loose[:3])}"
