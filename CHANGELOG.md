@@ -4,6 +4,15 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.33.2 (2026-11-27)
+
+- Reviews work with the pi in your image: 0.31.0 passed flags from a newer pi (`--no-mcp`), and
+  an older pi stops at an unknown option. skyard now asks the image's pi once (`pi --help`,
+  kept per image) and passes only the flags it knows. What pi would load as instructions or
+  config from the repo (`AGENTS.md`, `CLAUDE.md`, `.pi/`) is removed from the reviewer's
+  checkout, so that holds with any pi version (the diff still shows changes to them). Read-only
+  tools stay required: a pi without `--tools` gets no review, and the gate blocks.
+
 ## 0.33.1 (2026-11-27)
 
 - Migration 0008 makes the two `host.nft` changes of 0.32.0 in your

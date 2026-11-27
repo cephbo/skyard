@@ -76,13 +76,46 @@ def prod_range(name):
 
 
 # The reviewer judges code written by the agent it reviews, so nothing from that code may
-# steer pi itself: no AGENTS.md/CLAUDE.md as instructions, no project-local .pi/ (settings,
-# extensions, packages), no extensions or skills at all, no startup network operations, and
-# only tools that read. Reading files is all a review needs; a shell would let the diff talk the
-# reviewer into running the agent's code.
-REVIEWER_PI_FLAGS = ["--no-context-files", "--no-approve", "--no-extensions", "--no-skills",
-                     "--no-prompt-templates", "--no-themes", "--no-mcp", "--offline",
-                     "--tools", "read,grep,find,ls"]
+# steer pi itself. Two layers, so it holds with any pi version:
+# - skyard removes what pi would load as instructions or config from its own checkout
+#   (REVIEW_STRIP: AGENTS.md, CLAUDE.md, .pi/); the diff still shows changes to them, as data;
+# - pi's flags turn off context files, project trust, extensions, skills, MCP and startup network
+#   operations, as far as the pi in the image knows them (it's asked once: pi --help).
+# Read-only tools are required: a shell would let the diff talk the reviewer into running the
+# agent's code. A pi without --tools gets no review (it fails, and the gate blocks).
+REVIEW_STRIP = ("AGENTS.md", "AGENTS.MD", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.MD", ".pi")
+REVIEWER_PI_FLAGS = [["--no-context-files"], ["--no-approve"], ["--no-extensions"], ["--no-skills"],
+                     ["--no-prompt-templates"], ["--no-themes"], ["--no-mcp"], ["--offline"]]
+REVIEWER_PI_TOOLS = ["--tools", "read,grep,find,ls"]
+
+
+def pi_help(cfg):
+    """pi --help of the agent image, asked once per image (no network, nothing mounted)."""
+    path = f"{STATE}/pi-help/{hashlib.sha256(cfg['image'].encode()).hexdigest()[:16]}.txt"
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    r = subprocess.run(["docker", "run", "--rm", "--runtime", cfg["runtime"], "--network", "none",
+                        "--cap-drop=ALL", "--security-opt", "no-new-privileges", "--entrypoint", "pi",
+                        cfg["image"], "--help"], capture_output=True, text=True, timeout=180)
+    text = r.stdout + r.stderr
+    if r.returncode == 0 and "--provider" in text:   # only a real help text is kept
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        write_state_file(path, text, mode=0o600)
+    return text
+
+
+def reviewer_flags(cfg):
+    """The flags for the reviewer's pi that this pi knows; raises if it can't limit its tools."""
+    text = pi_help(cfg)
+    if "--provider" not in text:
+        raise DeployError("couldn't ask the pi in the agent image for its options: "
+                          + (clean_text(text).strip().splitlines() or ["no answer"])[-1][:200])
+    known = lambda flag: re.search(rf"(^|[\s,]){re.escape(flag)}([\s,=]|$)", text, re.M) is not None
+    if not known(REVIEWER_PI_TOOLS[0]):
+        raise DeployError("the pi in the agent image doesn't support --tools, so the reviewer can't be "
+                          "kept from running commands; update the image ([agent] image, skyard images pin --pull)")
+    return [a for flag in REVIEWER_PI_FLAGS if known(flag[0]) for a in flag] + REVIEWER_PI_TOOLS
 
 
 REVIEW_DIFF_MAX = 4_000_000   # bytes; a bigger change is cut, and the reviewer is told
@@ -155,6 +188,9 @@ def review_worker(name, rid):
                         "-q", "--no-hardlinks", "--no-checkout", "--", gitdir(name), repo], check=True, capture_output=True)
         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", repo, "checkout", "-q", "--detach", tip],
                        check=True, capture_output=True)
+        for name_ in REVIEW_STRIP:   # what pi would take as instructions or config (see above)
+            if os.path.lexists(f"{repo}/{name_}"):
+                remove_path(f"{repo}/{name_}")
         os.makedirs(pi)
         write_review_input(repo, f"{work}/review", base, tip)
         for root, dirs, files in os.walk(work):
@@ -170,7 +206,8 @@ def review_worker(name, rid):
             "-v", f"{repo}:/workspace:ro", "-v", f"{work}/review:/review:ro", "-v", f"{pi}:/pi", "-w", "/workspace",
             "-e", "PI_CODING_AGENT_DIR=/pi", "-e", "GIT_CONFIG_COUNT=1",
             "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"] + agent_access(cfg, name, pi)
-        args += [cfg["image"], "--provider", cfg["provider"], "--model", run["model"], *REVIEWER_PI_FLAGS, "-p", prompt]
+        args += [cfg["image"], "--provider", cfg["provider"], "--model", run["model"], *reviewer_flags(cfg),
+                 "-p", prompt]
         with open(run_path(rid, "out"), "w") as out, open(run_path(rid, "log"), "w") as err:
             try:
                 rc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
