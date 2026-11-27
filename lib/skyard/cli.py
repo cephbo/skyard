@@ -527,9 +527,11 @@ def build_parser():
     s.set_defaults(fn=cmd_prune)
 
     s = sub.add_parser("images", help="the images skyard runs, and pinning them by digest")
-    s.add_argument("action", nargs="?", choices=["pin"],
-                   help="pin: write the digest of each image here into skyard.toml")
+    s.add_argument("action", nargs="?", choices=["pin", "check"],
+                   help="pin: write the digest of each image here into skyard.toml; "
+                        "check: ask the registries whether there are newer images (nothing is pulled)")
     s.add_argument("--pull", action="store_true", help="with pin: fetch the newest image of each tag first")
+    s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_images)
 
     s = sub.add_parser("costs", help="model costs of finished runs, per project (agents and reviews)")

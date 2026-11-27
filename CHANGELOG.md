@@ -4,6 +4,18 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.34.0 (2026-11-27): newer images, without updating by themselves
+
+- `skyard images check [--json]`: asks each registry (Docker Hub, ghcr.io, …; a HEAD request
+  with an anonymous token, nothing pulled) which digest each tag points to now, and lists the
+  images that have a newer one.
+- The timer runs the check every `[images] check_days` (default 7, `0`: never) and tells Hermes
+  once per new set of updates (event `images_update`, on the runs route). `skyard doctor` shows
+  the last result.
+- `skyard images pin --pull` shows the pi version change of the agent image.
+- Nothing is applied by itself: updating stays `sudo skyard images pin --pull`, then
+  `sudo tests/e2e.sh`.
+
 ## 0.33.2 (2026-11-27)
 
 - Reviews work with the pi in your image: 0.31.0 passed flags from a newer pi (`--no-mcp`), and
