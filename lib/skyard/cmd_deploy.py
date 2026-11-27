@@ -488,9 +488,15 @@ def cmd_autodeploy(a):
         print(f"skyard: warning: approval queue: {e}", file=sys.stderr)
     for name in sorted(os.listdir(PROJECTS_ETC)) if os.path.isdir(PROJECTS_ETC) else []:
         cfg = load_config(name)
+        if gh_repo(cfg):
+            sync_base(name, cfg)
+            try:
+                for s in gh_check_merged_prs(name, cfg):
+                    print(f"{name}: session {s} was merged on GitHub")
+            except OSError as e:
+                print(f"skyard: warning: {name}: checking pull requests: {e}", file=sys.stderr)
         if not cfg.get("app_domain"):
             continue
-        sync_base(name, cfg)
         gd = gitdir(name)
         main = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{cfg['branch']}", check=False).stdout.strip()
         for st in all_instances(name):

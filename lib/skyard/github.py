@@ -155,5 +155,35 @@ def gh_publish(name, session, meta, rec, cfg) -> tuple[Any, Any]:
     return info, None
 
 
+def gh_check_merged_prs(name, cfg):
+    """GitHub mode: sessions whose pull request was merged on GitHub (by any method: a squash
+    or rebase merge leaves the session's own commits out of main, so git alone can't tell) are
+    marked merged, at the PR's head commit: commits after it stay unmerged work. Returns them."""
+    repo = gh_repo(cfg)
+    root = f"{STATE}/{name}/sessions"
+    if not repo or not os.path.isdir(root):
+        return []
+    token, gd, marked = gh_token(cfg), gitdir(name), []
+    for s in sorted(os.listdir(root)):
+        meta = read_json(f"{root}/{s}/meta.json")
+        number = ((meta or {}).get("pr") or {}).get("number")
+        ref = branch_ref(gd, s) if number else None
+        if not ref:
+            continue
+        tip = git(gd, "rev-parse", ref).stdout.strip()
+        if meta.get("merged") and meta.get("merged_tip") == tip:
+            continue   # known
+        st, data = gh_api(token, "GET", f"/repos/{repo}/pulls/{int(str(number))}")
+        if st != 200 or not isinstance(data, dict) or not data.get("merged_at"):
+            continue
+        head = (data.get("head") or {}).get("sha") or tip
+        if meta.get("merged") and meta.get("merged_tip") == head:
+            continue   # merged before; the commits since are new work
+        mark_merged(name, s, head)
+        audit("github_merged", project=name, session=s, pr=number, head=head)
+        marked.append(s)
+    return marked
+
+
 def gh_delete_branch(token, repo, branch):
     gh_api(token, "DELETE", f"/repos/{repo}/git/refs/heads/{branch}")

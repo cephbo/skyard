@@ -279,6 +279,11 @@ def cmd_sync(a):
         die("export failed (see the warning above)")
     print(f"{meta['branch']}: {ahead} commit(s) ahead of {meta['base_branch']}.")
     cfg = load_config(a.name)
+    if gh_repo(cfg):
+        sync_base(a.name, cfg)
+        if a.session in gh_check_merged_prs(a.name, cfg):
+            print(f"Its pull request was merged on GitHub: session {a.session} counts as merged.")
+            return
     if ahead and gh_repo(cfg):
         last = read_json(run_path(meta["last_run"])) if meta.get("last_run") else None
         rec = last or {"run": "-", "status": "manual", "prompt": meta["title"], "message": ""}

@@ -293,11 +293,13 @@ def session_rows(name, show_all=False):
     metas = sorted([m for m in metas if m], key=lambda m: m["last_used"], reverse=True)
     gd = gitdir(name)
     running = {b["session"] for b in running_session_boxes(name)}
+    review_on = load_config(name)["review"]
     rows, hidden = [], 0
     for m in metas:
         ref = branch_ref(gd, m["session"])
         r = git(gd, "rev-list", "--count", f"refs/heads/{m['base_branch']}..{ref}", check=False) if ref else None
-        m["ahead"] = int(r.stdout.strip()) if r is not None and r.returncode == 0 else None
+        m["ahead"] = (0 if ref is None else   # no branch yet: no commits
+                      int(r.stdout.strip()) if r is not None and r.returncode == 0 else None)
         m["container_running"] = m["session"] in running
         m["state"] = ("detached" if m.get("detached_since") else "open") if m["container_running"] else "-"
         if not m["container_running"]:
@@ -307,11 +309,31 @@ def session_rows(name, show_all=False):
         m["dev_url"], m["shared_url"] = (local, shared) if m["container_running"] else (None, None)
         m["is_merged"] = session_merged(gd, m, m["base_branch"])
         m["relevant"] = m["container_running"] or not m["is_merged"]
+        m["review"] = None
+        if review_on and m["ahead"] and not m["is_merged"]:
+            base, tip = merge_range(name, m["session"])
+            rv = review_for(name, base, tip) if tip and base != tip else None
+            m["review"] = rv["status"] if rv else None
+        m["merge"] = merge_label(m)
         if m["relevant"] or show_all:
             rows.append(m)
         else:
             hidden += 1
+    rows.sort(key=lambda m: m["is_merged"])   # merged ones (still open, or with -a) at the end
     return rows, hidden
+
+
+def merge_label(m):
+    """What a session's branch needs, in a few words: "+3 commits ✓ ready", "no commits", ..."""
+    if m["is_merged"]:
+        return "merged · open" if m["container_running"] else "merged"
+    if m["ahead"] is None:
+        return "?"
+    if not m["ahead"]:
+        return "no commits"
+    label = f"+{m['ahead']} commit" + ("s" if m["ahead"] != 1 else "")
+    review = {"pass": "✓ ready", "block": "✗ blocked", "running": "… reviewing", "failed": "✗ review failed"}
+    return label + (f" {review[m['review']]}" if m.get("review") in review else "")
 
 
 def hidden_note(hidden, what, older=True):
@@ -336,7 +358,7 @@ def cmd_sessions(a):
     rows = [{**m, "started": local_time(m["created"]), "last_used": local_time(m["last_used"]),
              "ahead": "-" if m["ahead"] is None else m["ahead"]} for m in metas]
     if rows:
-        print_table(rows, ["session", "started", "last_used", "runs", "ahead", "state", "dev", "title"])
+        print_table(rows, ["session", "merge", "last_used", "runs", "state", "dev", "title"])
     else:
         print("No current sessions." if hidden else "No sessions yet.")
     hidden_note(hidden, "merged session(s)", older=False)
