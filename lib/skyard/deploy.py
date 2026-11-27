@@ -924,7 +924,7 @@ def start_deploy(name, inst, release=None, quiet=False, pin_commit=None, approva
         task = f"deploy prod ({(pin_commit or release or '')[:12]}, approved {approval})"
     else:
         task = f"deploy {inst} from {branch}"
-    rec = {"run": rid, "kind": "deploy", "project": name, "instance": inst, "session": inst,
+    rec = {"run": rid, "kind": "deploy", "action": kind, "project": name, "instance": inst, "session": inst,
            "branch": branch, "mode": "deploy", "prompt": None, "task": task, "release": release,
            "pin_commit": pin_commit, "approval": approval,
            "status": "running", "started": now(), "ended": None, "exit_code": None, "ahead": None,

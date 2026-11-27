@@ -303,6 +303,50 @@ def cmd_sync(a):
         print(f"Pull request: {pr['url']}")
 
 
+def history_path(name):
+    return f"{STATE}/{name}/history.jsonl"
+
+
+def record_history(name, meta, outcome):
+    """One line about a session that's about to be deleted (dropped, or pruned after a merge):
+    `sessions -a` and the UI's `a` list it, read-only. The workspace and branch go."""
+    gd = gitdir(name)
+    ref = branch_ref(gd, meta["session"])
+    r = git(gd, "rev-list", "--count", f"refs/heads/{meta['base_branch']}..{ref}", check=False) if ref else None
+    cost, runs, _ = cost_sum(name, meta["session"])
+    line = {"session": meta["session"], "title": meta.get("title"), "outcome": outcome,
+            "created": meta.get("created"), "ended": now(), "base_branch": meta.get("base_branch"),
+            "commits": int(r.stdout.strip()) if r is not None and r.returncode == 0 else None,
+            "merged": meta.get("merged"), "pr": (meta.get("pr") or {}).get("url"),
+            "cost": round(cost, 6), "runs": runs}
+    os.makedirs(f"{STATE}/{name}", exist_ok=True)
+    fd = os.open(history_path(name), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def history_rows(name, limit=100):
+    """The last sessions that are gone, newest first, shaped like session_rows' rows."""
+    path = history_path(name)
+    if not os.path.exists(path):
+        return []
+    rows = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()[-limit:]
+    for line in reversed(lines):
+        try:
+            h = json.loads(line)
+        except ValueError:
+            continue
+        h["title"] = h.get("title") or ""
+        h["created"] = h.get("created") or h.get("ended") or now()
+        rows.append({**h, "history": True, "is_merged": True, "container_running": False, "state": "-",
+                     "dev": "-", "ahead": h.get("commits"), "last_used": h.get("ended"),
+                     "merge": "merged · gone" if h.get("outcome") == "merged" else "dropped",
+                     "runs": h.get("runs") or 0, "review": None})
+    return rows
+
+
 def remove_session(name, session):
     """Remove a session completely: preview, branch, workspace, its run records (caller holds it)."""
     gd = gitdir(name)
@@ -355,6 +399,7 @@ def prune_sessions(names, aggressive, dry, days=IDLE_EMPTY_DAYS):
                 continue
             try:
                 if not dry:
+                    record_history(name, meta, "merged" if merged else "pruned")
                     remove_session(name, s)
             finally:
                 os.close(fd)
@@ -813,7 +858,6 @@ def cmd_costs(a):
     if not data:
         print(f"No model costs recorded in the last {a.days} days.")
     else:
-        money = lambda x: f"${x:.2f}" if x >= 0.01 or x == 0 else f"${x:.4f}"
         table = [{"project": r["project"], "runs": str(r["runs"]), "agents": money(r["agent"]),
                   "reviews": money(r["reviews"]), "total": money(r["total"]),
                   "tokens": f"{fmt_tokens(r['input'])} in, {fmt_tokens(r['output'])} out"} for r in data]

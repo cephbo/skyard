@@ -322,13 +322,14 @@ def cmd_revert(a):
 def cmd_drop(a):
     require_root()
     require_project(a.name)
-    require_session(a.name, a.session)
+    meta = require_session(a.name, a.session)
     fd = lock_session(a.name, a.session)
     if fd is None:
         die(f"session {a.session} is busy: a run, a terminal attached to it, or its session container "
             f"still runs (stop it with: skyard close {a.name} -s {a.session})")
     subprocess.run(["docker", "rm", "-f", session_container(a.name, a.session)], capture_output=True)
     gd = gitdir(a.name)
+    record_history(a.name, meta, "dropped")
     try:
         drop_preview(a.name, a.session)
     except DeployError as e:

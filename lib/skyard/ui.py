@@ -129,6 +129,8 @@ def ui_actions(ui, pane, r):
     p, ws = ui.project, ui.ws_args()
     if not p:
         return []
+    if pane == "sessions" and r is not None and r.get("history"):
+        return []   # a session that's gone: nothing to act on
     if pane == "projects":
         out = [*ui_tools(p, ws), ui_new_menu(p, ws),
                ui_act("D", "deploy", how="menu", bar="D deploy…", items=[
@@ -276,7 +278,7 @@ class SkyardUI:
         self.clamp("projects")
         self.project = self.data("projects")[self.cur["projects"]] if self.data("projects") else None
         if self.project:
-            self.rows["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all)
+            self.rows["sessions"], self.hidden["sessions"] = session_rows(self.project, self.show_all, history=True)
             self.clamp("sessions")
             self.rows["deployments"] = deployment_rows(self.project)[0]
             self.load_runs()
@@ -334,7 +336,9 @@ class SkyardUI:
         if pane == "runs":
             task = run_label(r)
             label = f"#{r['n']}" if r.get("n") else r["run"]
-            return f"{label:>4} {r['status']:8} {local_time(r['started'])[5:]}  {task}"
+            kind = {"headless": "agent", "interactive": "pi"}.get(run_kind(r), run_kind(r))
+            cost = fmt_cost(r.get("usage"))
+            return f"{label:>4} {r['status']:8} {kind:8} {local_time(r['started'])[5:]} {cost if cost != '-' else '':>7}  {task}"
         url = r["url"].split("://", 1)[-1] if r["url"] != "-" else ""
         return f"{r['deployment']:17} {r['state']:9} {url}"
 
@@ -369,7 +373,7 @@ class SkyardUI:
         """The skyard command whose output is this view, and how often to reload it (seconds)."""
         pane, rid, tab = key
         p, r = self.project, self.selected()
-        if rid is None or r is None:
+        if rid is None or r is None or (isinstance(r, dict) and r.get("history")):
             return None, 0
         if pane == "projects" and tab == "Graph":
             return (lambda: branch_graph(p)), 10
@@ -447,10 +451,22 @@ class SkyardUI:
             cfg = load_config(r)
             out = [f"project   {r}", f"branch    {cfg['branch']}", f"github    {gh_repo(cfg) or '-'}",
                    f"dev       {cfg['dev_command'] or '(no dev_command)'}",
-                   f"sessions  {len(self.rows['sessions'])} unfinished"
-                   + (f", {self.hidden['sessions']} merged hidden" if self.hidden["sessions"] else ""), ""]
+                   f"sessions  {len([s for s in self.rows['sessions'] if not s.get('history')])} unfinished"
+                   + (f", {self.hidden['sessions']} merged hidden" if self.hidden["sessions"] else "")]
+            month, n, reviews = cost_sum(r, days=30)
+            out.append(f"costs     {money(month)} in the last 30 days ({n} runs, reviews {money(reviews)})"
+                       if n else "costs     none recorded in the last 30 days")
+            out.append("")
             out += [f"{d['deployment']:20} {d['state']:10} {d['url']}" for d in self.rows["deployments"]] or ["(no deployments)"]
             return out
+        if pane == "sessions" and r.get("history"):
+            return ([f"session   {r['session']}   {r.get('title') or ''}",
+                    f"outcome   {r['merge']}" + (f" ({r['commits']} commits)" if r.get("commits") else ""),
+                    f"started   {local_time(r['created']) if r.get('created') else '-'}   "
+                    f"gone {local_time(r['ended']) if r.get('ended') else '-'}",
+                    f"cost      {money(r.get('cost') or 0)} ({r.get('runs') or 0} runs)"]
+                    + ([f"pr        {r['pr']}"] if r.get("pr") else [])
+                    + ["", "Its workspace, branch and conversation are deleted; this line is what remains."])
         if pane == "sessions":
             out = [f"session   {r['session']}   {r['title']}",
                    f"branch    {r['branch']}  ({'-' if r['ahead'] is None else r['ahead']} ahead of {r['base_branch']})"
@@ -460,6 +476,9 @@ class SkyardUI:
                    + (f"   shared {r['shared_url']}" if r.get("shared_url") else "")]
             if r.get("pr"):
                 out.append(f"pr        {r['pr']['url']}")
+            total, n, _ = cost_sum(self.project, r["session"])
+            if n:
+                out.append(f"cost      {money(total)} ({n} finished runs)")
             if load_config(self.project)["review"] and not r.get("is_merged"):
                 base, tip = merge_range(self.project, r["session"])
                 rv = review_for(self.project, base, tip) if tip and base != tip else None

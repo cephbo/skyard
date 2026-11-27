@@ -202,6 +202,65 @@ def costs_log():
     return f"{STATE}/costs.jsonl"
 
 
+_COSTS_CACHE = {"mtime": None, "entries": []}
+
+
+def cost_entries():
+    """The cost ledger's lines (read again only when the file changed: the UI asks often)."""
+    try:
+        mtime = os.stat(costs_log()).st_mtime_ns
+    except OSError:
+        return []
+    if mtime != _COSTS_CACHE["mtime"]:
+        entries = []
+        with open(costs_log(), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and isinstance(e.get("cost", 0), (int, float)):
+                    entries.append(e)
+        _COSTS_CACHE.update(mtime=mtime, entries=entries)
+    return _COSTS_CACHE["entries"]
+
+
+def cost_sum(project, session=None, days=None):
+    """(total cost, runs, review cost) from the ledger, for a project or one of its sessions."""
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days) if days else None
+    total = reviews = 0.0
+    n = 0
+    for e in cost_entries():
+        if e.get("project") != project or (session and e.get("session") != session):
+            continue
+        if since:
+            when = parse_ts(e.get("time"))
+            if when is None or when < since:
+                continue
+        total += e.get("cost") or 0
+        reviews += (e.get("cost") or 0) if e.get("kind") == "review" else 0
+        n += 1
+    return total, n, reviews
+
+
+def money(x):
+    return f"${x:.2f}" if x >= 0.01 or x == 0 else f"${x:.4f}"
+
+
+def run_kind(r):
+    """What a run was: headless, interactive (pi), review, deploy, redeploy, rollback."""
+    if r.get("kind") == "review":
+        return "review"
+    if r.get("kind") == "deploy":
+        task = r.get("task") or ""
+        return r.get("action") or ("rollback" if task.startswith("rollback") else
+                                   "redeploy" if task.startswith("redeploy") else "deploy")
+    return r.get("mode") or "headless"
+
+
+RUN_KINDS = ("headless", "interactive", "review", "deploy", "redeploy", "rollback")
+
+
 def record_cost(rec):
     """One line per finished run with model calls, in a ledger that outlives the run records."""
     u = rec.get("usage") or {}

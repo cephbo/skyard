@@ -4,6 +4,18 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.36.0 (2026-11-27): what a run was, what it cost, what happened to a session
+
+- `skyard runs` has a KIND column: headless, interactive, review, deploy, redeploy or
+  rollback, and `-k <kind>` lists only that kind (`--json` has a `kind` field). Deploy records
+  now say which of the three they were. In `skyard ui` the runs list shows the kind and cost.
+- `skyard ui`: a session's details show what its finished runs cost; a project's details the
+  last 30 days (runs, and reviews apart).
+- Sessions that go (`skyard drop`, or pruned after a merge) leave a line in
+  `/var/lib/skyard/<p>/history.jsonl` with title, outcome, commits, cost, runs and pull
+  request. `skyard sessions -a` lists them at the end, `skyard ui` with `a`, read-only.
+- BACKLOG: another coding agent besides pi.
+
 ## 0.35.1 (2026-11-27)
 
 - `skyard sync <project>` (no session): fetches main from GitHub and checks every session's

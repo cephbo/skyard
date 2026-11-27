@@ -403,6 +403,7 @@ def build_parser():
     s.add_argument("project", nargs="?", help=argparse.SUPPRESS)
     s.add_argument("-a", "--all", action="store_true", help="also runs of merged sessions and older deploys")
     s.add_argument("-n", "--dry-run", action="store_true", help="prune: only show what would go")
+    s.add_argument("-k", "--kind", choices=RUN_KINDS, help="only runs of this kind")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_runs)
 
