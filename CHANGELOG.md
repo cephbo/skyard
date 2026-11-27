@@ -4,6 +4,14 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.34.1 (2026-11-27)
+
+- `skyard images pin --pull` shows what it's doing: "[2/9] <image>" before each pull, Docker's
+  own progress bars at a terminal (one line per image with its time otherwise), and that
+  ctrl+c is safe until the end. Each image is pulled once (a runtime's build and run image are
+  often the same), the agent image first. Before, it pulled quietly and showed nothing for
+  minutes while the multi-GB agent image downloaded.
+
 ## 0.34.0 (2026-11-27): newer images, without updating by themselves
 
 - `skyard images check [--json]`: asks each registry (Docker Hub, ghcr.io, …; a HEAD request
