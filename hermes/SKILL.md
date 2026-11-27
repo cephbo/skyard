@@ -28,7 +28,9 @@ project's repo on the server, you start, follow and report their runs.
 
 ## Overview questions
 
-- What is running or recently finished: `skyard runs` (or `skyard runs <project>`).
+- What is running or recently finished: `skyard runs` (or `skyard runs <project>`),
+  with each run's cost. What the models cost per project: `skyard costs [<project>]
+  [--days N]`.
 - What is deployed, with URLs and state: `skyard deployments`.
 - What waits for the user's approval: `skyard requests`.
 - Open work of a project: `skyard sessions <project>` and `skyard branches <project>`.

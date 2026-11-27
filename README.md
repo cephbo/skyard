@@ -670,6 +670,22 @@ an interactive run by the first thing you wrote in it. The files come from the a
 container, so skyard reads them carefully (no links, size limits) and strips terminal escape
 sequences; entries it doesn't know (a newer pi) are left out rather than failing.
 
+### What it costs
+
+Every model call pi makes is in its session files, with the cost OpenRouter reported for it.
+When a run ends (headless, interactive or a review), skyard adds up its calls: `skyard status
+<run>` shows the cost and tokens (live while it runs), `skyard runs` has a COST column, and
+the run's notification a `cost` field. Each finished run also goes into
+`/var/lib/skyard/costs.jsonl`, which outlives the run records:
+
+```zsh
+skyard costs                 # per project, last 30 days: agents and reviews apart
+skyard costs myapp --days 90
+```
+
+These are the numbers pi wrote, in files the agent can write to; the bill is what the
+OpenRouter key says, which `skyard costs` and `skyard doctor` show too.
+
 ### Sessions, runs and their IDs
 
 The session is what you work with: one task, one branch (`skyard/<session>`; sessions from before

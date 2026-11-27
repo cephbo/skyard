@@ -4,6 +4,17 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.33.0 (2026-11-27): what the models cost (Phase 3)
+
+- When a run ends (headless, interactive, review), skyard adds up the model calls pi recorded
+  in its time window: tokens and the cost OpenRouter reported (rewound branches included).
+  `skyard status` shows it (live while running), `skyard runs` has a COST column, run
+  notifications a `cost` field.
+- Finished runs go into `/var/lib/skyard/costs.jsonl`, kept after run records are pruned.
+  `skyard costs [<project>] [--days N] [--json]`: per project, agents and reviews apart, plus
+  what the OpenRouter key has used. Hermes may run it.
+- Costs start with this version; runs before it have none.
+
 ## 0.32.0 (2026-11-27): fixes from the independent review
 
 All seven findings (R-1 to R-7) were confirmed in the code and are fixed, each with a

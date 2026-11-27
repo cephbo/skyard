@@ -532,6 +532,12 @@ def build_parser():
     s.add_argument("--pull", action="store_true", help="with pin: fetch the newest image of each tag first")
     s.set_defaults(fn=cmd_images)
 
+    s = sub.add_parser("costs", help="model costs of finished runs, per project (agents and reviews)")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--days", type=int, default=30, help="how far back (default 30)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_costs)
+
     s = sub.add_parser("audit", help="show the audit log")
     s.add_argument("name", nargs="?")
     s.add_argument("-n", type=int, default=50)
