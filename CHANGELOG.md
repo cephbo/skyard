@@ -4,6 +4,16 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.29.2 (2026-11-27)
+
+- The proxies' firewall exceptions (SKYARD-ALLOW) are no longer flushed and refilled every time
+  an agent starts: skyard compared them in a different order than `iptables -S` prints them.
+  Running agents could lose the proxies for a moment.
+- `tests/e2e.sh` probes the restricted network right after init, before anything costs money:
+  under gVisor, and on failure under runc too and with diagnostics (Docker's firewall backend,
+  br_netfilter, the network, the chains). It also checks pi's own way to the model: Node in the
+  agent image, with the agents' proxy settings.
+
 ## 0.29.1 (2026-11-27)
 
 - Reviews work: the reviewer's container passed `pi` to pi as an extra argument (the image's
