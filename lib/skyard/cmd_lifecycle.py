@@ -626,6 +626,30 @@ def scheduled_images_check(cfg):
     audit("images_check", updates=sorted(updates), notified=ok)
 
 
+def pull_images(tags):
+    """docker pull each tag once, showing what happens: at a terminal Docker's own progress,
+    otherwise one line per image with its time. Returns the tags that failed."""
+    tty = sys.stdout.isatty()
+    failed = set()
+    say(f"pulling {len(tags)} image(s); nothing in skyard.toml changes before all are here "
+        "(ctrl+c stops it safely)")
+    for i, tag in enumerate(tags, 1):
+        say(f"[{i}/{len(tags)}] {tag}", gap=False)
+        sys.stdout.flush()
+        start = time.monotonic()
+        if tty:
+            rc = subprocess.run(["docker", "pull", tag]).returncode   # Docker's own progress bars
+        else:
+            rc = subprocess.run(["docker", "pull", "-q", tag], stdout=subprocess.DEVNULL).returncode
+        took = int(time.monotonic() - start)
+        if rc != 0:
+            failed.add(tag)
+            say(f"pulling {tag} failed", "warn", gap=False)
+        elif not tty:
+            print(f"  done in {took // 60}m{took % 60:02d}s" if took >= 60 else f"  done in {took}s")
+    return failed
+
+
 def cmd_images(a):
     require_root()
     cfg = load_config()
@@ -656,16 +680,17 @@ def cmd_images(a):
     with open(GLOBAL_CONFIG, encoding="utf-8") as f:
         text = f.read()
     pi_before = pi_version(cfg["image"]) if a.pull and local_digest(cfg["image"].split("@", 1)[0]) else None
-    changed, missing = [], []
+    changed, missing, failed = [], [], set()
+    if a.pull:
+        failed = pull_images(sorted({ref.split("@", 1)[0] for _, _, _, ref in images},
+                                    key=lambda t: t != cfg["image"].split("@", 1)[0]))
     for where, sec, key, ref in images:
         tag = ref.split("@", 1)[0]
         if is_pinned(ref) and not a.pull:
             continue
-        if a.pull:
-            say(f"docker pull {tag}")
-            if subprocess.run(["docker", "pull", "-q", tag], stdout=subprocess.DEVNULL).returncode != 0:
-                missing.append(f"{where}: pulling {tag} failed")
-                continue
+        if tag in failed:
+            missing.append(f"{where}: pulling {tag} failed")
+            continue
         digest = local_digest(tag)
         if not digest:
             missing.append(f"{where}: {tag} isn't here (pull it: skyard images pin --pull)")
