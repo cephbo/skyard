@@ -4,6 +4,15 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.30.1 (2026-11-27)
+
+- Agents of allowlist projects and the reviewer reach the proxies: the proxies ran under gVisor
+  and got their second network (`skyard-restricted`) with `docker network connect` after they
+  started, which gVisor doesn't see. They didn't listen there, so every connection was refused
+  ("Connection error." in reviews). They now get all networks at `docker run`; migration 0007
+  restarts them. Found by the end-to-end test's network probe.
+- `install.sh`, `update.sh` and `tests/run.sh` are executable again (0.30.0 lost the bit).
+
 ## 0.30.0 (2026-11-27): config in sections
 
 - **Breaking:** `skyard.toml` and `project.toml` are in sections: `[agent]`, `[review]`,
