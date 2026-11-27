@@ -165,6 +165,12 @@ Read README.md first: it explains the components, data flows and network limits.
 
 ## Checklists
 
+- **Reviewer:** pi runs with `REVIEWER_PI_FLAGS` (no context files, no project `.pi/`, no
+  extensions/skills, read-only tools) and reads the diff from `/review`, written by root with
+  hooks, external diff and textconv off. Don't give it a shell or the repo's instructions back.
+- **pi's folder** is reset by `reset_pi_dir` before every container start (sessions/ and
+  `PI_SETTINGS_KEPT` only). A new pi setting is kept only if it can't load code or change trust.
+
 - **New setting:** a default in `DEFAULTS` (the internal name the code reads), its place in
   `CONFIG_SCHEMA` (`section.key`), a commented line in `GLOBAL_TEMPLATE`, and `GLOBAL_ONLY` or
   `PROJECT_ONLY` if it belongs in one file. Settable with `skyard config`: also `CONFIG_KEYS`

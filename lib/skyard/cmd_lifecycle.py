@@ -461,6 +461,90 @@ def docker_leftovers():
     return out
 
 
+# --- Images: pinned by digest -------------------------------------------------------------
+# A tag (python:3.12-slim) can point at a new image any day, also a malicious one if its
+# publisher is compromised; skyard-llm-proxy holds the API key. Pinned (tag@sha256:...), skyard
+# runs exactly the image you checked, until you update it with `skyard images pin --pull`.
+
+def configured_images(cfg):
+    """[(where, section, key, ref)] of the images in skyard.toml (runtimes: also the built-in ones)."""
+    out = [("[agent] image", "agent", "image", cfg["image"]),
+           ("[network] llm_proxy_image", "network", "llm_proxy_image", cfg["proxy_image"]),
+           ("[network] egress_proxy_image", "network", "egress_proxy_image", cfg["egress_proxy_image"])]
+    for rt, spec in sorted(cfg["runtimes"].items()):
+        for kind in ("build", "run"):
+            if isinstance(spec.get(kind), str):
+                out.append((f"[runtimes.\"{rt}\"] {kind}", f'runtimes."{rt}"', kind, spec[kind]))
+    return out
+
+
+def is_pinned(ref):
+    return "@sha256:" in ref
+
+
+def local_digest(ref):
+    """repo@sha256:... of an image present here, for ref (tag or digest), or None."""
+    r = subprocess.run(["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", ref],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    try:
+        digests = json.loads(r.stdout.strip() or "[]") or []
+    except ValueError:
+        return None
+    repo = image_repo(ref)
+    for d in digests:
+        if d.split("@", 1)[0] in (repo, f"docker.io/{repo}", f"docker.io/library/{repo}"):
+            return d.split("@", 1)[1]
+    return None
+
+
+def cmd_images(a):
+    require_root()
+    cfg = load_config()
+    images = configured_images(cfg)
+    if a.action != "pin":
+        print(f"{'WHERE':34} {'PINNED':6}  IMAGE")
+        for where, _, _, ref in images:
+            print(f"{where:34} {'yes' if is_pinned(ref) else 'NO':6}  {ref}")
+        loose = [w for w, _, _, r in images if not is_pinned(r)]
+        if loose:
+            print(f"\n{len(loose)} not pinned. Pin what's here: skyard images pin   "
+                  "(with --pull: fetch the newest image of each tag first, then pin)")
+        return
+    with open(GLOBAL_CONFIG, encoding="utf-8") as f:
+        text = f.read()
+    changed, missing = [], []
+    for where, sec, key, ref in images:
+        tag = ref.split("@", 1)[0]
+        if is_pinned(ref) and not a.pull:
+            continue
+        if a.pull:
+            say(f"docker pull {tag}")
+            if subprocess.run(["docker", "pull", "-q", tag], stdout=subprocess.DEVNULL).returncode != 0:
+                missing.append(f"{where}: pulling {tag} failed")
+                continue
+        digest = local_digest(tag)
+        if not digest:
+            missing.append(f"{where}: {tag} isn't here (pull it: skyard images pin --pull)")
+            continue
+        new = f"{tag}@{digest}"
+        if new != ref:
+            text = toml_set(text, sec, key, new)
+            changed.append((where, ref, new))
+    if changed:
+        write_config_file(GLOBAL_CONFIG, text, mode=stat.S_IMODE(os.stat(GLOBAL_CONFIG).st_mode))
+        audit("images_pin", images={w: n for w, _, n in changed})
+        for where, old, new in changed:
+            print(f"{where}: {new}" + (f"\n  (was {old})" if is_pinned(old) else ""))
+        print("Agents, builds and apps use them from their next start; the proxies restart now.")
+        ensure_proxies(load_config(), need_egress=any_egress_allowlist())
+    else:
+        print("Nothing to change: everything here is pinned." if not missing else "Nothing else to pin.")
+    for m in missing:
+        print(f"warning: {m}", file=sys.stderr)
+
+
 def skyard_image_refs():
     """The images skyard is configured to use: agents, runtimes, proxies (globally and per project)."""
     cfgs = [load_config()] + [load_config(p) for p in (os.listdir(PROJECTS_ETC) if os.path.isdir(PROJECTS_ETC) else [])
@@ -879,6 +963,14 @@ def cmd_doctor(a):
     elif cfg["review_model"] == cfg["model"]:
         warn("the reviewer uses the agent's model: it shares the agent's blind spots "
              "(another model family in [review] model is better)")
+
+    # Images pinned by digest (a moving tag could bring a different image)
+    loose = [where for where, _, _, ref in configured_images(cfg) if not is_pinned(ref)]
+    if loose:
+        warn(f"{len(loose)} image(s) not pinned by digest ({', '.join(loose[:3])}"
+             f"{', ...' if len(loose) > 3 else ''}): skyard images pin")
+    else:
+        print("ok    all images pinned by digest")
 
     # The LLM proxy: the API key stays out of agent containers
     if not cfg["llm_proxy"]:
