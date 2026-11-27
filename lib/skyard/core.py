@@ -36,7 +36,7 @@ from typing import Any, NoReturn
 import urllib.error
 import urllib.request
 
-VERSION = "0.29.1"
+VERSION = "0.29.2"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
