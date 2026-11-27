@@ -591,6 +591,55 @@ def unused_images():
     return out
 
 
+def cmd_costs(a):
+    """Model costs of finished runs from the ledger (pi's numbers), per project, agents and
+    reviews apart; and what the OpenRouter key says it has used in total."""
+    if a.name:
+        require_project(a.name)
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=a.days)
+    rows = {}
+    path = costs_log()
+    with open(path, encoding="utf-8") if os.path.exists(path) else open(os.devnull) as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            when = parse_ts(e.get("time"))
+            if when is None or when < since or (a.name and e.get("project") != a.name):
+                continue
+            r = rows.setdefault(e["project"], {"project": e["project"], "runs": 0, "agent": 0.0,
+                                               "reviews": 0.0, "total": 0.0, "input": 0, "output": 0})
+            kind = "reviews" if e.get("kind") == "review" else "agent"
+            cost = float(e.get("cost") or 0)
+            r["runs"] += 1
+            r[kind] += cost
+            r["total"] += cost
+            r["input"] += int(e.get("input") or 0)
+            r["output"] += int(e.get("output") or 0)
+    data = sorted(rows.values(), key=lambda r: -r["total"])
+    if a.json:
+        print(json.dumps({"days": a.days, "projects": data}, indent=2))
+        return
+    if not data:
+        print(f"No model costs recorded in the last {a.days} days.")
+    else:
+        money = lambda x: f"${x:.2f}" if x >= 0.01 or x == 0 else f"${x:.4f}"
+        table = [{"project": r["project"], "runs": str(r["runs"]), "agents": money(r["agent"]),
+                  "reviews": money(r["reviews"]), "total": money(r["total"]),
+                  "tokens": f"{fmt_tokens(r['input'])} in, {fmt_tokens(r['output'])} out"} for r in data]
+        if len(data) > 1:
+            table.append({"project": "all", "runs": str(sum(r["runs"] for r in data)),
+                          "agents": money(sum(r["agent"] for r in data)),
+                          "reviews": money(sum(r["reviews"] for r in data)),
+                          "total": money(sum(r["total"] for r in data)), "tokens": ""})
+        print(f"Model costs of finished runs, last {a.days} days (as pi recorded them):")
+        print_table(table, ["project", "runs", "agents", "reviews", "total", "tokens"])
+    limit = key_limit(load_config())
+    if limit and limit != "none":
+        print(f"\nOpenRouter key, all time: {limit}")
+
+
 def cmd_audit(a):
     require_root()
     if a.name:

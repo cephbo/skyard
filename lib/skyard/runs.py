@@ -326,6 +326,8 @@ def finish_run(run_id, rc, timed_out, output):
 
     rec.update({"status": status, "ended": now(), "exit_code": rc, "ahead": ahead,
                 "message": message})
+    rec["usage"] = run_usage(rec)
+    record_cost(rec)
     warnings = list(export_warnings)
     if ahead is None:
         warnings.append("could not export the branch from the workspace (see skyard logs); "

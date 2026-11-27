@@ -178,9 +178,9 @@ def cmd_runs(a):
     if a.json:
         print(json.dumps(recs, indent=2, ensure_ascii=False))
         return
-    rows = [{**r, "started": r["started"][:16].replace("T", " "),
+    rows = [{**r, "started": r["started"][:16].replace("T", " "), "cost": fmt_cost(r.get("usage")),
              "task": run_label(r)[:40]} for r in recs]
-    print_table(rows, ["run", "project", "session", "status", "started", "task"])
+    print_table(rows, ["run", "project", "session", "status", "started", "cost", "task"])
 
 
 def cmd_status(a):
@@ -212,6 +212,10 @@ def cmd_status(a):
     print(f"status:  {rec['status']}")
     print(f"model:   {rec['model']}")
     print(f"started: {rec['started']}   ended: {rec['ended'] or '-'}")
+    live = rec["status"] in ("running", "detached") and rec.get("kind") != "review"
+    cost = usage_line(run_usage(rec) if live else rec.get("usage"))
+    if cost:
+        print(f"cost:    {cost}" + ("  (so far)" if live else ""))
     if rec["ahead"] is not None:
         print(f"branch:  {rec['branch']} ({rec['ahead']} commit(s) ahead)")
     if rec.get("pr_url"):
