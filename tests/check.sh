@@ -21,6 +21,12 @@ open(sys.argv[1], "w").write("".join(open(f"lib/skyard/{n}.py").read() for n in 
 EOF
 cp bin/skyard-gate "$tmp/skyard_gate.py"
 
+step "executable scripts"
+# every tracked file starting with #! must be executable (a copy can lose the bit)
+bad=$(git ls-files 2>/dev/null | while read -r f; do
+    [ -f "$f" ] && [ "$(head -c2 "$f")" = "#!" ] && [ ! -x "$f" ] && echo "$f"; done)
+if [ -n "$bad" ]; then printf 'not executable: %s\n' $bad; fail=1; else echo ok; fi
+
 step "syntax"
 python3 -m py_compile "$tmp/skyard.py" "$tmp/skyard_gate.py" bin/skyard && echo ok || fail=1
 

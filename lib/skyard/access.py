@@ -133,11 +133,14 @@ def write_state_file(path, text, mode=0o644):
 
 
 def start_proxy(cfg, name, image, mounts, command, networks, env_file=None, label=""):
-    """(Re)start a proxy container on the given networks {net: ip}; the first is its way out."""
+    """(Re)start a proxy container on the given networks {net: ip}; the first is its way out.
+    All networks are given to docker run: gVisor doesn't see a network connected later (the
+    sandbox's own network stack is set up at start), so the proxy wouldn't listen there."""
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-    nets = list(networks.items())
-    args = ["run", "-d", "--name", name, "--restart", "unless-stopped", "--runtime", cfg["runtime"],
-            "--network", nets[0][0], "--ip", nets[0][1], "--read-only",
+    args = ["run", "-d", "--name", name, "--restart", "unless-stopped", "--runtime", cfg["runtime"]]
+    for net, ip in networks.items():
+        args += ["--network", f"name={net},ip={ip}"]
+    args += ["--read-only",
             "--tmpfs", "/tmp:rw,size=16m", "--tmpfs", "/data:rw,size=16m", "--tmpfs", "/config:rw,size=16m",
             "--user", "65534:65534", "--cap-drop=ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "256", "--memory", "256m", "--label", f"skyard.proxy={label}",
@@ -147,8 +150,6 @@ def start_proxy(cfg, name, image, mounts, command, networks, env_file=None, labe
     for src, dst in mounts:
         args += ["-v", f"{src}:{dst}:ro"]
     docker(*args, image, *command)
-    for net, ip in nets[1:]:
-        docker("network", "connect", "--ip", ip, net, name)
 
 
 def allow_set(rules):
