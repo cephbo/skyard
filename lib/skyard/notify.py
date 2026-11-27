@@ -4,7 +4,7 @@
 
 # --- Notifications -----------------------------------------------------------
 
-RUN_FIELDS = ("run", "project", "session", "branch", "status", "ahead", "task", "message", "pr_url",
+RUN_FIELDS = ("run", "project", "session", "branch", "status", "ahead", "task", "message", "pr_url", "cost",
               "warning", "started", "ended")
 
 
@@ -13,7 +13,7 @@ def run_payload(rec):
     return {"event": "run_finished", "run": rec["run"], "project": rec["project"],
             "session": rec["session"], "branch": rec["branch"], "status": rec["status"],
             "ahead": rec["ahead"] or 0, "task": task[:500], "message": rec["message"] or "",
-            "pr_url": rec.get("pr_url") or "",
+            "pr_url": rec.get("pr_url") or "", "cost": fmt_cost(rec.get("usage")),
             "warning": rec.get("warning") or "",
             "started": rec["started"], "ended": rec["ended"]}
 

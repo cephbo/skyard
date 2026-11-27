@@ -71,9 +71,13 @@ def pi_sessions_root(name, session):
 
 
 def pi_files(name, session):
+    return jsonl_files(pi_sessions_root(name, session))
+
+
+def jsonl_files(root):
+    """The .jsonl files pi wrote under root (a sessions folder), without following symlinks."""
     files = []
-    root = pi_sessions_root(name, session)
-    if root is None:
+    if root is None or os.path.islink(root) or not os.path.isdir(root):
         return files
     for top, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(top, d))]
@@ -151,6 +155,83 @@ def pi_messages(name, session, since=None, until=None):
             out.append((when, e["message"]))
     out.sort(key=lambda x: x[0])
     return out
+
+
+# --- Model usage and cost -----------------------------------------------------------------
+# pi records each model call in its session files: tokens, and the cost OpenRouter reported
+# for it. A run's usage is the sum of the calls in its time window, rewound branches included
+# (they were paid for). The files are the agent's, so these are its numbers: good for "what
+# did this cost", while the OpenRouter key's usage (skyard doctor, skyard costs) is the bill.
+
+USAGE_KEYS = ("calls", "input", "output", "cache_read", "cache_write", "cost")
+
+
+def usage_totals(files, since=None, until=None):
+    tot: dict[str, float] = dict.fromkeys(USAGE_KEYS, 0)
+    num = lambda x: x if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x < 1e12 else 0
+    for path in files:
+        for e in read_jsonl(path):
+            m = e.get("message") if e.get("type") == "message" else None
+            if not isinstance(m, dict) or m.get("role") != "assistant" or not isinstance(m.get("usage"), dict):
+                continue
+            when = parse_ts(e.get("timestamp"))
+            if when is None or (since and when < since) or (until and when > until):
+                continue
+            u = m["usage"]
+            cost = u.get("cost") if isinstance(u.get("cost"), dict) else {}
+            if not any(num(v) for v in (u.get("input"), u.get("output"), cost.get("total"))):
+                continue   # nothing usable in it
+            tot["calls"] += 1
+            tot["input"] += num(u.get("input"))
+            tot["output"] += num(u.get("output"))
+            tot["cache_read"] += num(u.get("cacheRead"))
+            tot["cache_write"] += num(u.get("cacheWrite"))
+            tot["cost"] += num(cost.get("total"))
+    tot["cost"] = round(tot["cost"], 6)
+    return tot
+
+
+def run_usage(rec):
+    """The model usage of a run (live for a running one), or None for runs without pi."""
+    if rec.get("kind") == "deploy" or not os.path.isdir(sess_dir(rec["project"], rec["session"])):
+        return rec.get("usage")
+    return usage_totals(pi_files(rec["project"], rec["session"]), *run_window(rec))
+
+
+def costs_log():
+    return f"{STATE}/costs.jsonl"
+
+
+def record_cost(rec):
+    """One line per finished run with model calls, in a ledger that outlives the run records."""
+    u = rec.get("usage") or {}
+    if not u.get("calls"):
+        return
+    line = {"time": rec.get("ended") or now(), "project": rec["project"], "session": rec.get("session"),
+            "run": rec["run"], "kind": rec.get("kind") or rec.get("mode"), "model": rec.get("model"),
+            **{k: u.get(k, 0) for k in USAGE_KEYS}}
+    os.makedirs(STATE, exist_ok=True)
+    fd = os.open(costs_log(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
+def fmt_cost(u):
+    if not u or not u.get("calls"):
+        return "-"
+    c = u.get("cost") or 0
+    return f"${c:.4f}" if c < 0.01 else f"${c:.2f}"
+
+
+def fmt_tokens(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.1f}k" if n >= 1e3 else str(int(n))
+
+
+def usage_line(u):
+    if not u or not u.get("calls"):
+        return None
+    return (f"{fmt_cost(u)}  ({u['calls']} model calls, {fmt_tokens(u['input'])} in, "
+            f"{fmt_tokens(u['output'])} out, {fmt_tokens(u['cache_read'])} from cache)")
 
 
 def content_parts(content):

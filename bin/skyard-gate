@@ -42,6 +42,7 @@ FLAGS = {
     "logs":      ({"-n", "--tail", "-s", "--service"}, {"--deploy"}),
     "sync":      (set(), set()),
     "audit":     ({"-n"}, JSON),
+    "costs":     ({"--days"}, JSON),
     "config":    (set(), JSON),
     "doctor":    (set(), {"--fix"}),
     "deploy":    (set(), WAIT | JSON),

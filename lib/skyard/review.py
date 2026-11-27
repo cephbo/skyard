@@ -148,6 +148,7 @@ def review_worker(name, rid):
     base, tip = run["base"], run["tip"]
     work = tempfile.mkdtemp(dir=TMP_DIR, prefix="review-")
     status, message, rc = "failed", "", None
+    usage = None
     try:
         repo, pi = f"{work}/repo", f"{work}/pi"
         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", f"safe.directory={gitdir(name)}", "clone",
@@ -187,14 +188,16 @@ def review_worker(name, rid):
                 err = clean_text(f.read()[-2000:]).strip()
             message = (f"the reviewer gave no answer (exit code {rc})" + (f":\n{err}" if err else ""))
         message = text[-4000:] or message
+        usage = usage_totals(jsonl_files(f"{work}/pi/sessions"))   # its pi folder is thrown away next
     except (OSError, subprocess.CalledProcessError, SystemExit, DeployError) as e:
         message = f"the review could not run: {e}"
     finally:
         shutil.rmtree(work, ignore_errors=True)
     run = load_run(rid)
     run.update({"status": {"pass": "done", "block": "blocked"}.get(status, "failed"), "ended": now(),
-                "exit_code": rc, "message": message, "verdict": status})
+                "exit_code": rc, "message": message, "verdict": status, "usage": usage})
     write_json(run_path(rid), run)
+    record_cost(run)
     rec = read_json(review_path(name, base, tip)) or {}
     rec.update({"status": status, "ended": run["ended"]})
     write_json(review_path(name, base, tip), rec)
