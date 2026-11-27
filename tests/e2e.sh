@@ -116,10 +116,11 @@ mkdir -p "$seed"
 cat > "$seed/deploy.toml" <<'EOF'
 [services.web]
 runtime = "python3.12"
-start   = "python -m http.server $PORT --bind 0.0.0.0"
+start   = "python -m http.server $PORT --bind 0.0.0.0 --directory public"   # only public/, not the repo
 health  = "/"
 EOF
-echo '<h1>skyard e2e v1</h1>' > "$seed/index.html"
+mkdir -p "$seed/public"
+echo '<h1>skyard e2e v1</h1>' > "$seed/public/index.html"
 git -C "$seed" init -q -b main
 git -C "$seed" -c user.name=e2e -c user.email=e2e@localhost add -A
 git -C "$seed" -c user.name=e2e -c user.email=e2e@localhost commit -qm "v1"
@@ -242,7 +243,7 @@ fi
 
 log "headless agent run"
 "$SK" run "$P" -t "e2e change" --json -p \
-    "In index.html, replace 'skyard e2e v1' with 'skyard e2e v2'. Change nothing else. Commit the change." \
+    "In public/index.html, replace 'skyard e2e v1' with 'skyard e2e v2'. Change nothing else. Commit the change." \
     | tee "$WORK/run.json"
 RUN=$(json "$WORK/run.json" 'd["run"]')
 S=$(json "$WORK/run.json" 'd["session"]')
