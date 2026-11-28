@@ -75,6 +75,17 @@ print("approved request:", merge(s3, skip=True).strip().splitlines()[0])
 del os.environ["SKYARD_APPROVED"]
 print("audited:", any(json.loads(l).get("action") == "tests_skipped" for l in open(A.AUDIT_LOG)) if hasattr(A, "AUDIT_LOG") else "n/a")
 
+print("--- a running test isn't stale while its worker holds the lock")
+rid = "lk" + A.secrets.token_hex(3)
+A.write_json(A.run_path(rid), {"run": rid, "kind": "test", "project": "app", "session": s3, "status": "running", "mode": "test", "started": A.now(), "task": "lock check"})
+lock = os.open(A.run_path(rid, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+A.fcntl.flock(lock, A.fcntl.LOCK_EX)
+import subprocess as _sp
+child = _sp.run([sys.executable, "-c", "import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDWR)\ntry:\n fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('stale')\nexcept OSError: print('held')", A.run_path(rid, "lock")], capture_output=True, text=True)
+print("another process sees it held:", child.stdout.strip())
+os.close(lock)
+print("after the worker is gone:", A.run_is_stale(A.read_json(A.run_path(rid))))
+
 print("--- runs -k test")
 txt = out(A.cmd_runs, ns(name="app", project=None, all=True, json=False, kind="test"))
 print("only tests:", all(" test " in l for l in txt.strip().splitlines()[1:]), len(txt.strip().splitlines()) - 1)

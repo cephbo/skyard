@@ -4,6 +4,14 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.39.2 (2026-11-28)
+
+- Tests before merge: a test run that was still running counted as dead (its worker holds the
+  run's lock file, like a review's, but the check looked at the session's lock), so `skyard
+  wait` and the merge called running tests failed. They only worked when they had finished
+  before anyone looked.
+- `tests/e2e.sh` shows the output when the planted change's tests fail.
+
 ## 0.39.1 (2026-11-27)
 
 - Postgres: a new server counts as ready only once it answers over TCP. On its first start the

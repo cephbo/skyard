@@ -23,7 +23,7 @@ def run_is_stale(rec):
     """A run marked running whose session lock nobody holds (worker died)."""
     if rec["status"] != "running":
         return False
-    if rec.get("kind") == "review":
+    if rec.get("kind") in ("review", "test"):   # their worker holds the run's own lock file
         try:
             fd = os.open(run_path(rec["run"], "lock"), os.O_RDWR)
         except OSError:
