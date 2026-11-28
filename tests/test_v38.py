@@ -44,17 +44,22 @@ r, log = deploy("staging")
 print("staging:", r["status"], "| DATABASE_URL not asked for:", "DATABASE_URL" not in (r["message"] or ""))
 d = dk()
 pg = d["containers"]["skyard-pg-db-test"]
-print("server: gVisor:", "runsc" in pg["args"], "| labels:", pg["labels"].get("skyard.postgres"),
+net = d["networks"]["skyard-pg-db-test"]
+print("isolated bridge:", net.get("options"), "| firewall:", [l.split(" ", 1)[1] for l in open(os.environ["FAKE_DOCKER_STATE"] + ".hostcmds") if "SKYARD-PG" in l and " -A " in l])
+print("server: gVisor:", "runsc" in pg["args"], "| password from a file:", pg["envfile"].get("POSTGRES_PASSWORD") is not None,
+      "| labels:", pg["labels"].get("skyard.postgres"),
       "| network internal:", d["networks"]["skyard-pg-db-test"]["internal"], "| dbs:", pg["dbs"], "| roles:", pg["roles"])
 web = [c for c in d["containers"].values() if c["labels"].get("skyard.service") == "web"][0]["args"]
-url = [e for e in argval(web, "-e") if e.startswith("DATABASE_URL=")][0]
+webc = [c for c in d["containers"].values() if c["labels"].get("skyard.service") == "web"][0]
+url = "DATABASE_URL=" + webc["envfile"]["DATABASE_URL"]
+print("not on the command line:", not any("DATABASE_URL" in x or "POSTGRES_PASSWORD" in x for c in d["containers"].values() for x in c["args"]))
 print("app: networks:", [n for n in argval(web, "--network")], "| host:", [h for h in argval(web, "--add-host") if h.startswith("postgres:")],
       "| url:", url.split("@")[1])
-print("seeded once:", len(d["seeds"]), "| seed sees DATABASE_URL:", any(e.startswith("DATABASE_URL=") for e in argval(d["seeds"][0], "-e")),
+print("seeded once:", len(d["seeds"]), "| seed sees DATABASE_URL:", any(e.startswith("envfile:DATABASE_URL=") for e in d["seeds"][0]),
       "| state:", bool(A.instance_state("db", "staging").get("seeded")))
 r, _ = deploy("staging")
 print("redeploy:", r["status"], "| no second seed:", len(dk()["seeds"]) == 1, "| same password:",
-      [e for e in argval([c for c in dk()["containers"].values() if c["labels"].get("skyard.service") == "web"][0]["args"], "-e") if e.startswith("DATABASE_URL=")][0] == url)
+      "DATABASE_URL=" + [c for c in dk()["containers"].values() if c["labels"].get("skyard.service") == "web"][0]["envfile"]["DATABASE_URL"] == url)
 
 print("--- a preview: its own database, a copy of staging's")
 cfg = A.load_config("db")
@@ -65,6 +70,8 @@ r, log = deploy(f"preview-{s}")
 pg = dk()["containers"]["skyard-pg-db-test"]
 print("preview:", r["status"], "| dbs:", sorted(pg["dbs"]), "| copied from staging:", any("pg_dump -U postgres --no-owner --no-acl staging" in x for x in pg["dumps"]))
 print("previews aren't seeded:", len(dk()["seeds"]) == 1)
+print("R-4: a preview's build is its own release:", r["release"].endswith("-preview"),
+      "| caches:", sorted(os.listdir(f"{A.CACHE_ROOT}/db")) if os.path.isdir(f"{A.CACHE_ROOT}/db") else None)
 A.drop_preview("db", s)
 print("dropped preview: dbs:", sorted(dk()["containers"]["skyard-pg-db-test"]["dbs"]),
       "| creds gone:", not os.path.exists(f"{A.pg_state_dir('db')}/preview-{s}.json"))

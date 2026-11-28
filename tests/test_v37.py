@@ -75,6 +75,41 @@ print("approved request:", merge(s3, skip=True).strip().splitlines()[0])
 del os.environ["SKYARD_APPROVED"]
 print("audited:", any(json.loads(l).get("action") == "tests_skipped" for l in open(A.AUDIT_LOG)) if hasattr(A, "AUDIT_LOG") else "n/a")
 
+print("--- R-1: the tests are main's: a session can't change them to pass")
+# main has [test] now (s2 brought it): "test -f ok.txt"
+s5 = A.create_session("app", cfg, "weaken", auto_title=False)[0]
+commit_in(s5, "deploy.toml", SVC + f'[test]\nruntime = "{rt}"\ncommand = "true"\n')
+m = merge(s5)
+print("changed [test]:", "changes or removes [test]" in m, "| merged:", "Merged" in m)
+s6 = A.create_session("app", cfg, "remove", auto_title=False)[0]
+commit_in(s6, "deploy.toml", SVC)
+print("removed [test]:", "changes or removes [test]" in merge(s6))
+s7 = A.create_session("app", cfg, "break", auto_title=False)[0]
+m7 = A.require_session("app", s7)
+sh("git rm -q ok.txt && git commit -qm 'drop ok.txt'", A.ws_dir("app", s7))
+A.export_branch("app", s7, m7, A.load_config("app"))
+rec = A.maybe_test("app", s7)
+run = A.load_run(rec["run"])
+print("main's command on the merge:", run["spec"]["command"], "| tree is the merge:", run["tree"] != run["tip"])
+A.test_worker("app", rec["run"])
+print("so removing what the test checks fails:", A.load_run(rec["run"])["verdict"])
+os.environ["SKYARD_APPROVED"] = "abc123"
+print("with --skip-tests (a code):", merge(s5, skip=True).strip().splitlines()[-1][:40])
+del os.environ["SKYARD_APPROVED"]
+
+print("--- R-3: the merge takes exactly the tip its checks judged")
+s8 = A.create_session("app", cfg, "race", auto_title=False)[0]
+commit_in(s8, "r1.txt")
+_gate = A.review_gate
+def sneaky(*a, **k):
+    commit_in(s8, "r2.txt")   # a run finishing while the checks run
+    return None
+A.review_gate = sneaky
+A.test_gate = lambda *a, **k: None
+m8 = merge(s8)
+print("new commit meanwhile:", "got new commits while its checks ran" in m8, "| merged:", "Merged" in m8)
+A.review_gate = _gate
+
 print("--- a running test isn't stale while its worker holds the lock")
 rid = "lk" + A.secrets.token_hex(3)
 A.write_json(A.run_path(rid), {"run": rid, "kind": "test", "project": "app", "session": s3, "status": "running", "mode": "test", "started": A.now(), "task": "lock check"})

@@ -126,12 +126,18 @@ if cmd == "image" and args[1:2] == ["inspect"] and "{{json .RepoDigests}}" in ar
 if cmd == "run":
     name = args[args.index("--name") + 1] if "--name" in args else None
     lab = labels_of(args)
+    envfile = {}   # what --env-file gave the container (skyard deletes the file afterwards)
+    if "--env-file" in args:
+        for line in open(args[args.index("--env-file") + 1]).read().splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                envfile[k] = v
     if "-d" in args:
         if name in s["containers"]:
             print(f"Conflict. The container name {name} is already in use", file=sys.stderr)
             sys.exit(125)
         s["seq"] += 1
-        s["containers"][name] = {"name": name, "labels": lab, "state": "running", "args": args}
+        s["containers"][name] = {"name": name, "labels": lab, "state": "running", "args": args, "envfile": envfile}
         save(s)
         print(f"id{s['seq']}")
         sys.exit(0)
@@ -150,7 +156,7 @@ if cmd == "run":
                 open(os.path.join(host, os.path.basename(dest)), "w").write("fake archive")
             sys.exit(0)
         if name and name.startswith("skyard-seed-"):
-            s.setdefault("seeds", []).append(args)
+            s.setdefault("seeds", []).append(args + [f"envfile:{k}={v}" for k, v in envfile.items()])
             save(s)
             sys.exit(int(os.environ.get("FAKE_SEED_EXIT", "0")))
         if lab.get("skyard.review"):
@@ -300,6 +306,13 @@ if cmd == "kill":
 if cmd == "network":
     sub = args[1]
     if sub == "inspect":
+        if "-f" in args and ".Options" in args[args.index("-f") + 1]:
+            net = args[-1]
+            if net not in s["networks"]:
+                sys.exit(1)
+            key = args[args.index("-f") + 1].split('"')[1]
+            print(s["networks"][net].get("options", {}).get(key, "<no value>"))
+            sys.exit(0)
         if "-f" in args and "IPAM.Config" in args[args.index("-f") + 1]:
             net = args[-1]
             if net not in s["networks"]:
@@ -336,7 +349,8 @@ if cmd == "network":
         sys.exit(0)
     if sub == "create":
         subnet = args[args.index("--subnet") + 1]
-        s["networks"][args[-1]] = {"subnet": subnet, "internal": "--internal" in args}
+        s["networks"][args[-1]] = {"subnet": subnet, "internal": "--internal" in args,
+                                   "options": dict(args[i + 1].split("=", 1) for i, x in enumerate(args) if x == "-o")}
         save(s)
         sys.exit(0)
     if sub == "rm":

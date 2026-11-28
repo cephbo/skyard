@@ -7,6 +7,8 @@
 #   br-skyard-r agents of projects with egress = "allowlist": only the model and egress
 #              proxies (SKYARD-ALLOW, filled by skyard), nothing else
 #   SKYARD-ALLOW  the way to the proxies (model API, egress allowlist) for both agent networks
+#   SKYARD-PG  the way to each Postgres server, on its own bridge (no other traffic there: an
+#              app can't reach another deployment's containers through the database network)
 #   br-hermes  Hermes: internet, plus SSH on the host (for skyard-gate)
 #   APPS       deployed apps (one network per instance, inside this range): internet
 #              only, plus their own network; Docker keeps different app networks apart
@@ -40,6 +42,8 @@ iptables -C DOCKER-USER -j SKYARD-FWD 2>/dev/null || iptables -I DOCKER-USER -j 
 iptables -N SKYARD-SHARE 2>/dev/null || true
 # The proxies' addresses (written by skyard when it starts them); also kept.
 iptables -N SKYARD-ALLOW 2>/dev/null || true
+# The Postgres servers' addresses (written by skyard when it starts one); also kept.
+iptables -N SKYARD-PG 2>/dev/null || true
 
 # Replies to allowed connections always pass.
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
@@ -47,6 +51,8 @@ iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 
 # Agents to the LLM proxy and the egress proxy (the only containers they may reach).
 iptables -A SKYARD-FWD -j SKYARD-ALLOW
+# Apps to their Postgres server (port 5432 of the server, on the server's bridge, nothing else).
+iptables -A SKYARD-FWD -j SKYARD-PG
 
 # Into the agent containers: nothing from outside, except the dev servers of interactive
 # sessions. They are published on 127.0.0.1 (reached through the host, not forwarded) and on

@@ -76,7 +76,10 @@ sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@
   `install.sh` uses it as it is.
 - **gVisor** comes from gVisor's apt repository (`https://storage.googleapis.com/gvisor/releases`,
   signed with `https://gvisor.dev/archive.key`): the package `runsc`, updated by
-  `apt upgrade` like everything else.
+  `apt upgrade` like everything else. Its key decides what becomes the sandbox of everything,
+  so `install.sh` checks its fingerprint against the one pinned in the script
+  (`GVISOR_KEY_FPR`) and stops if it differs. `SKYARD_GVISOR_KEY_FPR=<fingerprint>` overrides
+  the pin, for a key you checked yourself.
 - **ufw / firewalld:** skyard doesn't need them. If one is active, it filters as well as
   `host.nft`, so it has to allow the same (SSH, and 80/443 for a router with TLS).
 - **AppArmor** (on by default on Ubuntu) works with gVisor and Docker as it is.

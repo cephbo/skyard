@@ -97,7 +97,10 @@ skyard merge myapp <session>                    # staging follows; prod: skyard 
   in `/srv/skyard/releases`.
 - **App containers** run a release: read-only, unprivileged, each environment in its own network
   from the app pool (`10.234.0.0/16`), published only on `127.0.0.1`. Static parts are served
-  straight from the release folder.
+  straight from the release folder. Apps with a database also join their Postgres server's
+  network, where they can reach the server's port and nothing else (staging and previews share
+  a server, but not each other). Releases of staging and prod are built with their own download
+  cache; previews and tests use another one, so unreviewed code can't plant a package there.
 - **gVisor.** Agent, build and app containers run under gVisor (`[agent] runtime = "runsc"`), which gives
   each container its own kernel in user space instead of the host's. Escaping a container then
   takes a bug in gVisor and one in the host kernel. Other containers on the host (Hermes, the
@@ -274,13 +277,16 @@ can be misled, and limits what that can cost:
   port 80, with the URL's own `Host`. Deploy builds keep normal internet access. Running session
   containers change with their next start.
 - **Tests before merge**, when the app has them: a `[test]` section in `deploy.toml` names a
-  runtime and a command (`pip install -r requirements.txt && python -m pytest -q`). skyard runs
-  it on the session branch's tip in a container like a build's (the runtime's build image,
-  internet, the project's cache, no secrets, no app environment), by itself after runs with
-  commits; `skyard test <p> <session>` runs it again (`-w` waits). `skyard merge` needs it to
-  pass for exactly that tip; `--skip-tests` goes ahead anyway with an authenticator code.
-  Without `[test]` the merge goes ahead with a note. Failing tests are notified; sessions show
-  `✗ tests` or `… testing`, and `skyard runs -k test` lists the runs.
+  runtime and a command (`pip install -r requirements.txt && python -m pytest -q`). The command
+  is always **main's**, and it runs on **what the merge would write** (main's tip merged with the
+  session's), in a container like a build's (the runtime's build image, internet, the sessions'
+  download cache, no secrets, no app environment). So a session can't make its own gate pass:
+  one that changes or removes `[test]` needs `--skip-tests` (an authenticator code), and a new
+  commit on either side means a new run. Tests start by themselves after runs with commits;
+  `skyard test <p> <session>` runs them again (`-w` waits). The merge then takes exactly the
+  commit its checks judged: one that lands meanwhile stops it. Without `[test]` on main the
+  merge goes ahead with a note. Failing tests are notified; sessions show `✗ tests` or
+  `… testing`, and `skyard runs -k test` lists the runs.
 - **AI review before merge and prod**, per project: `skyard config <p> set review.enabled true`. A
   separate reviewer (pi in its own container, on a clean read-only checkout, fresh context)
   looks at a change for security problems and bugs and ends with `VERDICT: PASS` or `BLOCK`.
@@ -380,6 +386,7 @@ migrations/                      one-time steps that update.sh runs on existing 
 tests/                           scenario scripts with a fake docker (run.sh), static checks
                                  (check.sh), end-to-end test on a real host (e2e.sh)
 docs/install.md, docs/architecture.puml   installing a host; the architecture diagram's source
+.github/workflows/tests.yml      the tests on GitHub, for release tags (and by hand)
 CHANGELOG.md                     what changed in each version, and what to do when updating
 ```
 
@@ -928,6 +935,9 @@ server reloads at once.
 ```zsh
 tests/run.sh
 ```
+
+GitHub runs `tests/run.sh` and `tests/check.sh` for every release tag (`v*`), and by hand for
+any branch (Actions → tests → Run workflow); see `.github/workflows/tests.yml`.
 
 Scenario scripts that run the CLI against a fake `docker` (and fake `iptables`, `nft` and
 `systemctl`), with every path skyard uses pointing into a temporary directory: no Docker, no

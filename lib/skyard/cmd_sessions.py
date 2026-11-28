@@ -315,7 +315,8 @@ def session_rows(name, show_all=False, history=False):
         if m["ahead"] and not m["is_merged"]:
             base, tip = merge_range(name, m["session"])
             if tip and base != tip:
-                tr = test_for(name, base, tip)
+                head, _ = test_range(name, m["session"])
+                tr = test_for(name, head, tip) if head else None
                 m["tests"] = tr["status"] if tr else None
                 rv = review_for(name, base, tip) if review_on else None
                 m["review"] = rv["status"] if rv else None

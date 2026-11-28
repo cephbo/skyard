@@ -27,6 +27,8 @@
 set -Eeuo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Fingerprint of gVisor's apt signing key (https://gvisor.dev/archive.key), checked before use.
+GVISOR_KEY_FPR=""
 ADMINS="${SKYARD_ADMIN:-${SUDO_USER:-}}"
 if id hermes >/dev/null 2>&1; then HERMES="${SKYARD_HERMES:-1}"; else HERMES="${SKYARD_HERMES:-0}"; fi
 APP_DOMAIN="${SKYARD_APP_DOMAIN:-}"
@@ -55,6 +57,14 @@ esac
 [ -z "$ROUTER" ] || [ "$ROUTER" = caddy ] || die "SKYARD_ROUTER: only \"caddy\" (or leave it out)"
 [ -z "$TLS_EMAIL" ] || [ "$ROUTER" = caddy ] || die "SKYARD_TLS_EMAIL needs SKYARD_ROUTER=caddy"
 [ -z "$APP_DOMAIN" ] || [[ "$APP_DOMAIN" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$ ]] || die "SKYARD_APP_DOMAIN: not a domain"
+# These end up in firewall rules and in authorized_keys: only plain addresses and networks.
+IPV4='(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}'
+is_ip()   { [[ "$1" =~ ^${IPV4}$ ]] || [[ "$1" =~ ^[0-9A-Fa-f:]{2,39}$ && "$1" == *:* ]]; }
+is_cidr() { [[ "$1" =~ ^${IPV4}/([0-9]|[12][0-9]|3[0-2])$ ]]; }
+is_ip "$EDGE_IP"        || die "SKYARD_EDGE_IP: not an IP address ($EDGE_IP)"
+is_cidr "$HERMES_NET"   || die "SKYARD_HERMES_NET: not an IPv4 network like 172.31.0.0/24 ($HERMES_NET)"
+is_cidr "$AGENT_SUBNET" || die "SKYARD_AGENT_SUBNET: not an IPv4 network like 172.30.0.0/24 ($AGENT_SUBNET)"
+[ -z "$TLS_EMAIL" ] || [[ "$TLS_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "SKYARD_TLS_EMAIL: not an email address"
 [ -f "$REPO/bin/skyard" ] || die "run it from the skyard repo (bin/skyard not found next to install.sh)"
 if [ -d /opt/agents ] || [ -d /etc/agents ]; then
   die "found an old 'agents' setup (/opt/agents or /etc/agents); this installer only sets up new hosts"
@@ -107,9 +117,20 @@ if [ "$GVISOR" = 1 ] && [ "$DISTRO" = debian ]; then
   if command -v runsc >/dev/null; then
     note "runsc $(runsc --version 2>/dev/null | head -1 | awk '{print $3}') installed"
   else
-    # gVisor's own apt repository (https://gvisor.dev/docs/user_guide/install/), with its key
+    # gVisor's own apt repository (https://gvisor.dev/docs/user_guide/install/). Its key decides
+    # what runs as the sandbox of everything, so it has to be the key we know, not just whatever
+    # gvisor.dev serves today: its fingerprint is pinned here (SKYARD_GVISOR_KEY_FPR overrides).
     command -v gpg >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gnupg >/dev/null
-    curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+    key=$(mktemp)
+    curl -fsSL https://gvisor.dev/archive.key -o "$key"
+    got=$(gpg --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    want="${SKYARD_GVISOR_KEY_FPR:-$GVISOR_KEY_FPR}"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+      rm -f "$key"
+      die "gVisor's apt key has the fingerprint ${got:-?}, expected ${want:-(none pinned yet)}. Check it (gvisor.dev, a second network), then re-run with SKYARD_GVISOR_KEY_FPR=<fingerprint>"
+    fi
+    gpg --dearmor --yes -o /usr/share/keyrings/gvisor-archive-keyring.gpg "$key"
+    rm -f "$key"
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" \
       >/etc/apt/sources.list.d/gvisor.list
     apt-get update -qq
@@ -217,6 +238,7 @@ if [ -f /etc/nftables.d/host.nft ]; then
 else
   install -m 644 "$REPO/nftables/host.nft" /etc/nftables.d/host.nft
   lan=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')
+  [[ "$lan" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || lan=""
   [ -n "$lan" ] && sed -i -E "s|^define LAN  = \"[^\"]*\"|define LAN  = \"$lan\"|" /etc/nftables.d/host.nft
   [ "$EDGE_IP" != 127.0.0.1 ] && sed -i -E "s|^define EDGE = [^ ]+|define EDGE = $EDGE_IP|" /etc/nftables.d/host.nft
   # shellcheck disable=SC2016  # $LAN is nft's, not the shell's

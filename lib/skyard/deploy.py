@@ -298,12 +298,15 @@ def effective_env(name, env):
     return own
 
 
-def write_runtime_env(name, inst):
-    """A private temp copy of the effective variables, for docker --env-file."""
+def write_runtime_env(name, inst, extra=None):
+    """A private temp copy of the effective variables, for docker --env-file. extra: values
+    skyard sets (DATABASE_URL), which win over the user's; they stay off the command line,
+    which other users on the host can read."""
     os.makedirs(TMP_DIR, mode=0o700, exist_ok=True)
     fd, path = tempfile.mkstemp(dir=TMP_DIR, prefix=f"env-{name}-{inst}-")
+    env = {**(effective_env(name, instance_env(inst)) if name else {}), **(extra or {})}
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        for k, v in sorted(effective_env(name, instance_env(inst)).items()):
+        for k, v in sorted(env.items()):
             f.write(f"{k}={v}\n")
     return path
 
@@ -526,8 +529,24 @@ def check_static_output(rdir, spec, svc):
                                   f"{os.path.relpath(p, rdir)}")
 
 
-def build_release(cfg, name, commit, envname, services, job_id, say, stopped):
-    release = f"{commit[:12]}-{envname}"
+def build_cache(name, trusted):
+    """The download cache builds and tests mount (pip, npm, go). Two per project: "release" for
+    staging and prod builds of main, "sessions" for previews and tests, which run unreviewed code
+    that could plant a poisoned package there for a later release build to install."""
+    top = f"{CACHE_ROOT}/{name}"
+    os.makedirs(top, mode=0o755, exist_ok=True)
+    os.chown(top, 0, 0)
+    os.chmod(top, 0o755)
+    cache = f"{top}/{'release' if trusted else 'sessions'}"
+    os.makedirs(cache, exist_ok=True)
+    os.chown(cache, APPS_UID, APPS_UID)
+    return cache
+
+
+def build_release(cfg, name, commit, envname, services, job_id, say, stopped, trusted=True):
+    """trusted: a staging or prod build (main's code, the release cache). A preview's build gets
+    its own release name, so staging and prod never reuse what a preview built."""
+    release = f"{commit[:12]}-{envname}" + ("" if trusted else "-preview")
     rdir = f"{RELEASES}/{name}/{release}"
     marker = release_marker(rdir)
     if marker and marker.get("ok"):
@@ -550,9 +569,7 @@ def build_release(cfg, name, commit, envname, services, job_id, say, stopped):
         if not os.path.isdir(d) or os.path.islink(d):
             raise DeployError(f"service {svc}: directory {spec['dir']} does not exist in the repo")
     lchown_tree(rdir, APPS_UID, APPS_UID)
-    cache = f"{CACHE_ROOT}/{name}"
-    os.makedirs(cache, exist_ok=True)
-    os.chown(cache, APPS_UID, APPS_UID)
+    cache = build_cache(name, trusted)
     env_values = effective_env(name, envname)
 
     for svc, spec in services.items():
@@ -741,9 +758,9 @@ def start_service(cfg, name, inst, release, rdir, svc, spec, net, env_file, take
         args += ["--env-file", env_file]
     if app_url:   # after --env-file, so it wins: skyard knows the address
         args += ["-e", f"APP_URL={app_url}"]
-    if db:   # a second network: the Postgres server's (the first keeps --ip and the alias)
-        args += ["--network", f"name={db['network']}", "--add-host", f"postgres:{db['ip']}",
-                 "-e", f"DATABASE_URL={db['url']}"]
+    if db:   # a second network: the Postgres server's (the first keeps --ip and the alias);
+        # DATABASE_URL is in the env file
+        args += ["--network", f"name={db['network']}", "--add-host", f"postgres:{db['ip']}"]
     port = None
     if spec["type"] == "http":
         port = free_port(cfg, taken)
@@ -787,7 +804,8 @@ def run_deploy(rec, say, stopped):
         if text is None:
             raise DeployError(f"commit {commit[:12]} has no deploy.toml")
         services = parse_manifest(text, cfg)
-        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped)
+        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped,
+                                      trusted=inst in ("staging", "prod"))
     else:
         if inst in ("staging", "prod"):
             repo = gh_repo(cfg)
@@ -815,7 +833,8 @@ def run_deploy(rec, say, stopped):
         if missing:
             raise DeployError(f"missing in the {envname} environment: {', '.join(missing)}; "
                               f"set with: skyard env {name} {envname} set <NAME>")
-        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped)
+        release, rdir = build_release(cfg, name, commit, envname, services, job, say, stopped,
+                                      trusted=inst in ("staging", "prod"))
 
     rec.update({"commit": commit, "release": release})
     write_json(run_path(job), {**load_run(job), "commit": commit, "release": release})
@@ -847,7 +866,7 @@ def run_deploy(rec, say, stopped):
     before = set(instance_containers(name, inst))
     net = ensure_network(cfg, name, inst)
     started, ports = {}, {}
-    env_file = write_runtime_env(name, inst)
+    env_file = write_runtime_env(name, inst, {"DATABASE_URL": db["url"]} if db else None)
     try:
         addrs = service_addresses(net, [s for s, spec in services.items() if spec["type"] != "static"])
         for svc, spec in services.items():

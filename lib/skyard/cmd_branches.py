@@ -89,17 +89,27 @@ def cmd_merge(a):
     require_root()
     require_project(a.name)
     cfg = load_config(a.name)
+    # The gates judge one tip (and the tests one main tip); exactly those are merged. A commit
+    # that lands meanwhile (a run finishing) stops the merge instead of slipping in unchecked.
     base, tip = merge_range(a.name, a.session)
+    head = None
     if tip:
-        test_gate(a.name, base, tip, a.session, getattr(a, "skip_tests", False))
+        head, _ = test_range(a.name, a.session)
+        test_gate(a.name, head, tip, a.session, getattr(a, "skip_tests", False))
         review_gate(a.name, base, tip, f"session {a.session}", getattr(a, "skip_review", False), session=a.session)
+    gd, base_ref = gitdir(a.name), f"refs/heads/{cfg['branch']}"
+    if tip and branch_tip(gd, a.session) != tip:
+        die(f"session {a.session} got new commits while its checks ran: try again (they're checked first)")
+    a.gated_tip = tip
     if gh_repo(cfg):
         return gh_merge(a, cfg)
-    gd, base_ref = gitdir(a.name), f"refs/heads/{cfg['branch']}"
     tip = branch_tip(gd, a.session)
     ref = branch_ref(gd, a.session)
     branch = ref[len("refs/heads/"):]
-    head = git(gd, "rev-parse", base_ref).stdout.strip()
+    now_head = git(gd, "rev-parse", base_ref).stdout.strip()
+    if head and now_head != head:
+        die(f"{cfg['branch']} moved while the checks ran: try again (the tests run on the new merge)")
+    head = now_head
     if git(gd, "merge-base", "--is-ancestor", tip, head, check=False).returncode == 0:
         die(f"{branch} has nothing new; it is already in {cfg['branch']}")
     tree = merge_tree(gd, head, tip)
@@ -110,8 +120,8 @@ def cmd_merge(a):
     msg = f"Merge {branch}: {title}\n\nMerged by the skyard CLI on behalf of {actor()}."
     new = git(gd, "commit-tree", tree, "-p", head, "-p", tip, "-m", msg,
               env=git_identity_env(cfg)).stdout.strip()
-    git(gd, "update-ref", base_ref, new, head)
-    git(gd, "update-ref", "-d", ref, tip)
+    git(gd, "update-ref", base_ref, new, head)    # fails if main moved after all
+    git(gd, "update-ref", "-d", ref, tip)        # and the branch: only the tip that was checked
     mark_merged(a.name, a.session, tip)
     audit("merge", project=a.name, session=a.session, branch_tip=tip, old=head, new=new)
     print(f"Merged {branch} into {cfg['branch']} ({new[:10]}). Undo with: "
@@ -131,7 +141,7 @@ def mark_merged(name, session, tip):
 def gh_merge(a, cfg):
     repo, token = gh_repo(cfg), gh_token(cfg)
     gd = gitdir(a.name)
-    tip = branch_tip(gd, a.session)
+    tip = getattr(a, "gated_tip", None) or branch_tip(gd, a.session)   # GitHub merges only this sha
     branch = branch_ref(gd, a.session)[len("refs/heads/"):]
     pr = gh_open_pr(token, repo, branch)
     if pr is None:

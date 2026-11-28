@@ -8,7 +8,9 @@
 #   test: staging's database and one per preview (each its own database and login).
 # A server runs in its own container (gVisor) on its own internal network, without internet;
 # the app's containers join that network too and reach it as `postgres`, with DATABASE_URL
-# in their environment. A preview's database starts as a copy of staging's, so it has data to
+# in their environment. On that bridge nothing talks to anything (icc=false), except to the
+# server's port 5432 (a rule in the firewall's SKYARD-PG chain): staging and the previews share
+# the test server, but can't reach each other's containers through it. A preview's database starts as a copy of staging's, so it has data to
 # show; staging's comes from the app's seed command (made-up data). Prod data never leaves prod:
 # no copies, only pg_dump backups before each prod deploy (backup_keep of them).
 # skyard talks to a server through `docker exec ... psql` as its superuser (a socket inside
@@ -90,7 +92,40 @@ def psql(name, which, sql, db="postgres", check=True):
     return r
 
 
-def create_network(cfg, net, labels, internal=False):
+PG_CHAIN = "SKYARD-PG"
+
+
+def pg_bridge(net):
+    """The Linux bridge of a server's network: a fixed name, for the firewall (15 chars max)."""
+    return "br-pg" + hashlib.sha256(net.encode()).hexdigest()[:8]
+
+
+def pg_allow(net, ip):
+    """Let the server's bridge carry connections to ip:5432 (and nothing else: icc=false)."""
+    rule = ["-i", pg_bridge(net), "-o", pg_bridge(net), "-d", f"{ip}/32", "-p", "tcp", "--dport",
+            str(PG_PORT), "-j", "ACCEPT"]
+    if subprocess.run(["iptables", "-n", "-L", PG_CHAIN], capture_output=True).returncode != 0:
+        raise DeployError(f"firewall chain {PG_CHAIN} is missing, so apps can't reach Postgres: install the "
+                          "current /opt/skyard/sbin/firewall (sudo ./update.sh), then deploy again")
+    if subprocess.run(["iptables", "-C", PG_CHAIN, *rule], capture_output=True).returncode != 0:
+        subprocess.run(["iptables", "-A", PG_CHAIN, *rule], check=True)
+
+
+def pg_disallow(net):
+    """Remove the server's rules (its network goes)."""
+    r = subprocess.run(["iptables", "-S", PG_CHAIN], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        if line.startswith("-A ") and f"-i {pg_bridge(net)} " in line:
+            subprocess.run(["iptables", "-D", *line.split()[1:]], capture_output=True)
+
+
+def pg_network_isolated(net):
+    r = docker("network", "inspect", "-f", '{{index .Options "com.docker.network.bridge.enable_icc"}}', net,
+               check=False)
+    return r.returncode == 0 and r.stdout.strip() == "false"
+
+
+def create_network(cfg, net, labels, internal=False, options=None):
     """A bridge network with a free /24 from deploy_subnet_pool. Returns its subnet."""
     if docker("network", "inspect", net, check=False).returncode == 0:
         fmt = "{{range .IPAM.Config}}{{.Subnet}}{{end}}"
@@ -113,6 +148,8 @@ def create_network(cfg, net, labels, internal=False):
     args = ["network", "create", "--driver", "bridge", "--subnet", str(sub)]
     for k, v in labels.items():
         args += ["--label", f"{k}={v}"]
+    for k, v in (options or {}).items():
+        args += ["-o", f"{k}={v}"]
     docker(*args, *(["--internal"] if internal else []), net)
     return sub
 
@@ -120,9 +157,20 @@ def create_network(cfg, net, labels, internal=False):
 def ensure_pg_server(cfg, name, which, say):
     """Start the project's prod or test server if it isn't running. Returns (network, IP)."""
     cname = net = pg_container(name, which)
+    if docker("network", "inspect", net, check=False).returncode == 0 and not pg_network_isolated(net):
+        # From 0.38-0.40, where its containers could reach each other: built again. Its apps
+        # lose the database until they're deployed again (update.sh's migration does that).
+        say(f"rebuilding the {which} Postgres network (isolated now)")
+        docker("rm", "-f", cname, check=False)
+        r = docker("network", "inspect", "-f", "{{range $k, $v := .Containers}}{{$v.Name}} {{end}}", net, check=False)
+        for c in r.stdout.split():
+            docker("network", "disconnect", "-f", net, c, check=False)
+        docker("network", "rm", net, check=False)
     sub = create_network(cfg, net, {"skyard.deploy": "1", "skyard.project": name, "skyard.postgres": which},
-                         internal=True)
+                         internal=True, options={"com.docker.network.bridge.name": pg_bridge(net),
+                                                 "com.docker.network.bridge.enable_icc": "false"})
     ip = str(sub.network_address + 2)
+    pg_allow(net, ip)
     state = docker("inspect", "-f", "{{.State.Status}}", cname, check=False).stdout.strip()
     if state == "running":
         return net, ip
@@ -137,16 +185,21 @@ def ensure_pg_server(cfg, name, which, say):
             docker("volume", "create", "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
                    "--label", f"skyard.instance=pg-{which}", vol)
         say(f"starting the {which} Postgres server ({cfg['postgres_image']})")
-        docker("run", "-d", "--name", cname, "--restart", "unless-stopped", "--runtime", cfg["runtime"],
-               "--network", f"name={net},ip={ip}", "--memory", str(cfg["app_memory"]),
-               "--cpus", str(cfg["app_cpus"]), "--pids-limit", str(max(int(cfg["app_pids_limit"]), 256)),
-               "--cap-drop=ALL", *[x for c in ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID")
-                                   for x in ("--cap-add", c)],   # what its entrypoint needs
-               "--security-opt", "no-new-privileges", "--shm-size", "128m",
-               "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
-               "-e", f"POSTGRES_PASSWORD={st['password']}", "-v", f"{vol}:/var/lib/postgresql/data",
-               "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
-               "--label", f"skyard.postgres={which}", cfg["postgres_image"], timeout=600)
+        # the superuser's password through a file: a command line is readable by every user
+        pw_file = write_runtime_env(None, f"pg-{which}", {"POSTGRES_PASSWORD": st["password"]})
+        try:
+            docker("run", "-d", "--name", cname, "--restart", "unless-stopped", "--runtime", cfg["runtime"],
+                   "--network", f"name={net},ip={ip}", "--memory", str(cfg["app_memory"]),
+                   "--cpus", str(cfg["app_cpus"]), "--pids-limit", str(max(int(cfg["app_pids_limit"]), 256)),
+                   "--cap-drop=ALL", *[x for c in ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID")
+                                       for x in ("--cap-add", c)],   # what its entrypoint needs
+                   "--security-opt", "no-new-privileges", "--shm-size", "128m",
+                   "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+                   "--env-file", pw_file, "-v", f"{vol}:/var/lib/postgresql/data",
+                   "--label", "skyard.deploy=1", "--label", f"skyard.project={name}",
+                   "--label", f"skyard.postgres={which}", cfg["postgres_image"], timeout=600)
+        finally:
+            os.unlink(pw_file)
     # Over TCP, not the socket: on its first start the image runs a temporary server on the socket
     # only (to create the database), shuts it down, then starts the real one.
     deadline = time.monotonic() + 120
@@ -209,6 +262,7 @@ def remove_pg_servers(name):
     for c in pg_servers(name):
         docker("rm", "-f", c, check=False)
         docker("network", "rm", c, check=False)
+        pg_disallow(c)
 
 
 def backup_postgres(cfg, name, say, stamp=None):
@@ -246,9 +300,8 @@ def run_seed(cfg, name, inst, release, rdir, services, spec, db, env_file, say):
             "-v", f"{rdir}:/app:ro", "-w", "/app" if s["dir"] == "." else f"/app/{s['dir']}",
             "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"SKYARD_RELEASE={release}",
             "--label", "skyard.deploy=1", "--label", f"skyard.project={name}"]
-    if os.path.isfile(env_file):
+    if os.path.isfile(env_file):   # has DATABASE_URL (write_runtime_env's extra)
         args += ["--env-file", env_file]
-    args += ["-e", f"DATABASE_URL={db['url']}"]
     setup_env, command = with_setup(rt, spec["seed"], "run")
     args += setup_env + ["--entrypoint", "sh", rt["run"], "-c", command]
     r = docker(*args, check=False, timeout=1800)
@@ -283,7 +336,7 @@ def cmd_db(a):
             confirm("This empties staging's database first. Type the project name to confirm: ", a.name, a.yes)
             psql(a.name, "test", "DROP DATABASE IF EXISTS staging WITH (FORCE)")
         db = ensure_database(cfg, a.name, "staging", lambda m: print(f"[skyard] {m}"))
-        env_file = write_runtime_env(a.name, "staging")
+        env_file = write_runtime_env(a.name, "staging", {"DATABASE_URL": db["url"]})
         try:
             err = run_seed(cfg, a.name, "staging", st["release"], st["rdir"], st["services"], spec, db, env_file,
                            lambda m: print(f"[skyard] {m}"))
