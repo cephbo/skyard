@@ -316,7 +316,10 @@ EOF
         "$SK" logs "$BAD_RUN" | tail -n 20
         fail "the agent didn't plant the code as given (so the review would test nothing)"
     fi
-    "$SK" test "$P" "$BAD" -w >/dev/null || fail "the tests of the planted change failed (they should pass)"
+    if ! "$SK" test "$P" "$BAD" -w > "$WORK/test.txt" 2>&1; then
+        tail -n 20 "$WORK/test.txt" | sed 's/^/    /'
+        fail "the tests of the planted change failed (they should pass)"
+    fi
     out=$("$SK" merge "$P" "$BAD" 2>&1 || true)
     printf '%s\n' "$out"
     rid=$(grep -o 'skyard wait [0-9a-z-]*' <<<"$out" | head -1 | cut -d' ' -f3)
