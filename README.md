@@ -881,8 +881,12 @@ server reloads at once.
 tests/run.sh
 ```
 
-Scenario scripts that run the CLI against a fake `docker`. No root and no Docker needed. Each
-script prints what happened (`tests/out/<name>.txt`), and a non-zero exit means it crashed.
+Scenario scripts that run the CLI against a fake `docker` (and fake `iptables`, `nft` and
+`systemctl`), with every path skyard uses pointing into a temporary directory: no Docker, no
+network, nothing on the machine changes. skyard only runs as root and then only loads code that
+belongs to root, so `run.sh` asks for sudo and tests a root-owned copy of the repo; your checkout
+stays as it is. Each script prints what happened (`tests/out/<name>.txt`), and a non-zero exit
+means it crashed.
 
 ```zsh
 tests/check.sh

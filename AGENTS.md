@@ -11,7 +11,7 @@ Read README.md first: it explains the components, data flows and network limits.
 - Commit in small, sensible steps. Bump `VERSION` in `lib/skyard/core.py` with every CLI change,
   and add the change to `CHANGELOG.md`.
 - Run `tests/run.sh` and `tests/check.sh` before committing. run.sh: scenario scripts with a
-  fake docker, no root needed; read their output in `tests/out/`, since a pass only means
+  fake docker (it re-runs itself with sudo and tests a root-owned copy); read their output in `tests/out/`, since a pass only means
   nothing crashed. check.sh: ruff, pyright (basic) and ShellCheck; keep it at zero findings,
   and add type hints where pyright can't infer a type (`die()` is `NoReturn`).
 - Changes to containers, networking, the firewall, the proxies or deploys: ask the owner to run

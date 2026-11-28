@@ -6,6 +6,11 @@ what you may have to change yourself (scripts, habits); there are no aliases for
 
 ## Unreleased
 
+- `tests/run.sh` works on a real machine: it re-runs itself with sudo and tests a root-owned copy
+  of the repo (skyard refuses to load code that doesn't belong to root), and fakes `iptables`,
+  `ip6tables`, `nft` and `systemctl` too, so the tests can't change the host's firewall. It
+  only passed before where the checkout belonged to root and those commands didn't exist.
+
 - Docs: installing a host moved from the README to `docs/install.md`, with separate steps for
   Arch and Debian/Ubuntu, a table of `install.sh`'s options, the router and TLS, and a checklist
   for trying it on a fresh VM. The README keeps a short version and "Deploying apps".
