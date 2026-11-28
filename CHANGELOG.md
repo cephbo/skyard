@@ -4,6 +4,12 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## Unreleased
+
+- Docs: installing a host moved from the README to `docs/install.md`, with separate steps for
+  Arch and Debian/Ubuntu, a table of `install.sh`'s options, the router and TLS, and a checklist
+  for trying it on a fresh VM. The README keeps a short version and "Deploying apps".
+
 ## 0.39.2 (2026-11-28)
 
 - Tests before merge: a test run that was still running counted as dead (its worker holds the
