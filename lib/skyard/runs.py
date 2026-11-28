@@ -189,6 +189,9 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
         return attach_pi(name, session, meta, box, rec, pi_fd, None, cfg)
     run_id = next_run_id(name, session)
     meta = require_session(name, session)
+    if meta.get("auto_fixes") and purpose != "auto-fix":   # someone started this one: count fix runs anew
+        meta["auto_fixes"] = 0
+        write_json(f"{sess_dir(name, session)}/meta.json", meta)
     resume = meta["runs"] > 0
     rec = {"run": run_id, "project": name, "session": session, "branch": meta["branch"],
            "mode": "interactive" if interactive else "headless", "model": model,
@@ -212,9 +215,15 @@ def start_run(name, session_mode, prompt, model_override=None, allow_stale=False
 
     # Headless: hand the lock to a detached worker and return right away.
     worker_log = open(run_path(run_id, "worker.log"), "w")
-    subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_worker", run_id],
-                     start_new_session=True, pass_fds=(lock_fd,),
-                     stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT)
+    try:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "_worker", run_id],
+                         start_new_session=True, pass_fds=(lock_fd,),
+                         stdin=subprocess.DEVNULL, stdout=worker_log, stderr=subprocess.STDOUT)
+    finally:
+        # The worker holds the lock now (the same open file). Closing ours matters when the caller
+        # lives on: the timer, a review or test worker starting a fix run.
+        os.close(lock_fd)
+        worker_log.close()
     return rec
 
 

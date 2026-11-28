@@ -4,13 +4,28 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
-## Unreleased
+## 0.40.0 (2026-11-28): backups you can restore, prod watched, fix and maintenance runs
 
+- `skyard backups <p>` lists prod's backups; `skyard restore <p> <backup>` puts one back into
+  prod (data volumes and database): it backs up first, stops prod, restores, starts it again,
+  and needs an authenticator code (`skyard request restore` for Hermes). One deploy's files now
+  share one name. `[backups] copy_command` copies the backups elsewhere after each one (e.g.
+  rsync to a NAS); `skyard backups <p> --copy` by hand.
+- The autodeploy timer watches prod: after two failed health checks in a row it notifies
+  (`prod_down`), and again when prod is back (`prod_up`); `skyard deployments` shows
+  `unhealthy`. `[deploy] watch = false` per project turns it off.
+- `skyard fix <p> <session>`: a run with the failed tests' output or the review's findings as
+  its task. `[agent] auto_fix = N` starts up to N of them by themselves; never a merge.
+- `[maintenance] every_days = N`: a headless maintenance run in a new session every N days
+  (default task: update the dependencies); `skyard maintain <p>` starts one now. No new one
+  while the last one has unmerged commits.
+- Hermes may run `fix`, `maintain`, `backups`, and request `restore`.
+- A headless run's starter no longer keeps the session lock after handing it to the worker
+  (mattered once the timer and the review/test workers start runs).
 - `tests/run.sh` works on a real machine: it re-runs itself with sudo and tests a root-owned copy
   of the repo (skyard refuses to load code that doesn't belong to root), and fakes `iptables`,
   `ip6tables`, `nft` and `systemctl` too, so the tests can't change the host's firewall. It
   only passed before where the checkout belonged to root and those commands didn't exist.
-
 - Docs: installing a host moved from the README to `docs/install.md`, with separate steps for
   Arch and Debian/Ubuntu, a table of `install.sh`'s options, the router and TLS, and a checklist
   for trying it on a fresh VM. The README keeps a short version and "Deploying apps".

@@ -140,6 +140,15 @@ if cmd == "run":
                              "  --no-approve, -na\n  --no-extensions, -ne\n  --tools, -t <tools>\n  --offline"))
         sys.exit(0)
     if "--rm" in args:
+        if "--entrypoint" in args and args[args.index("--entrypoint") + 1] == "tar" and "czf" in args:
+            # a volume backup: write the archive where the bind mount puts it on the host
+            mounts = dict(args[i + 1].rsplit(":", 1)[::-1] if args[i + 1].count(":") == 1 else
+                          args[i + 1].split(":")[1::-1] for i, x in enumerate(args) if x == "-v")
+            dest = args[args.index("czf") + 1]
+            host = mounts.get("/b")
+            if host:
+                open(os.path.join(host, os.path.basename(dest)), "w").write("fake archive")
+            sys.exit(0)
         if name and name.startswith("skyard-seed-"):
             s.setdefault("seeds", []).append(args)
             save(s)

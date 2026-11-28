@@ -130,7 +130,7 @@ class ApprovalError(Exception):
 
 
 QUEUE_MAX_WAIT_MINUTES = 60          # a request still waiting after this long expires
-APPROVABLE = ("init", "drop", "undeploy", "redeploy", "config", "env", "rename", "merge", "revert")
+APPROVABLE = ("init", "drop", "undeploy", "redeploy", "config", "env", "rename", "merge", "revert", "restore")
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?(\.git)?$")
 REPLY_CODE_RE = re.compile(r"^(?:([0-9a-f]{6})\s+)?(\d{3}\s?\d{3})$")
 REPLY_NO_RE = re.compile(r"^(?:no|n|reject|deny)(?:\s+([0-9a-f]{6}))?$")
@@ -399,6 +399,12 @@ def validate_command(argv):
         full = c.stdout.strip()   # the approval names exactly this commit
         subject = clean_text(git(gd, "log", "-1", "--format=%s", full).stdout.strip())[:80]
         return ["revert", ns.name, full], f"revert {ns.name} {full[:12]} ({subject})", ns.name
+    if cmd == "restore":
+        require_project(ns.name)
+        if ns.backup not in backup_sets(ns.name):
+            die(f"no backup {ns.backup} of {ns.name}: skyard backups {ns.name}")
+        out = ["restore", ns.name, ns.backup]
+        return out, f"restore {ns.name} prod from the backup of {stamp_time(ns.backup)}", ns.name
     if cmd in ("undeploy", "redeploy"):
         if not ns.target:
             die(f"request {cmd} <project> <target>")
@@ -656,7 +662,7 @@ def cmd_approvals_listen(a):
         delay = min(delay * 2, 60)
 
 
-def backup_volumes(cfg, name, inst, services, say):
+def backup_volumes(cfg, name, inst, services, say, stamp=None):
     """Before a prod switch: archive each data volume, keep the newest few."""
     vols = [(svc, f"skyard-{name}-{inst}-{svc}-data", s) for svc, s in services.items() if s.get("data")]
     vols = [(svc, v, s) for svc, v, s in vols if docker("volume", "inspect", v, check=False).returncode == 0]
@@ -665,7 +671,7 @@ def backup_volumes(cfg, name, inst, services, say):
     bdir = f"{BACKUPS_ROOT}/{name}"
     os.makedirs(bdir, mode=0o700, exist_ok=True)
     os.chown(bdir, APPS_UID, APPS_UID)
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = stamp or backup_stamp()
     for svc, vol, spec in vols:
         fname = f"{stamp}-{inst}-{svc}.tar.gz"
         say(f"backing up the {svc} data volume to {bdir}/{fname}")

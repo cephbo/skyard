@@ -453,6 +453,28 @@ def build_parser():
                    help="merge although the tests haven't passed (needs an authenticator code)")
     s.set_defaults(fn=cmd_merge)
 
+    s = sub.add_parser("backups", help="prod's backups (data volumes, database), made before each prod deploy")
+    s.add_argument("name")
+    s.add_argument("--copy", action="store_true", help="run [backups] copy_command now")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_backups)
+
+    s = sub.add_parser("restore", help="put a backup back into prod (backs up first; needs an authenticator code)")
+    s.add_argument("name")
+    s.add_argument("backup", help="its name in skyard backups, e.g. 20261128-093000")
+    s.set_defaults(fn=cmd_restore)
+
+    s = sub.add_parser("fix", help="a run in the session that fixes its failed tests or blocking review")
+    s.add_argument("name")
+    s.add_argument("session")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_fix)
+
+    s = sub.add_parser("maintain", help="start a maintenance run now (a new session; [maintenance] prompt)")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_maintain)
+
     s = sub.add_parser("db", help="the project's Postgres databases ([postgres] in deploy.toml); "
                                   "db <p> seed [--reset]; db <p> psql [staging|prod|preview-<id>]")
     s.add_argument("name")

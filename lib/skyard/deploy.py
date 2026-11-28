@@ -839,9 +839,7 @@ def run_deploy(rec, say, stopped):
     if stopped():
         raise DeployError("stopped")
     if inst == "prod":
-        backup_volumes(cfg, name, inst, services, say)
-        if pg:
-            backup_postgres(cfg, name, say)
+        backup_prod(cfg, name, services, pg, say)
     db = ensure_database(cfg, name, inst, say) if pg else None
     seeded = (old_state or {}).get("seeded")
     if db and db["new"]:

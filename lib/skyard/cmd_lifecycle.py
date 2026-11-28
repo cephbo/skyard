@@ -908,7 +908,8 @@ CONFIG_KEYS = {   # what `skyard config <p> set` may change in project.toml
     "review.enabled": bool, "review.model": str, "egress.mode": str, "egress.allow": list,
     "sessions.dev_port": int, "sessions.dev_command": str, "sessions.detached_timeout_minutes": int,
     "deploy.domain": str, "deploy.max_previews": int, "deploy.auto_preview": bool,
-    "deploy.auto_staging": bool, "deploy.env_inherit": bool,
+    "deploy.auto_staging": bool, "deploy.env_inherit": bool, "deploy.watch": bool,
+    "agent.auto_fix": int, "maintenance.every_days": int, "maintenance.prompt": str,
 }
 
 

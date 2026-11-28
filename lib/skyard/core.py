@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.39.2"
+VERSION = "0.40.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -123,6 +123,11 @@ DEFAULTS = {
     "approval_ntfy_env": f"{ETC}/secrets/ntfy.env",
     "approval_minutes": 15,
     "backup_keep": 5,
+    "backup_copy_command": "",     # [backups] copy_command: after each backup, e.g. rsync to a NAS
+    "watch_prod": True,            # [deploy] watch: notify when prod's health check fails
+    "auto_fix": 0,                 # [agent] auto_fix: fix runs in a row after failed tests or a block
+    "maintenance_days": 0,         # [maintenance] every_days: a maintenance run every N days (0: off)
+    "maintenance_prompt": "",      # [maintenance] prompt: its task (default: update dependencies)
     "images_check_days": 7,            # look for newer images every N days, and tell Hermes (0: never)
     "test_prod": True,                 # tests/e2e.sh: the prod steps
     "test_block_test": True,           # tests/e2e.sh: the reviewer must block a planted bad change
@@ -152,6 +157,7 @@ memory = "4g"
 cpus = "2"
 pids_limit = 512
 shm_size = "1g"
+# auto_fix = 0               # after failed tests or a blocking review: up to N fix runs in a row
 
 [review]                     # an AI review must pass before merge and prod (--skip-review: code)
 model = "z-ai/glm-5.3-flash" # required; ideally another model family than [agent] model
@@ -193,7 +199,15 @@ email = "skyard@localhost"
 # health_timeout_seconds = 90
 # env_inherit = false        # staging/previews use prod.env, with staging.env overrides
 # backup_keep = 5            # prod data backups kept per project
+# watch = true               # notify when prod's health check fails (and when it's back)
 # public_build_prefixes = ["VITE_", "NEXT_PUBLIC_", "PUBLIC_", "REACT_APP_"]
+
+[backups]                    # global only
+# copy_command = ""          # after each prod backup, e.g. "rsync -a {dir}/ nas:/backups/{project}/"
+
+[maintenance]                # usually per project: skyard config <p> set maintenance.every_days 7
+# every_days = 0             # a headless maintenance run in a new session every N days (0: off)
+# prompt = ""                # its task; default: update the dependencies, fix what breaks, commit
 
 [apps]                       # limits of deployed app containers
 # memory = "1g"
@@ -278,7 +292,7 @@ upstream = {upstream}        # where the repo was imported from (informational)
 CONFIG_SCHEMA = {
     "agent": {"model": "model", "provider": "provider", "image": "image", "runtime": "runtime",
               "timeout_minutes": "timeout_minutes", "memory": "memory", "cpus": "cpus",
-              "pids_limit": "pids_limit", "shm_size": "shm_size"},
+              "pids_limit": "pids_limit", "shm_size": "shm_size", "auto_fix": "auto_fix"},
     "review": {"enabled": "review", "model": "review_model"},
     "egress": {"mode": "egress", "allow": "egress_allow"},
     "sessions": {"dev_port": "dev_port", "dev_port_range": "dev_port_range", "dev_command": "dev_command",
@@ -290,8 +304,10 @@ CONFIG_SCHEMA = {
                "router_service": "router_service", "port_range": "port_range", "max_previews": "max_previews",
                "auto_preview": "auto_preview", "auto_staging": "auto_staging",
                "build_timeout_minutes": "build_timeout_minutes", "health_timeout_seconds": "health_timeout_seconds",
-               "env_inherit": "env_inherit", "backup_keep": "backup_keep",
+               "env_inherit": "env_inherit", "backup_keep": "backup_keep", "watch": "watch_prod",
                "public_build_prefixes": "public_build_prefixes"},
+    "backups": {"copy_command": "backup_copy_command"},
+    "maintenance": {"every_days": "maintenance_days", "prompt": "maintenance_prompt"},
     "apps": {"memory": "app_memory", "cpus": "app_cpus", "pids_limit": "app_pids_limit",
              "postgres_image": "postgres_image"},
     "approvals": {"ntfy_url": "approval_ntfy_url", "ntfy_topic": "approval_ntfy_topic",
@@ -306,7 +322,8 @@ CONFIG_SCHEMA = {
 }
 CONFIG_TABLES = ("notify", "runtimes", "github")   # free-form tables, read as they are
 CONFIG_KEY = {internal: f"{sec}.{key}" for sec, keys in CONFIG_SCHEMA.items() for key, internal in keys.items()}
-GLOBAL_ONLY = ({f"{s}.{k}" for s in ("share", "approvals", "secrets", "test", "images") for k in CONFIG_SCHEMA[s]}
+GLOBAL_ONLY = ({f"{s}.{k}" for s in ("share", "approvals", "secrets", "test", "images", "backups")
+                for k in CONFIG_SCHEMA[s]}
                | {f"network.{k}" for k in CONFIG_SCHEMA["network"] if k != "llm_proxy"}
                | {"deploy.app_domain", "deploy.router_dir", "deploy.router_service", "deploy.port_range"})
 PROJECT_ONLY = {"deploy.domain", "git.upstream"}
