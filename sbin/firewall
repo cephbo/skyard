@@ -45,14 +45,17 @@ iptables -N SKYARD-ALLOW 2>/dev/null || true
 # The Postgres servers' addresses (written by skyard when it starts one); also kept.
 iptables -N SKYARD-PG 2>/dev/null || true
 
+# Apps and their Postgres server, both ways (port 5432 of the server, on the server's bridge,
+# nothing else). Before the replies' RETURN: the server's network is internal, where Docker has
+# no rule of its own that lets replies through its no-traffic-between-containers rule.
+iptables -A SKYARD-FWD -j SKYARD-PG
+
 # Replies to allowed connections always pass.
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 
 # Agents to the LLM proxy and the egress proxy (the only containers they may reach).
 iptables -A SKYARD-FWD -j SKYARD-ALLOW
-# Apps to their Postgres server (port 5432 of the server, on the server's bridge, nothing else).
-iptables -A SKYARD-FWD -j SKYARD-PG
 
 # Into the agent containers: nothing from outside, except the dev servers of interactive
 # sessions. They are published on 127.0.0.1 (reached through the host, not forwarded) and on

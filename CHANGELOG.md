@@ -4,6 +4,14 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.41.1 (2026-11-28)
+
+- Postgres: apps couldn't reach their server since 0.41.0 (connections timed out). The server's
+  network is internal, and there Docker has no rule that lets replies through its
+  no-traffic-between-containers rule, so the server's answers were dropped. `SKYARD-PG` now lets
+  both directions of the server's port through, and the firewall checks it before handling
+  replies. `update.sh` restarts the firewall; the next deploy adds the second rule.
+
 ## 0.41.0 (2026-11-28): the independent review's findings (R-1 to R-7)
 
 - **R-1 (high) Tests can't be weakened by the session they gate.** The tests are main's

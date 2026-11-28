@@ -101,14 +101,19 @@ def pg_bridge(net):
 
 
 def pg_allow(net, ip):
-    """Let the server's bridge carry connections to ip:5432 (and nothing else: icc=false)."""
-    rule = ["-i", pg_bridge(net), "-o", pg_bridge(net), "-d", f"{ip}/32", "-p", "tcp", "--dport",
-            str(PG_PORT), "-j", "ACCEPT"]
+    """Let the server's bridge carry connections to ip:5432 and their replies (and nothing
+    else: icc=false). Both directions, since the network is internal: Docker lets no replies
+    through on its own there."""
+    br = pg_bridge(net)
+    rules = [["-i", br, "-o", br, "-d", f"{ip}/32", "-p", "tcp", "--dport", str(PG_PORT), "-j", "ACCEPT"],
+             ["-i", br, "-o", br, "-s", f"{ip}/32", "-p", "tcp", "--sport", str(PG_PORT),
+              "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "ACCEPT"]]
     if subprocess.run(["iptables", "-n", "-L", PG_CHAIN], capture_output=True).returncode != 0:
         raise DeployError(f"firewall chain {PG_CHAIN} is missing, so apps can't reach Postgres: install the "
                           "current /opt/skyard/sbin/firewall (sudo ./update.sh), then deploy again")
-    if subprocess.run(["iptables", "-C", PG_CHAIN, *rule], capture_output=True).returncode != 0:
-        subprocess.run(["iptables", "-A", PG_CHAIN, *rule], check=True)
+    for rule in rules:
+        if subprocess.run(["iptables", "-C", PG_CHAIN, *rule], capture_output=True).returncode != 0:
+            subprocess.run(["iptables", "-A", PG_CHAIN, *rule], check=True)
 
 
 def pg_disallow(net):
