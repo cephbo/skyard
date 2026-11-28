@@ -1317,6 +1317,9 @@ def cmd_doctor(a):
         rc_allow, _ = out(["iptables", "-n", "-L", ALLOW_CHAIN])
         check(rc_allow == 0, f"firewall chain {ALLOW_CHAIN} (agents to the proxies)",
               "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+        rc_pg, _ = out(["iptables", "-n", "-L", PG_CHAIN])
+        check(rc_pg == 0, f"firewall chain {PG_CHAIN} (apps to their Postgres server, nothing else)",
+              "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
         limit = key_limit(cfg)
         if limit is None:
             warn("couldn't ask OpenRouter about the key's credit limit")

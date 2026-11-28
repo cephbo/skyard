@@ -1,0 +1,48 @@
+# Tests for every release tag (v*), and by hand (Actions -> tests -> Run workflow) for any
+# branch in between. The same two scripts as before a commit: static checks, and the scenario
+# tests against a fake docker (run.sh uses sudo, which GitHub's runners have without a password).
+name: tests
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# A newer run cancels an older one that is still running.
+concurrency:
+  group: tests
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools (ruff, pyright; shellcheck is on the runner)
+        run: |
+          pipx install ruff
+          pipx install pyright
+          shellcheck --version | head -2
+          python3 --version
+
+      - name: Static checks
+        run: tests/check.sh
+
+      - name: Scenario tests
+        run: |
+          sudo git config --global user.name "skyard ci"
+          sudo git config --global user.email "ci@localhost"
+          tests/run.sh
+
+      - name: Keep the scenario outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scenario-outputs
+          path: tests/out/
+          retention-days: 7

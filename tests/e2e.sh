@@ -291,6 +291,25 @@ log "preview of the session"
 "$SK" deploy "$P" "$S" -w || "$SK" wait "$P" "preview-$S" -t 900
 serves "preview-$S" "skyard e2e v2"
 
+# Staging and the preview share the test Postgres server, and so its network: there, only the
+# server's port 5432 may be reached, never another deployment's containers.
+pc=$(json "$STATE/$P/instances/preview-$S.json" 'd["containers"]["web"]')
+sc=$(json "$STATE/$P/instances/staging.json" 'd["containers"]["web"]')
+pgnet="skyard-pg-$P-test"
+sip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$pgnet\").IPAddress}}" "$sc")
+sport=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$sc" | sed -n 's/^PORT=//p')
+[ -n "$sip" ] && [ -n "$sport" ] || fail "couldn't find staging's address on $pgnet"
+probe() {   # probe <host> <port>: can the preview's container open a connection?
+    docker exec "$pc" python -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 5)' \
+        "$1" "$2" >/dev/null 2>&1
+}
+if probe "$sip" "$sport"; then
+    fail "the preview reaches staging's container ($sip:$sport) through the database network"
+fi
+ok "the preview can't reach staging's container on the database network"
+probe postgres 5432 && ok "the preview still reaches its database server" \
+    || fail "the preview can't reach postgres:5432"
+
 log "merge (test and review gates)"
 gated merge "$P" "$S" && ok "merged after passing tests and review" || fail "merge"
 

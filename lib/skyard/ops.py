@@ -288,7 +288,8 @@ def fix_prompt(name, session):
     base, tip = merge_range(name, session)
     if not tip or base == tip:
         return None
-    tr = test_for(name, base, tip)
+    head, _ = test_range(name, session)
+    tr = test_for(name, head, tip) if head else None
     if tr and tr["status"] == "failed":
         run = load_run(tr["run"]) if os.path.exists(run_path(tr["run"])) else {}
         if run.get("exit_code") is not None:   # the tests ran and failed (not: couldn't run)

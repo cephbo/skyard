@@ -1,9 +1,13 @@
 #!/bin/sh
 # Stand-in for host commands the tests must never run for real (iptables, ip6tables, nft,
 # systemctl): it logs the call and answers like a host where skyard's firewall chains and
-# services don't exist, so nothing on the machine running the tests changes.
+# services don't exist, so nothing on the machine running the tests changes. Only the chain
+# SKYARD-PG exists (empty), so the Postgres code can add and remove its rules.
 echo "$(basename "$0") $*" >> "${FAKE_DOCKER_STATE:-/tmp/fake}.hostcmds"
-case "$(basename "$0")" in
-  systemctl) exit 3 ;;   # "inactive"
-  *) exit 1 ;;           # "no such chain / table"
+case "$(basename "$0") $*" in
+  "iptables -n -L SKYARD-PG") exit 0 ;;
+  "iptables -S SKYARD-PG") exit 0 ;;
+  "iptables -A SKYARD-PG "*|"iptables -D SKYARD-PG "*) exit 0 ;;
+  systemctl*) exit 3 ;;   # "inactive"
+  *) exit 1 ;;            # "no such chain / table / rule"
 esac

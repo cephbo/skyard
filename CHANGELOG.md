@@ -4,6 +4,34 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.41.0 (2026-11-28): the independent review's findings (R-1 to R-7)
+
+- **R-1 (high) Tests can't be weakened by the session they gate.** The tests are main's
+  `[test]` command, never the session's: a session that changes or removes `[test]` needs
+  `--skip-tests` (an authenticator code). They run on the merge result (main's tip merged with
+  the session's), so a result also belongs to main's tip: when main moves, they run again.
+- **R-2 (high) Previews can't reach staging through the database network.** A Postgres server's
+  network is now isolated (`icc=false`): its apps reach the server's port 5432 (a rule in the
+  new firewall chain `SKYARD-PG`) and nothing else, so staging and the previews sharing the test
+  server can't reach each other's containers. Migration 0010 redeploys the apps of projects
+  with a Postgres server, which rebuilds their networks. `tests/e2e.sh` checks it.
+- **R-3 (medium) The merge takes exactly what was checked.** One commit is checked and merged; a
+  commit that lands meanwhile, or main moving, stops the merge. In GitHub mode, the merge API
+  gets that commit too.
+- **R-4 (medium) Separate download caches.** Staging and prod builds use
+  `/srv/skyard/cache/<p>/release`, previews and tests `.../sessions`, so unreviewed code can't
+  plant a package for a release build. A preview's build is its own release (`...-preview`),
+  never reused for staging or prod. Migration 0009 empties the old shared cache.
+- **R-5 (low) gVisor's apt key is pinned.** `install.sh` checks its fingerprint before using it,
+  and stops if it isn't the pinned one (Debian/Ubuntu only).
+- **R-6 (low)** `install.sh` checks `SKYARD_EDGE_IP`, `SKYARD_HERMES_NET`,
+  `SKYARD_AGENT_SUBNET`, `SKYARD_TLS_EMAIL` and the detected interface before writing them into
+  firewall rules and `authorized_keys`.
+- **R-7 (low)** `DATABASE_URL` and the Postgres superuser's password go to containers through
+  `--env-file`, not the command line (which every user on the host can read).
+- CI: `.github/workflows/tests.yml` runs the static checks and the scenario tests on GitHub
+  for every release tag, and by hand.
+
 ## 0.40.0 (2026-11-28): backups you can restore, prod watched, fix and maintenance runs
 
 - `skyard backups <p>` lists prod's backups; `skyard restore <p> <backup>` puts one back into
