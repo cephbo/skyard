@@ -37,7 +37,7 @@ Optional, each on its own: **ntfy** (approval requests on your phone, answered w
 **Hermes** (an agent in Telegram that drives skyard for you), **Tailscale** (share a dev server
 with someone), **GitHub** (mirror projects, pull requests). Without them you work at the host.
 
-**Install** (details in [Install from scratch](#install-from-scratch)):
+**Install** (details, and Debian/Ubuntu notes, in [docs/install.md](docs/install.md)):
 
 ```zsh
 git clone <this repo> ~/skyard && cd ~/skyard
@@ -379,140 +379,24 @@ update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
 tests/                           scenario scripts with a fake docker (run.sh), static checks
                                  (check.sh), end-to-end test on a real host (e2e.sh)
+docs/install.md, docs/architecture.puml   installing a host; the architecture diagram's source
 CHANGELOG.md                     what changed in each version, and what to do when updating
 ```
 
-## Install from scratch
+## Install
+
+[docs/install.md](docs/install.md): Arch Linux, Debian 13 and Ubuntu 24.04, the options of
+`install.sh`, the router and TLS, what deploys need (logins, approvals, ntfy), gVisor, the host
+firewall and Hermes. In short:
 
 ```zsh
 git clone <this repo> ~/skyard && cd ~/skyard
-sudo SKYARD_ADMIN=alice ./install.sh
+sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
 ```
 
-It works on Arch Linux, Debian 13 and Ubuntu 24.04. `install.sh` is safe to re-run, and it never
-overwrites existing configs. It does the following:
+## Deploying apps
 
-- installs missing packages (git, python, Docker 25 or newer with compose, nftables, iptables,
-  sudo, openssh) with pacman or apt
-- installs gVisor and registers it with Docker: on Debian and Ubuntu from gVisor's apt
-  repository (`runsc`, updated with `apt upgrade`), on Arch built from `packaging/gvisor`
-  (`makepkg` runs as the user who called `sudo`); `SKYARD_GVISOR=0` skips it and uses `runc`
-- installs the files to `/opt/skyard` and runs `skyard setup` (directories, the `skyard` git
-  group, `/etc/skyard/skyard.toml`), with `app_domain` from `SKYARD_APP_DOMAIN`
-- creates `skyard-net`, a bridge `br-skyard` with no traffic between containers
-- enables `skyard-firewall.service`, `skyard-autodeploy.timer` and `skyard-approvals.service`
-- writes `/etc/sudoers.d/skyard` for you (and `hermes`)
-- with `SKYARD_HERMES=1`: creates the `hermes` user for the Hermes link
-- with `SKYARD_ROUTER=caddy`: the router (below)
-- installs `host.nft` with your network interface filled in, but doesn't enable it
-
-The router (`SKYARD_ROUTER=caddy`) is Caddy in Docker, in `/var/lib/docker/compose/router`
-(skyard's default `router_dir`), from `caddy/compose.yml` and `caddy/Caddyfile`. Apps' sites
-answer on port 8080 over plain HTTP; TLS comes from one of two places:
-
-- **The router itself** (`SKYARD_TLS_EMAIL=you@example.com`): it listens on 80 and 443 too and
-  gets a Let's Encrypt certificate for each app name when it's first asked for (on demand, only
-  for names that have a site). Open 80 and 443 in `host.nft` (the line is there, uncommented
-  for you on a fresh install).
-- **An edge proxy in front** (no `SKYARD_TLS_EMAIL`): it terminates TLS for `*.<app_domain>` and
-  forwards to `<host>:8080`; `SKYARD_EDGE_IP` is its address, so the router trusts its
-  `X-Forwarded-*` headers. For on-demand certificates there, the `ask` URL is
-  `http://<host>:8080/_router/tls-allowed`.
-
-Options are environment variables, listed at the top of the script. Then:
-
-1. **Model key:** put `OPENROUTER_API_KEY=…` into `/etc/skyard/secrets/openrouter.env` and run
-   `chmod 600` on it.
-2. **First project:** `skyard init myapp --from <path or git URL>`, or `skyard init myapp --empty`
-   to start from scratch. Then `skyard run myapp` (interactive) or `skyard run myapp -p "task"`
-   (headless).
-3. **Check:** `skyard doctor`.
-
-### gVisor
-
-skyard's containers run under gVisor by default (`[agent] runtime = "runsc"` in
-`/etc/skyard/skyard.toml`). There is no gVisor in Arch's repos, and the AUR packages (`gvisor`,
-`gvisor-bin`, `gvisor-git`) install only `runsc`: since late 2026 it also needs its sidecar
-binaries in `/usr/bin/gvisor-bin/`, and without them no container starts. So the repo has its own
-package, `gvisor-local`, built from the official release archive with its checksum.
-
-On Debian and Ubuntu, `install.sh` uses gVisor's apt repository instead, whose `runsc` package
-works as it is. On Arch, `install.sh` builds and installs it. By hand (remove an AUR gVisor
-package first):
-
-```zsh
-cd ~/skyard/packaging/gvisor && makepkg -si     # as your user
-sudo runsc install && sudo systemctl restart docker   # registers runsc; the default stays runc
-sudo runsc --network=none do dmesg | head -3    # "Starting gVisor..."
-```
-
-`skyard doctor` checks that Docker knows `runsc` and that the sidecars are in place.
-`skyard deployments` shows the runtime each deployment's containers actually run with. After a config change
-it shows `runsc -> runc` until it is redeployed, and `skyard doctor` warns about it too.
-
-- **Updates:** a new release means a new `pkgver` and checksum in the PKGBUILD (see its header).
-  `update.sh` tells you when it changed in the repo; rebuild with `makepkg -si`. No Docker
-  restart is needed: new containers get the new version.
-- **If a toolchain doesn't work under gVisor**, set `[agent] runtime = "runc"` in that project's
-  `project.toml`. It then runs its agents, builds and apps with Docker's default runtime.
-- **Name resolution:** on a user-defined Docker network, containers normally ask Docker's
-  embedded DNS server at `127.0.0.11`, which gVisor can't reach. So skyard mounts its own
-  `resolv.conf` with the `dns` servers into every container, and gives the services of an app
-  fixed addresses with each other's names in `/etc/hosts` (`http://api:8000` keeps working).
-- **Speed:** work with many small file operations (`npm install`, large git repos) is slower than
-  with `runc`. Most of an agent run is spent waiting on the model, so it rarely matters.
-
-### Host firewall
-
-`/etc/nftables.d/host.nft` drops everything inbound except:
-- your VPN interface
-- the edge proxy on port 8080 (or, uncommented, 80 and 443 for a router that does TLS)
-- Hermes' SSH to the gate
-- SSH from your network, if there's no VPN (`install.sh` uncomments that line when it finds no
-  `tailscale0`)
-
-Adjust the defines at the top (`LAN`, `VPN`, `EDGE`), then enable it:
-
-```zsh
-nft -c -f /etc/nftables.d/host.nft && systemctl enable --now host-firewall
-```
-
-Keep a console (libvirt or IPMI) at hand the first time. After later edits:
-`nft -c -f /etc/nftables.d/host.nft && systemctl reload host-firewall`.
-
-skyard's own networks (`br-skyard`, `br-skyard-r`, `br-hermes` except its SSH) never reach
-the host, and no container reaches it over IPv6; `skyard doctor` checks that your copy has
-those lines. `sbin/firewall` (iptables) enforces the same independently, for IPv6 too, so
-either layer alone keeps containers off the host.
-
-### Deploys (router, previews, staging, prod)
-
-1. **Router.** `install.sh` with `SKYARD_ROUTER=caddy` sets it up (above). By hand: run Caddy
-   with compose; `caddy/compose.yml` and `caddy/Caddyfile` are a working example
-   (`network_mode: host`, port 8080, `/srv/skyard/releases` mounted read-only). Create
-   `caddy/skyard/` next to the Caddyfile; the CLI writes one file per deployed app there.
-2. **Settings.** In `[deploy]` of `/etc/skyard/skyard.toml`, set `app_domain`, `router_dir` and
-   `router_service`.
-3. **Edge.** Your edge proxy terminates TLS and forwards `*.<app_domain>` to `<host>:8080`. For
-   on-demand TLS, its `ask` URL is `http://<host>:8080/_router/tls-allowed`.
-4. **Logins.** `skyard staging-login` sets the shared login for staging and previews. With
-   `skyard auth <project> prod add <user>`, an app gets its own logins.
-5. **Approvals.** `skyard otp-setup` connects your authenticator app (any TOTP app: Aegis, 2FAS,
-   Google Authenticator, 1Password, …). skyard computes the codes itself, with nothing to install;
-   with `qrencode` installed (`pacman -S qrencode`, optional) it shows a QR code to scan, otherwise
-   you type the key it prints into the app. In ntfy:
-   - create a user for skyard (e.g. `skyard`), and put its token (`NTFY_TOKEN=…`) into
-     `/etc/skyard/secrets/ntfy.env`
-   - give that user and your phone's user read and write on the topic `skyard-approvals`, and
-     nobody else anything (`auth-default-access: deny-all`)
-   - subscribe your phone to the topic
-
-   With the message cache on disk (`cache-file` in ntfy's `server.yml`), no reply is lost when
-   ntfy restarts. `skyard notify-test` sends a test push, and `skyard doctor` checks the access
-   rights.
-6. **Variables.** Apps get their variables from `skyard env <project> staging|prod set VAR`.
-   With `skyard env <project> inherit on`, staging and previews use the prod values, plus their
-   own overrides.
+What the host needs first (router, DNS, logins, approvals): [docs/install.md](docs/install.md#deploys).
 
 Each project needs a `deploy.toml`, which describes its services. The agents know the format from
 their house rules, which skyard adds to every run. To have one written for a project:
@@ -526,7 +410,7 @@ skyard merge myapp <session>      # once the preview works; staging follows
 When the project changes later (a new service, a different build), `skyard deploy-setup myapp
 --refresh` lets the agent check the file against the code.
 
-#### Own domains
+### Own domains
 
 By default, every project's prod runs at `<project>.<app_domain>`. A project can have its own
 domain for prod instead:
@@ -552,7 +436,7 @@ skyard redeploy myapp prod                   # move it now (the old address goes
   a third-party service allows only listed domains (OAuth redirects, API keys restricted by
   referrer), add the staging and preview names next to the prod domain.
 
-#### Databases
+### Databases
 
 An app that needs a database says so in `deploy.toml` with `[postgres]` (it may be empty) and
 reads `DATABASE_URL`. skyard runs at most two Postgres servers per project (`[apps]
@@ -581,49 +465,6 @@ With `deploy.auto_preview` (on by default), a session's preview follows its comm
 every run that ends with new commits, interactive or headless, and when a session container
 stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
 or if its last deploy of that commit failed (deploy it by hand then: `skyard deploy myapp <session>`).
-
-### Hermes
-
-Use `hermes/compose.yml` as a reference. What matters:
-- `extra_hosts: skyard-host:host-gateway`
-- the read-only mounts `/opt/skyard/hermes/bin:/opt/skyard/bin` and
-  `/opt/skyard/hermes/skills/skyard:/opt/data/skills/skyard`
-- its own network with the bridge name `br-hermes`
-
-Create the SSH key inside Hermes, then hand the public key to `install.sh`:
-
-```zsh
-docker exec -u 10000 hermes sh -c 'mkdir -p /opt/data/.ssh && ssh-keygen -t ed25519 -N "" -f /opt/data/.ssh/skyard_ed25519'
-sudo SKYARD_HERMES_PUBKEY="$(docker exec hermes cat /opt/data/.ssh/skyard_ed25519.pub)" ./install.sh
-```
-
-If sshd has an `AllowUsers` line, add `hermes` to it.
-
-For results in Telegram, create a webhook route `skyard-runs` in Hermes, and optionally a second
-one, `skyard-deploys`, for deploy events. Each route has its own secret. In `skyard.toml`:
-
-```toml
-[notify.runs]
-url = "http://127.0.0.1:8644/webhooks/skyard-runs"
-secret_file = "/etc/skyard/secrets/hermes-runs.secret"
-
-[notify.deploys]             # optional: without it, deploy events go to the runs route
-url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
-secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
-```
-
-Approval results (a command carried out, a request rejected or expired) can get a third route,
-`[notify.approvals]`, with a template that fits them. Otherwise they use the runs route. Its
-payload has `title`, `status`, `request`, `project` and `message` (the command's output), for
-example:
-
-```
-🔐 {title}: {status}
-
-{message}
-```
-
-Then run `skyard notify-test`, which tests each configured route.
 
 ## Your workstation
 
