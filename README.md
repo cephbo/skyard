@@ -461,6 +461,36 @@ skyard db myapp psql [prod]        # psql on a database (default staging), at a 
 The schema is the app's job (migrations at startup). Purging a deployment (`undeploy --purge`,
 a dropped preview) drops its database; `skyard rm` removes the servers and their volumes.
 
+### Backups and restore
+
+Before every prod deploy, skyard backs up prod: each data volume (`tar.gz`) and its database
+(`pg_dump`), into `/srv/skyard/backups/<p>/`, the newest `backup_keep` (5) of each. One deploy's
+files share a name, `20261128-093000`: that's one backup.
+
+```zsh
+skyard backups myapp                        # the backups: when, what, how big
+skyard restore myapp 20261128-093000        # put one back into prod (needs an authenticator code)
+```
+
+A restore backs up prod as it is first (so it can be undone the same way), stops prod's
+containers, replaces the volumes and the database, and starts them again. It only ever goes
+into prod: prod's data never goes to staging or previews. Hermes can ask for one with `skyard
+request restore <p> <backup>`.
+
+**Off the host:** `[backups] copy_command` in `/etc/skyard/skyard.toml` runs after each backup,
+with `{dir}` (the project's backup directory) and `{project}`, e.g.
+`copy_command = "rsync -a --delete {dir}/ nas:/backups/skyard/{project}/"`. A failing copy is a
+warning in the deploy and a notification; `skyard backups <p> --copy` runs it by hand.
+
+### Watching prod
+
+The autodeploy timer (every 5 minutes) asks each prod's web services for their health path, on
+the host, not through the router. After two failures in a row it notifies once (`prod_down`, to
+the deploys route), and once more when the app answers again (`prod_up`); `skyard deployments`
+shows it as `unhealthy` meanwhile. `[deploy] watch = false` turns it off for a project.
+
+### Previews follow their sessions
+
 With `deploy.auto_preview` (on by default), a session's preview follows its commits: it deploys after
 every run that ends with new commits, interactive or headless, and when a session container
 stops with commits from `edit` or `shell`. It is skipped if the preview already runs that commit,
@@ -551,6 +581,8 @@ skyard sessions / branches / diff / log    look at the work (sessions: unfinishe
 skyard prune [<p>] [-a] [-n]               remove what is finished (sessions prune, runs prune: one part)
 skyard merge / rebase / revert / drop      act on it (GitHub mode: pull requests)
 skyard test <p> <session> [-w]             run its tests ([test] in deploy.toml) again
+skyard fix <p> <session>                   a run that fixes its failed tests or blocking review
+skyard maintain <p>                        a maintenance run now (update dependencies, in a new session)
 skyard db <p> [seed | psql [<instance>]]   the app's Postgres databases ([postgres] in deploy.toml)
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
@@ -561,6 +593,7 @@ skyard deployments [<p>]                   staging, prod and previews: state, UR
 skyard logs <p> staging|prod|preview-<id>  what a deployment prints (--deploy: its last deploy job)
 skyard status <p> staging|prod|preview-<id> a deployment (--deploy: its last deploy job)
 skyard rollback / undeploy                 previous release / take one offline
+skyard backups <p> / restore <p> <backup>  prod's backups; put one back (backs up first, needs a code)
 skyard redeploy <p> <target>               restart the running release (host only, picks up new variables)
 skyard redeploy [<p>] --all                restart every deployed app, one after the other, prod last
 skyard env / auth / config                 variables, logins, settings
@@ -581,6 +614,21 @@ skyard doctor                              check the host
 | `-t` | `--title`, `--timeout` | `run`, `edit`, `shell`; `wait` |
 
 Options are never abbreviated: `--purge` has to be typed out.
+
+### Fix runs and maintenance
+
+When a session's tests fail or its review blocks, `skyard fix <p> <session>` starts a run in that
+session with the test output or the findings as its task. With `[agent] auto_fix = N` (per
+project: `skyard config <p> set agent.auto_fix 2`), up to N such runs start by themselves, one
+after the other, as long as each one's commits fail again; a run you start counts anew. Their
+commits go through the tests and the review like any others, and nothing is merged without you.
+Each fix run costs like any run, so N is the limit.
+
+`[maintenance] every_days = N` starts a headless run in a new session every N days (from the
+autodeploy timer), titled `maintenance <date>`. Its default task: update the dependencies, fix
+what breaks, run the tests, commit (`[maintenance] prompt` replaces it). The session waits for
+you like any other: merge it, or drop it. While the last one has unmerged commits, no new one
+starts. `skyard maintain <p>` starts one now.
 
 ### Headless runs and their prompt
 

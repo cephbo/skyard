@@ -239,6 +239,11 @@ def review_worker(name, rid):
     rec.update({"status": status, "ended": run["ended"]})
     write_json(review_path(name, base, tip), rec)
     audit("review_end", project=name, run=rid, verdict=status)
+    if status == "block" and rec.get("session"):
+        try:
+            maybe_fix(name, rec["session"])
+        except (OSError, DeployError) as e:
+            print(f"skyard: warning: fix run not started: {e}", file=sys.stderr)
     ahead = git(gitdir(name), "rev-list", "--count", tip if base == EMPTY_TREE else f"{base}..{tip}",
                 check=False).stdout.strip()
     ok, info = notify(cfg, {"event": "review_finished", "run": rid, "project": name, "scope": run["branch"],

@@ -249,6 +249,9 @@ def deployment_rows(name=None, raw_runtime=False):
         state = ("deploying" if job and job["status"] == "running"
                  else "failed" if job and job["status"] in FAILED_JOB and job["started"] >= st["updated"]
                  else "stopped" if cont and not running else "degraded" if running < len(cont) else "running")
+        if state == "running" and st["instance"] == "prod" \
+                and (read_json(watch_path(st["project"]), {}) or {}).get("fails", 0) >= WATCH_FAILS:
+            state = "unhealthy"   # its health check failed (the autodeploy timer's watch)
         rows.append({"project": st["project"], "deployment": st["instance"], "state": state,
                      "url": f"https://{st['domain']}" if st.get("domain") else "-",
                      "commit": st["commit"][:10], "services": f"{running}/{len(cont)} running" if cont else "static",
@@ -281,6 +284,8 @@ def cmd_deployments(a):
         print("or now: skyard redeploy <project> <target>   (all: skyard redeploy --all)")
     if any(r["state"] == "failed" for r in rows):
         print("\nfailed: the last deploy failed. Why: skyard logs <project> <target> --deploy")
+    if any(r["state"] == "unhealthy" for r in rows):
+        print("\nunhealthy: its containers run, but its health check fails. What it says: skyard logs <project> prod")
 
 
 def deployment_ref(args):
@@ -495,8 +500,19 @@ def cmd_autodeploy(a):
                     print(f"{name}: session {s} was merged on GitHub")
             except OSError as e:
                 print(f"skyard: warning: {name}: checking pull requests: {e}", file=sys.stderr)
+        try:
+            if maybe_maintenance(name, cfg):
+                print(f"{name}: maintenance run started")
+        except (OSError, DeployError) as e:
+            print(f"skyard: warning: {name}: maintenance: {e}", file=sys.stderr)
         if not cfg.get("app_domain"):
             continue
+        try:
+            w = watch_prod(name, cfg)
+            if w and w.get("fails"):
+                print(f"{name}: prod health check failed ({w['detail']})")
+        except (OSError, ValueError) as e:
+            print(f"skyard: warning: {name}: watching prod: {e}", file=sys.stderr)
         gd = gitdir(name)
         main = git(gd, "rev-parse", "--verify", "-q", f"refs/heads/{cfg['branch']}", check=False).stdout.strip()
         for st in all_instances(name):

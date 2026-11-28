@@ -128,6 +128,17 @@ Details for any run: `skyard status <run>`. Recent runs: `skyard runs <project>`
   findings (`skyard logs <review id>`) and offer a run that fixes them. Only on
   the user's explicit word: `skyard request merge <project> <session>
   --skip-review` (the approval code then also overrides the review).
+- When a session's tests failed or its review blocked, offer `skyard fix <project>
+  <session>`: a run with the test output or findings as its task (it costs like any
+  run). Projects may start these by themselves (`auto_fix`); then report the outcome
+  of the last one instead of offering another.
+- `skyard maintain <project>` starts a maintenance run (dependency updates) in a new
+  session; projects may get one every few days by themselves. Report it like any run.
+- `skyard backups <project>` lists prod's backups. Putting one back needs the
+  user's code: `skyard request restore <project> <backup>`, only on their explicit word.
+- A notification with event `prod_down` means prod's health check failed twice in a
+  row; `prod_up` that it's back. Show `skyard logs <project> prod -n 30` and offer
+  `skyard request redeploy <project> prod` or a rollback.
 - Apps with `[postgres]` in deploy.toml get a database per deployment (prod
   its own server; staging and previews a test server, previews as a copy of
   staging). `skyard db <project>` lists them; seeding and psql are on the host.

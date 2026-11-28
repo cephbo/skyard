@@ -211,13 +211,13 @@ def remove_pg_servers(name):
         docker("network", "rm", c, check=False)
 
 
-def backup_postgres(cfg, name, say):
+def backup_postgres(cfg, name, say, stamp=None):
     """Before a prod deploy: pg_dump of prod's database, keep the newest backup_keep."""
     if pg_container(name, "prod") not in pg_servers(name) or not pg_has_db(name, "prod", "app"):
         return
     bdir = f"{BACKUPS_ROOT}/{name}"
     os.makedirs(bdir, mode=0o700, exist_ok=True)
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    stamp = stamp or backup_stamp()
     fname = f"{stamp}-prod-postgres.sql.gz"
     say(f"backing up the prod database to {bdir}/{fname}")
     fd = os.open(f"{bdir}/{fname}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

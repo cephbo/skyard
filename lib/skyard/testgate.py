@@ -164,6 +164,11 @@ def test_worker(name, rid):
     rec.update({"status": status, "ended": run["ended"]})
     write_json(test_path(name, run["base"], tip), rec)
     audit("test_end", project=name, run=rid, status=status)
+    if status != "pass" and rc is not None:   # the tests ran and failed: maybe a fix run
+        try:
+            maybe_fix(name, run["session"])
+        except (OSError, DeployError) as e:
+            print(f"skyard: warning: fix run not started: {e}", file=sys.stderr)
     if status != "pass":   # passing tests are the normal case: only failures are worth a message
         ok, _ = notify(cfg, {"event": "test_finished", "run": rid, "project": name,
                              "session": run["session"], "branch": run["branch"], "status": "tests FAILED",
