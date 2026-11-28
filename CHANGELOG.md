@@ -4,6 +4,11 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## Unreleased
+
+- `install.sh`: gVisor's apt key fingerprint is pinned (`6F1DF85E…E32BD943`, "The gVisor
+  Authors", 2021-07-13), so the Debian/Ubuntu install no longer stops at that step.
+
 ## 0.41.1 (2026-11-28)
 
 - Postgres: apps couldn't reach their server since 0.41.0 (connections timed out). The server's
