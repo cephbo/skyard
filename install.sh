@@ -27,8 +27,10 @@
 set -Eeuo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Fingerprint of gVisor's apt signing key (https://gvisor.dev/archive.key), checked before use.
-GVISOR_KEY_FPR=""
+# Fingerprint of gVisor's apt signing key (https://gvisor.dev/archive.key), checked before use:
+# "The gVisor Authors <gvisor-bot@google.com>", created 2021-07-13 (gVisor replaced its expired
+# key that day). Fetched on the owner's host on 2026-11-28.
+GVISOR_KEY_FPR="6F1DF85E3A71C24918E727D56FC6D554E32BD943"
 ADMINS="${SKYARD_ADMIN:-${SUDO_USER:-}}"
 if id hermes >/dev/null 2>&1; then HERMES="${SKYARD_HERMES:-1}"; else HERMES="${SKYARD_HERMES:-0}"; fi
 APP_DOMAIN="${SKYARD_APP_DOMAIN:-}"
