@@ -110,7 +110,7 @@ def cmd_rm(a):
     for pth in paths:
         if os.path.lexists(pth):
             print(f"  {pth}" + ("   (prod data backups)" if pth.startswith(BACKUPS_ROOT) else ""))
-    print(f"  {len(runs)} run record(s) in {RUNS_DIR}")
+    print(f"  {len(runs)} run record(s) in {RUNS_DIR}, and its lines in the cost ledger")
     volumes = project_volumes(a.name)
     if volumes:
         print(f"  Docker volumes: {', '.join(volumes)}")
@@ -153,6 +153,7 @@ def cmd_rm(a):
     drop_egress_token(a.name)
     for r in runs:
         delete_run_files(r["run"])
+    drop_costs(lambda p: p != a.name)
     audit("project_rm", project=a.name, backup=a.backup, runs=len(runs))
     print(f"Project '{a.name}' removed.")
 
@@ -834,6 +835,13 @@ def unused_images():
 def cmd_costs(a):
     """Model costs of finished runs from the ledger (pi's numbers), per project, agents and
     reviews apart; and what the OpenRouter key says it has used in total."""
+    if getattr(a, "prune", False):
+        require_root()
+        n = drop_costs(project_exists)
+        audit("costs_prune", lines=n)
+        print(f"Removed {n} cost record(s) of projects that no longer exist." if n
+              else "Every cost record belongs to an existing project.")
+        return
     if a.name:
         require_project(a.name)
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=a.days)

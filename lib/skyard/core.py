@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.41.2"
+VERSION = "0.41.3"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -777,6 +777,10 @@ def load_config(name=None):
 def check_name(name):
     if not NAME_RE.match(name):
         die("project names use lowercase letters, digits and dashes (max 40 chars)")
+
+
+def project_exists(name):
+    return bool(NAME_RE.match(name or "")) and os.path.isdir(gitdir(name)) and os.path.isdir(proj_etc(name))
 
 
 def require_project(name):

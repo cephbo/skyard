@@ -584,6 +584,8 @@ def build_parser():
     s = sub.add_parser("costs", help="model costs of finished runs, per project (agents and reviews)")
     s.add_argument("name", nargs="?")
     s.add_argument("--days", type=int, default=30, help="how far back (default 30)")
+    s.add_argument("--prune", action="store_true",
+                   help="remove the records of projects that no longer exist (skyard rm does it for its project)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_costs)
 

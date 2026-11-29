@@ -4,6 +4,13 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.41.3 (2026-11-29)
+
+- `skyard rm` also removes the project's lines from the cost ledger, so removed projects (the
+  e2e runs' ones, for a start) no longer show up in `skyard costs`. `skyard costs --prune`
+  removes the lines of projects that are already gone; migration 0011 runs it once. What the
+  OpenRouter key says it used still counts everything.
+
 ## 0.41.2 (2026-11-29)
 
 - The OpenRouter key's limit: with a limit that resets (daily, weekly, monthly), `skyard
