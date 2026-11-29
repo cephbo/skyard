@@ -876,7 +876,7 @@ def cmd_costs(a):
         print_table(table, ["project", "runs", "agents", "reviews", "total", "tokens"])
     limit = key_limit(load_config())
     if limit and limit != "none":
-        print(f"\nOpenRouter key, all time: {limit}")
+        print(f"\nOpenRouter key: {limit}")
 
 
 def cmd_audit(a):

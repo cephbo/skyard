@@ -246,8 +246,31 @@ def _ensure_proxies(cfg, need_egress):
     return out
 
 
+KEY_PERIODS = {"daily": ("usage_daily", "today", "resets daily, 00:00 UTC"),
+               "weekly": ("usage_weekly", "this week", "resets Mondays, 00:00 UTC"),
+               "monthly": ("usage_monthly", "this month", "resets on the 1st, 00:00 UTC")}
+
+
+def key_limit_text(data):
+    """OpenRouter's GET /api/v1/key data as text. A limit with limit_reset (daily, weekly,
+    monthly) counts only that period's usage: what's used is limit - limit_remaining (what
+    OpenRouter enforces), else the period's usage_* field; "usage" is all time."""
+    if data.get("limit") is None:
+        return "none"
+    limit = float(data["limit"])
+    total = float(data.get("usage") or 0)
+    period = KEY_PERIODS.get(data.get("limit_reset") or "")
+    if data.get("limit_remaining") is not None:
+        used = max(0.0, limit - float(data["limit_remaining"]))
+    else:
+        used = float(data.get(period[0]) or 0) if period else total
+    if not period:
+        return f"${used:.2f} of ${limit:.2f} used"
+    return f"${used:.2f} of ${limit:.2f} used {period[1]} ({period[2]}; ${total:.2f} in total)"
+
+
 def key_limit(cfg):
-    """The model key's credit limit as text ("$12.30 of $50 used"), "none", or None if unknown."""
+    """The model key's credit limit as text (key_limit_text), "none", or None if unknown."""
     key = read_env(cfg["env_file"]).get("OPENROUTER_API_KEY")
     if not key:
         return None
@@ -257,9 +280,10 @@ def key_limit(cfg):
             data = json.load(r).get("data") or {}
     except (OSError, ValueError, urllib.error.URLError):
         return None
-    if data.get("limit") is None:
-        return "none"
-    return f"${float(data.get('usage') or 0):.2f} of ${float(data['limit']):.2f} used"
+    try:
+        return key_limit_text(data)
+    except (TypeError, ValueError):
+        return None
 
 
 def any_egress_allowlist():
