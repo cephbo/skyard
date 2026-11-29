@@ -4,8 +4,12 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
-## Unreleased
+## 0.41.2 (2026-11-29)
 
+- The OpenRouter key's limit: with a limit that resets (daily, weekly, monthly), `skyard
+  doctor` and `skyard costs` compared the key's usage of all time with it. Now they show what's
+  used in the current period, as OpenRouter counts it (`limit - limit_remaining`), e.g. "$0.12 of
+  $1.00 used today (resets daily, 00:00 UTC; $0.48 in total)".
 - `install.sh`: gVisor's apt key fingerprint is pinned (`6F1DF85E…E32BD943`, "The gVisor
   Authors", 2021-07-13), so the Debian/Ubuntu install no longer stops at that step.
 
