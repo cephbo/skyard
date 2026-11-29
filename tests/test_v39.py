@@ -129,3 +129,12 @@ print(A.key_limit_text({"limit": 1, "limit_reset": None, "limit_remaining": 0.52
 print(A.key_limit_text({"limit": 1, "limit_reset": "daily", "limit_remaining": 0.88, "usage": 0.48, "usage_daily": 0.12}))
 print(A.key_limit_text({"limit": 50, "limit_reset": "weekly", "limit_remaining": None, "usage": 420, "usage_weekly": 9.5}))
 print(A.key_limit_text({"limit": 5, "limit_reset": "monthly", "limit_remaining": -0.3, "usage": 7, "usage_monthly": 5.3}))
+
+print("--- the cost ledger forgets removed projects")
+for p in ("ops", "gone-1", "gone-2"):
+    A.record_cost({"run": f"c-{p}", "project": p, "session": "s", "kind": "headless", "ended": A.now(),
+                   "usage": {"calls": 1, "cost": 0.5}})
+projects = lambda: sorted({json.loads(l)["project"] for l in open(A.costs_log())})
+print("before:", projects())
+print(out(A.cmd_costs, ns(name=None, days=30, json=False, prune=True)).strip())
+print("after:", projects())

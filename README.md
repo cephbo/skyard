@@ -677,11 +677,13 @@ Every model call pi makes is in its session files, with the cost OpenRouter repo
 When a run ends (headless, interactive or a review), skyard adds up its calls: `skyard status
 <run>` shows the cost and tokens (live while it runs), `skyard runs` has a COST column, and
 the run's notification a `cost` field. Each finished run also goes into
-`/var/lib/skyard/costs.jsonl`, which outlives the run records:
+`/var/lib/skyard/costs.jsonl`, which outlives the run records (but not the project: `skyard rm`
+removes its lines):
 
 ```zsh
 skyard costs                 # per project, last 30 days: agents and reviews apart
 skyard costs myapp --days 90
+skyard costs --prune         # forget projects that no longer exist
 ```
 
 `skyard ui` shows the cost of each run in its runs list, a session's total in the session's

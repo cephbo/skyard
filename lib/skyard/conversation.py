@@ -272,7 +272,31 @@ def record_cost(rec):
     os.makedirs(STATE, exist_ok=True)
     fd = os.open(costs_log(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)   # drop_costs may be rewriting it
         f.write(json.dumps(line) + "\n")
+
+
+def drop_costs(keep):
+    """Remove the ledger's lines whose project keep(project) refuses; returns how many went.
+    Rewritten in place under the same lock record_cost takes, so no new line is lost."""
+    if not os.path.exists(costs_log()):
+        return 0
+    with open(costs_log(), "r+", encoding="utf-8", errors="replace") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        lines = f.readlines()
+        kept = []
+        for line in lines:
+            try:
+                project = json.loads(line).get("project")
+            except (ValueError, AttributeError):
+                project = None
+            if project is None or keep(project):
+                kept.append(line)
+        if len(kept) != len(lines):
+            f.seek(0)
+            f.writelines(kept)
+            f.truncate()
+    return len(lines) - len(kept)
 
 
 def fmt_cost(u):
