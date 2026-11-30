@@ -912,12 +912,17 @@ def run_deploy(rec, say, stopped):
     remove_containers(sorted(before - set(started.values())))
 
     history = [h for h in (old_state or {}).get("history", []) if h != release] + [release]
+    if inst.startswith("preview-"):   # a preview never rolls back: its older builds go now
+        replaced, history = history[:-1], history[-1:]
+    else:
+        replaced = []
     save_instance(name, inst, {
         "project": name, "instance": inst, "domain": domain if routed else None,
         "release": release, "commit": commit, "rdir": rdir, "services": services,
         "containers": started,
         "ports": ports, "env": envname, "updated": now(), "history": history[-5:],
         **({"seeded": seeded} if seeded else {})})
+    drop_releases(name, replaced)
     audit("deploy", project=name, instance=inst, release=release, commit=commit)
     return (f"https://{domain}" if routed else None), commit, release
 
@@ -943,6 +948,18 @@ def owned_volumes(name, inst=None):
     return out
 
 
+def drop_releases(name, rels):
+    """Delete release folders right away, except those a deployment (or its rollback history)
+    still has. For previews: they never roll back, and staging and prod never reuse their builds."""
+    keep = set()
+    for st in all_instances(name):
+        keep |= set(st.get("history", [])) | {st.get("release")}
+    for rel in set(rels) - keep:
+        path = f"{RELEASES}/{name}/{rel}"
+        if rel and "/" not in rel and not rel.startswith(".") and os.path.isdir(path):
+            remove_path(path)
+
+
 def undeploy_instance(cfg, name, inst, purge=False):
     st = instance_state(name, inst)
     remove_containers(instance_containers(name, inst))
@@ -957,6 +974,8 @@ def undeploy_instance(cfg, name, inst, purge=False):
     p = f"{instances_dir(name)}/{inst}.json"
     if os.path.exists(p):
         os.unlink(p)
+    if st and inst.startswith("preview-"):   # its builds are of no use to anything else
+        drop_releases(name, set(st.get("history", [])) | {st.get("release")})
     audit("undeploy", project=name, instance=inst, purge=purge)
 
 

@@ -111,6 +111,49 @@ if cmd == "pull":   # a pull of a tag makes its digest change (a newer image)
     save(s)
     sys.exit(0)
 
+def fake_epoch_of(ref):
+    """Which pull of its tag an image ref means (its digest), or None if not here."""
+    import hashlib
+    tag = ref.split("@", 1)[0]
+    pulls = s.get("pulls", {}).get(tag, 0)
+    if "@" not in ref:
+        return tag, pulls
+    for epoch in range(pulls + 1):
+        if ref.split("@", 1)[1] == "sha256:" + hashlib.sha256(f"{tag}#{epoch}".encode()).hexdigest():
+            return tag, epoch
+    return tag, None
+
+if cmd == "image" and args[1:2] == ["inspect"] and "{{.Id}}" in args:   # an image's ID, per pull
+    import hashlib
+    tag, epoch = fake_epoch_of(args[-1])
+    if epoch is None or tag in os.environ.get("FAKE_IMAGES_MISSING", "").split(",") \
+            or f"{tag}#{epoch}" in s.get("images_removed", []):
+        sys.exit(1)
+    iid = "sha256:" + hashlib.sha256(f"id:{tag}#{epoch}".encode()).hexdigest()
+    s.setdefault("image_ids", {})[iid] = f"{tag}#{epoch}"
+    save(s)
+    print(iid)
+    sys.exit(0)
+
+if cmd == "image" and args[1:2] == ["rm"]:   # refused for images in FAKE_IMAGES_IN_USE (tag#pull)
+    what = s.get("image_ids", {}).get(args[-1])
+    if not what or what in os.environ.get("FAKE_IMAGES_IN_USE", "").split(","):
+        print("Error: image is being used by a container", file=sys.stderr)
+        sys.exit(1)
+    s.setdefault("images_removed", []).append(what)
+    save(s)
+    sys.exit(0)
+
+if cmd == "system" and args[1:2] == ["df"]:
+    for t, size, rec in (("Images", "31.4GB", "12.6GB (40%)"), ("Containers", "120MB", "0B (0%)"),
+                         ("Local Volumes", "2.1GB", "0B (0%)"), ("Build Cache", "0B", "0B")):
+        print(json.dumps({"Type": t, "Size": size, "Reclaimable": rec}))
+    sys.exit(0)
+
+if cmd == "info" and "{{.DockerRootDir}}" in args:
+    print(os.environ.get("FAKE_DOCKER_ROOT", "/nonexistent-docker-root"))
+    sys.exit(0)
+
 if cmd == "image" and args[1:2] == ["inspect"] and "{{json .RepoDigests}}" in args:
     import hashlib
     ref = args[-1]

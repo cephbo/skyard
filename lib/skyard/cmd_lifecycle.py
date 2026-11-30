@@ -505,6 +505,67 @@ def cmd_prune(a):
         print(f"Removed {len(gone)} Docker image(s) ({human_size(sum(i['size'] for i in gone))}).")
 
 
+DISK_FREE_MIN = 0.15           # warn below this share of free space
+RECLAIM_WARN = 2 * 1000 ** 3   # warn above this much reclaimable in Docker images
+
+
+def parse_size(text):
+    """Docker's sizes ("12.3GB", "512kB", "0B") in bytes; 0 if unknown."""
+    m = re.match(r"\s*([\d.]+)\s*([kKMGT]?)B", text or "")
+    if not m:
+        return 0
+    return int(float(m[1]) * {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m[2]])
+
+
+def dir_size(path):
+    r = subprocess.run(["du", "-sb", path], capture_output=True, text=True)
+    return int(r.stdout.split()[0]) if r.returncode == 0 and r.stdout.strip() else 0
+
+
+def disk_report():
+    """[(line, is_warning)] for skyard doctor: free space where Docker and skyard keep their
+    data, what Docker's images, containers and volumes take (and could give back), and skyard's
+    own folders."""
+    lines = []
+    r = subprocess.run(["docker", "info", "-f", "{{.DockerRootDir}}"], capture_output=True, text=True)
+    roots = [p for p in (r.stdout.strip() if r.returncode == 0 else "", "/srv/skyard", STATE) if p and os.path.exists(p)]
+    seen = set()
+    for p in roots:
+        dev = os.stat(p).st_dev
+        if dev in seen:
+            continue
+        seen.add(dev)
+        du = shutil.disk_usage(p)
+        free = du.free / du.total if du.total else 1
+        lines.append((f"disk at {p}: {human_size(du.free)} free of {human_size(du.total)} ({free:.0%})"
+                      + ("; make room: skyard prune --images, docker system df" if free < DISK_FREE_MIN else ""),
+                      free < DISK_FREE_MIN))
+    r = subprocess.run(["docker", "system", "df", "--format", "{{json .}}"], capture_output=True, text=True)
+    parts, reclaim_images = [], 0
+    for row in r.stdout.splitlines() if r.returncode == 0 else []:
+        try:
+            d = json.loads(row)
+        except ValueError:
+            continue
+        reclaim = parse_size(d.get("Reclaimable"))
+        if d.get("Type") == "Images":
+            reclaim_images = reclaim
+        parts.append(f"{d.get('Type', '?').lower()} {human_size(parse_size(d.get('Size')))}"
+                     + (f" ({human_size(reclaim)} unused)" if reclaim else ""))
+    if parts:
+        lines.append(("docker: " + ", ".join(parts), False))
+    if reclaim_images > RECLAIM_WARN:
+        lines.append((f"{human_size(reclaim_images)} of Docker images no container uses: skyard prune --images "
+                      "removes skyard's old versions, docker image prune the untagged ones", True))
+    sizes = [(label, dir_size(p)) for label, p in (("repos", GIT_ROOT), ("workspaces", WS_ROOT),
+                                                   ("releases", RELEASES), ("download caches", CACHE_ROOT),
+                                                   ("backups", BACKUPS_ROOT), ("state", STATE))
+             if os.path.isdir(p)]
+    if sizes:
+        lines.append(("skyard: " + ", ".join(f"{label} {human_size(n)}" for label, n in sizes), False))
+    return lines
+
+
 def human_size(n):
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1000 or unit == "GB":
@@ -693,6 +754,36 @@ def scheduled_images_check(cfg):
     audit("images_check", updates=sorted(updates), notified=ok)
 
 
+def image_ids(refs):
+    """{ref: image ID} for the refs that are here."""
+    refs = sorted(set(refs))
+    if not refs:
+        return {}
+    out = {}
+    for ref in refs:   # one by one: inspect fails as a whole when one ref is missing
+        r = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", ref], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            out[ref] = r.stdout.strip()
+    return out
+
+
+def remove_replaced_images(old_ids):
+    """After a pin switched images: remove the versions they replaced, unless skyard still uses one
+    (another entry, a project's config) or a container does (Docker refuses then: it stays, and
+    skyard doctor shows it as reclaimable once the container is gone)."""
+    still = set(image_ids(skyard_image_refs()).values())
+    gone, kept = [], []
+    for iid in sorted({i for i in old_ids if i} - still):
+        r = subprocess.run(["docker", "image", "rm", iid], capture_output=True, text=True)
+        (gone if r.returncode == 0 else kept).append(iid.split(":")[-1][:12])
+    if gone:
+        audit("images_removed", images=gone)
+        print(f"Removed the {len(gone)} image version(s) they replaced.")
+    if kept:
+        print(f"Kept {len(kept)} replaced version(s) a container still uses ({', '.join(kept)}); "
+              "skyard prune --images removes them once it's gone.")
+
+
 def pull_images(tags):
     """docker pull each tag once, showing what happens: at a terminal Docker's own progress,
     otherwise one line per image with its time. Returns the tags that failed."""
@@ -747,6 +838,7 @@ def cmd_images(a):
     with open(GLOBAL_CONFIG, encoding="utf-8") as f:
         text = f.read()
     pi_before = pi_version(cfg["image"]) if a.pull and local_digest(cfg["image"].split("@", 1)[0]) else None
+    before = image_ids([ref for _, _, _, ref in images])   # what each image is now, to remove it after
     changed, missing, failed = [], [], set()
     if a.pull:
         failed = pull_images(sorted({ref.split("@", 1)[0] for _, _, _, ref in images},
@@ -776,6 +868,7 @@ def cmd_images(a):
             if pi_after:
                 print(f"pi in the agent image: {pi_before or '?'} -> {pi_after}")
         print("Agents, builds and apps use them from their next start; the proxies restart now.")
+        remove_replaced_images([before.get(old) for _, old, _ in changed])
         save_images_check([{"where": w, "ref": n.split("@")[0], "latest": n.split("@")[1], "update": False}
                            for w, _, n in changed])
         ensure_proxies(load_config(), need_egress=any_egress_allowlist())
@@ -1460,6 +1553,9 @@ def cmd_doctor(a):
                  "optional [notify.deploys] url + secret_file")
     else:
         warn("notifications off (no [notify.runs] in skyard.toml)")
+
+    for line, bad in disk_report():
+        (warn if bad else lambda s: print(f"ok    {s}"))(line)
 
     print(f"\n{'All good.' if not problems else f'{problems} problem(s).'}")
     sys.exit(1 if problems else 0)

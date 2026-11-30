@@ -313,7 +313,8 @@ can be misled, and limits what that can cost:
   into `skyard.toml` (`tag@sha256:…`), so a tag that moves (or is taken over) changes nothing
   until you decide. `skyard images pin --pull` fetches the newest image of each tag and pins
   those: the way to update (it shows pi's version change in the agent image), followed by
-  `sudo tests/e2e.sh`. `skyard images check` asks the registries whether there are newer
+  `sudo tests/e2e.sh`. It removes the versions it replaced right after (an agent image is
+  several GB each); one that a container still runs stays until `skyard prune --images`. `skyard images check` asks the registries whether there are newer
   images, without pulling anything; the timer does that every `[images] check_days` (7) and
   tells Hermes once per new set of updates, and `skyard doctor` shows the last result. Nothing
   is ever updated by itself.
@@ -728,7 +729,14 @@ Neither touches GitHub: the repo there, its branches and pull requests keep thei
 
 - session containers nobody has been attached to for `sessions.detached_timeout_minutes`;
 - merged sessions a day after their last use, with their runs and preview;
-- finished run records older than 30 days, and unused releases older than 30 days.
+- finished run records older than 30 days, and unused releases older than 30 days. A preview's
+  builds don't wait for that: they go when the preview does, and when a newer build replaces
+  them (previews never roll back).
+
+`skyard doctor` shows where the disk goes: free space where Docker and skyard keep their data
+(a warning under 15%), what Docker's images, containers and volumes take and could give back
+(a warning above 2 GB of unused images), and the size of skyard's repos, workspaces, releases,
+download caches, backups and state.
 
 `-a` also removes sessions without a single commit that nobody used for `--days` (default 30).
 Sessions with unmerged commits are never pruned: merge or drop them.
