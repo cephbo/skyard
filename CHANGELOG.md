@@ -4,6 +4,18 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.42.0 (2026-11-30): disk space
+
+- `skyard images pin` (and `--pull`) removes the image versions it replaced, right after
+  switching. Before, every update left the old versions behind (the agent image is several GB
+  each). One a container still runs is kept, and `skyard prune --images` takes it later.
+- `skyard doctor` shows where the disk goes: free space (a warning under 15%), Docker's images,
+  containers and volumes with what's unused (a warning above 2 GB of unused images), and the
+  size of skyard's repos, workspaces, releases, download caches, backups and state.
+- A preview's release folders go when the preview goes, and an older one as soon as a newer
+  build replaces it, instead of after 30 days.
+- BACKLOG: costs as OpenRouter charges them (pi's per-run numbers count cached input in full).
+
 ## 0.41.3 (2026-11-29)
 
 - `skyard rm` also removes the project's lines from the cost ledger, so removed projects (the

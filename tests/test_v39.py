@@ -138,3 +138,34 @@ projects = lambda: sorted({json.loads(l)["project"] for l in open(A.costs_log())
 print("before:", projects())
 print(out(A.cmd_costs, ns(name=None, days=30, json=False, prune=True)).strip())
 print("after:", projects())
+
+print("--- images pin --pull removes the versions it replaced (not ones a container uses)")
+A.ensure_proxies = lambda *a, **k: None
+A.pull_images = lambda tags: (set(), [__import__("subprocess").run(["docker", "pull", t]) for t in tags])[0]
+print(out(A.cmd_images, ns(action="pin", pull=False, json=False)).strip().splitlines()[-1][:40])
+first = A.load_config()["image"]
+os.environ["FAKE_IMAGES_IN_USE"] = A.load_config()["proxy_image"].split("@")[0] + "#0"
+txt = out(A.cmd_images, ns(action="pin", pull=True, json=False))
+del os.environ["FAKE_IMAGES_IN_USE"]
+print([l for l in txt.splitlines() if l.startswith(("Removed", "Kept"))])
+print("the old agent image is gone:", f"{first.split('@')[0]}#0" in dk()["images_removed"],
+      "| the new one stays:", A.image_ids([A.load_config()["image"]]) != {})
+
+print("--- doctor shows where the disk goes")
+for line, bad in A.disk_report():
+    print("warn" if bad else "ok  ", line.split(":")[0], "|", "unused" in line or "free" in line)
+
+print("--- a preview's builds go with it, and when a newer build replaces them")
+s2, meta2 = A.create_session("ops", A.load_config("ops"), "prev")
+sh("echo a > a.txt && git add -A && git commit -qm a", A.ws_dir("ops", s2))
+A.export_branch("ops", s2, meta2, A.load_config("ops"))
+r1, _ = deploy(f"preview-{s2}")
+rel1 = r1["release"]
+sh("echo b > b.txt && git add -A && git commit -qm b", A.ws_dir("ops", s2))
+A.export_branch("ops", s2, meta2, A.load_config("ops"))
+r2, _ = deploy(f"preview-{s2}")
+print("first build gone when the second is up:", not os.path.exists(f"{A.RELEASES}/ops/{rel1}"),
+      "| second there:", os.path.isdir(f"{A.RELEASES}/ops/{r2['release']}"))
+A.drop_preview("ops", s2)
+print("dropped preview: its build is gone:", not os.path.exists(f"{A.RELEASES}/ops/{r2['release']}"),
+      "| prod's release stays:", os.path.isdir(f"{A.RELEASES}/ops/{A.instance_state('ops', 'prod')['release']}"))
