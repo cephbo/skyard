@@ -7,9 +7,10 @@ services:
     ports:
       # Webhook receiver, used by the skyard CLI on the host. Localhost only.
       - "127.0.0.1:8644:8644"
-      # Dashboard (runs in this container's network, see below). VPN address only;
-      # use "127.0.0.1:9119:9119" plus `ssh -L 9119:localhost:9119` instead if you prefer.
-      - "127.0.0.1:9119:9119"
+      # Dashboard (runs in this container's network, see below). Localhost by default;
+      # set SKYARD_HERMES_DASHBOARD_BIND to a VPN address to reach it there, or keep
+      # localhost and use `ssh -L 9119:localhost:9119`.
+      - "${SKYARD_HERMES_DASHBOARD_BIND:-127.0.0.1}:9119:9119"
     extra_hosts:
       # The host, for the skyard CLI over SSH (/opt/skyard/bin/skyard)
       - "skyard-host:host-gateway"

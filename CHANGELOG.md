@@ -4,6 +4,16 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.43.0 (2026-12-26): generic defaults
+
+- **Breaking:** `workstation/skyard` and `workstation/install.sh` no longer assume a default SSH
+  host; set `SKYARD_SSH` (e.g. `export SKYARD_SSH=myserver`). Example names, domains and host
+  values in the docs, tests and templates are generic.
+- `install.sh` accepts `SKYARD_VPN_IF` (default `tailscale0`) for the host firewall's VPN
+  interface; `nftables/host.nft` ships placeholder `LAN`/`EDGE` values that `install.sh` fills in.
+- `hermes/compose.yml` publishes the dashboard on `127.0.0.1` by default
+  (`SKYARD_HERMES_DASHBOARD_BIND` overrides it).
+
 ## 0.42.0 (2026-11-30): disk space
 
 - `skyard images pin` (and `--pull`) removes the image versions it replaced, right after

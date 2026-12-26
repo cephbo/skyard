@@ -510,12 +510,13 @@ On the machine you work from (laptop, desktop), one script sets up the `skyard` 
 tab completion. Clone this repo there too, then:
 
 ```zsh
+export SKYARD_SSH=myserver    # your SSH host for skyard (required)
 ./workstation/install.sh
 ```
 
 It does four things:
 1. It copies the wrapper to `~/.local/bin/skyard` (or `~/bin/skyard`).
-2. It checks that the wrapper reaches the server over SSH: host `myserver`, or set `SKYARD_SSH`.
+2. It checks that the wrapper reaches the server over SSH, using the host in `SKYARD_SSH` (required; e.g. `export SKYARD_SSH=myserver`).
 3. It writes the completion for zsh (`~/.zfunc/_skyard`), and for bash if bash-completion is
    installed.
 4. It checks in a fresh zsh, with your real config, that the completion actually works. If it

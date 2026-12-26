@@ -4,10 +4,10 @@
 # Loaded by host-firewall.service. After editing:
 #   nft -c -f /etc/nftables.d/host.nft && systemctl reload host-firewall
 #
-# Adjust the four defines to your machine before enabling host-firewall.service. Without a
-# VPN (Tailscale), uncomment the SSH line below, or you lock yourself out.
+# Check the defines below before enabling host-firewall.service (install.sh fills in LAN,
+# VPN and EDGE). Without a VPN, uncomment the SSH line below, or you lock yourself out.
 
-define LAN  = "eth0"       # the VM's network interface
+define LAN  = "eth0"         # the host's network interface
 define VPN  = "tailscale0"   # WireGuard / Tailscale interface (your way in)
 define EDGE = 127.0.0.1      # the edge reverse proxy that forwards to the router on :8080
 define APPS = 10.234.0.0/16  # networks of deployed apps (deploy_subnet_pool in skyard.toml)
