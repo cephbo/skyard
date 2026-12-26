@@ -1,0 +1,62 @@
+# /etc/skyard/install.conf - install-time settings for skyard's install.sh.
+#
+# Copy this file to /etc/skyard/install.conf, edit it, then run:
+#   sudo ./install.sh
+# Re-running install.sh reads this file again. Existing configs and templates
+# are kept. Variables set in the command environment override this file once.
+#
+# Empty values use the default described in each comment.
+
+# Users allowed to run `skyard` without a password (space-separated).
+# Empty: the user who called sudo.
+SKYARD_ADMIN=""
+
+# Where deployed apps live: <project>.<domain>, staging.<project>.<domain>, ...
+# Empty: no deploys. Needs a wildcard DNS record *.<domain> pointing at this
+# host or at your edge proxy.
+SKYARD_APP_DOMAIN=""
+
+# "caddy" sets up the Caddy router in Docker (/var/lib/docker/compose/router).
+# Empty: no router.
+SKYARD_ROUTER=""
+
+# Email for Let's Encrypt certificates (needs SKYARD_ROUTER="caddy"; ports 80
+# and 443 must reach the host). Empty: an edge proxy in front does TLS and
+# forwards to :8080.
+SKYARD_TLS_EMAIL=""
+
+# Address of the edge reverse proxy in front, if any. The router trusts its
+# X-Forwarded-* headers and host.nft lets it in on :8080.
+SKYARD_EDGE_IP="127.0.0.1"
+
+# VPN interface the host firewall trusts (host.nft `VPN`).
+SKYARD_VPN_IF="tailscale0"
+
+# Hermes link: "1" sets up the hermes user and its SSH key, "0" skips it.
+# Empty: 1 if a hermes user already exists, else 0.
+SKYARD_HERMES=""
+
+# Hermes' SSH public key (the key itself, or a path to the .pub file).
+SKYARD_HERMES_PUBKEY=""
+
+# Docker network subnet for Hermes' compose network (allowed to SSH into
+# skyard-gate).
+SKYARD_HERMES_NET="172.31.0.0/24"
+
+# Docker network subnet for the coding agents' network (skyard-net).
+SKYARD_AGENT_SUBNET="172.30.0.0/24"
+
+# Compose directory of an existing router Caddy, if any: creates its
+# caddy/skyard/ directory there.
+SKYARD_ROUTER_DIR=""
+
+# "0" skips gVisor: build nothing, use Docker's default runtime (runc).
+SKYARD_GVISOR="1"
+
+# "1" also enables the nftables host firewall. Check /etc/nftables.d/host.nft
+# first, with a console at hand.
+SKYARD_HOST_FIREWALL="0"
+
+# Fingerprint of gVisor's apt signing key (Debian/Ubuntu). Empty: the pinned
+# fingerprint in install.sh.
+SKYARD_GVISOR_KEY_FPR=""

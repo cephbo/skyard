@@ -4,6 +4,13 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.44.0 (2026-12-26): install.conf
+
+- `install.sh` reads its settings from `/etc/skyard/install.conf` instead of requiring them on
+  the command line. Copy `install.conf.example` there and edit it; the installer stops with a
+  clear error if the file is missing or incomplete. Environment variables still override the
+  file for one run.
+
 ## 0.43.0 (2026-12-26): generic defaults
 
 - **Breaking:** `workstation/skyard` and `workstation/install.sh` no longer assume a default SSH
