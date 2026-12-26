@@ -45,9 +45,10 @@ Optional, each on its own; without them you work at the host over SSH:
 ```zsh
 sudo pacman -S --needed git base-devel        # base-devel: makepkg builds the gVisor package
 git clone <this repo> ~/skyard && cd ~/skyard
-sudo ./install.sh                             # a host without deploys
-# or, with deploys and a router that gets its own certificates:
-sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
+sudo install -d /etc/skyard
+sudo cp install.conf.example /etc/skyard/install.conf
+sudoedit /etc/skyard/install.conf             # each setting has a comment
+sudo ./install.sh
 ```
 
 - Packages come from pacman: `git python docker docker-compose nftables iptables-nft sudo
@@ -64,9 +65,10 @@ sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@
 ```sh
 sudo apt update && sudo apt install -y git
 git clone <this repo> ~/skyard && cd ~/skyard
-sudo ./install.sh                             # a host without deploys
-# or, with deploys and a router that gets its own certificates:
-sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
+sudo install -d /etc/skyard
+sudo cp install.conf.example /etc/skyard/install.conf
+sudoedit /etc/skyard/install.conf             # each setting has a comment
+sudo ./install.sh
 ```
 
 - Packages come from apt: `git python3 docker.io nftables iptables sudo openssh-server
@@ -87,7 +89,10 @@ sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@
 
 ## Options
 
-Environment variables for `install.sh` (also listed at the top of the script):
+`install.sh` reads `/etc/skyard/install.conf`, a root-owned shell-style file. Copy
+`install.conf.example` from the repo there and edit it; the example comments every setting.
+`install.sh` fails if the file is missing or incomplete. An environment variable set on the
+command overrides the file for that run (e.g. `sudo SKYARD_ROUTER=caddy ./install.sh`).
 
 | Variable | Default | What |
 |---|---|---|
@@ -100,7 +105,11 @@ Environment variables for `install.sh` (also listed at the top of the script):
 | `SKYARD_ROUTER_DIR` | – | an existing router's directory: creates its `caddy/skyard/` |
 | `SKYARD_HERMES` | `1` if the user `hermes` exists, else `0` | set up the `hermes` user for the Hermes link |
 | `SKYARD_HERMES_PUBKEY` | – | Hermes' SSH public key, tied to `skyard-gate` |
+| `SKYARD_HERMES_NET` | `172.31.0.0/24` | Hermes' compose network (allowed to SSH into `skyard-gate`) |
+| `SKYARD_AGENT_SUBNET` | `172.30.0.0/24` | subnet of the coding agents' network (`skyard-net`) |
 | `SKYARD_GVISOR` | `1` | `0`: no gVisor, containers run with Docker's default `runc` (weaker isolation) |
+| `SKYARD_HOST_FIREWALL` | `0` | `1`: also enable the nftables host firewall (check `host.nft` first) |
+| `SKYARD_GVISOR_KEY_FPR` | pinned fingerprint | override gVisor's apt signing key fingerprint |
 
 ## What install.sh does
 
@@ -303,7 +312,7 @@ Then `skyard notify-test` tests each configured route.
 The Debian/Ubuntu path and the router's own TLS have been tested with fakes only so far. On a
 throwaway VM with a public address and a test domain:
 
-1. `sudo SKYARD_APP_DOMAIN=<test domain> SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=<you> ./install.sh`
+1. With `/etc/skyard/install.conf` set to `<test domain>`, `caddy` and `<you>`, `sudo ./install.sh`
    finishes without an error, and running it again changes nothing.
 2. `docker version` shows 25+, `docker info | grep -i runsc` lists the runtime,
    `sudo runsc --network=none do true` works.

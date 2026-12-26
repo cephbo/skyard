@@ -41,12 +41,19 @@ with someone), **GitHub** (mirror projects, pull requests). Without them you wor
 
 ```zsh
 git clone <this repo> ~/skyard && cd ~/skyard
-sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
+sudo install -d /etc/skyard
+sudo cp install.conf.example /etc/skyard/install.conf
+sudoedit /etc/skyard/install.conf            # fill in the values you need; each has a comment
+sudo ./install.sh
 ```
 
+`install.sh` reads `/etc/skyard/install.conf` and refuses to run if it is missing or incomplete.
+For a host without deploys, leave `SKYARD_APP_DOMAIN`, `SKYARD_ROUTER` and `SKYARD_TLS_EMAIL`
+empty; leave `SKYARD_TLS_EMAIL` empty when an edge proxy in front does TLS. Environment variables
+override the file for a single run (e.g. `sudo SKYARD_ROUTER=caddy ./install.sh`).
+
 This sets up Docker, gVisor, the firewall, skyard itself, and a Caddy router that gets its own
-certificates (ports 80 and 443 must reach the host). Leave out the three variables for a host
-without deploys, or `SKYARD_TLS_EMAIL` when an edge proxy in front does TLS.
+certificates (ports 80 and 443 must reach the host).
 
 **Then:**
 
@@ -381,6 +388,7 @@ hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.ym
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 workstation/                     wrapper and its installer for your workstation (laptop, desktop)
 packaging/gvisor/PKGBUILD        gVisor package (the AUR ones lack its sidecar binaries)
+install.conf.example             install-time settings: copy to /etc/skyard/install.conf and edit
 install.sh                       set up a host from scratch (Arch Linux, Debian 13, Ubuntu 24.04)
 update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts

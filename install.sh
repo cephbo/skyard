@@ -4,9 +4,12 @@
 # overwritten.
 #
 #   sudo ./install.sh
-#   sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
 #
-# Options (environment variables):
+# Settings come from /etc/skyard/install.conf (copy install.conf.example there, then
+# edit it). Variables set in the command environment override the file once, e.g.:
+#   sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy ./install.sh
+#
+# Options (in install.conf, or as environment variables):
 #   SKYARD_ADMIN=alice           users who may run skyard without a password (space-separated;
 #                                default: the user who called sudo)
 #   SKYARD_APP_DOMAIN=apps.example.com   where apps live (<project>.<domain>, staging.<project>...);
@@ -25,6 +28,7 @@
 #   SKYARD_GVISOR=0              skip gVisor: build nothing, use Docker's default runtime (runc)
 #   SKYARD_HOST_FIREWALL=1       also enable the nftables host firewall (only after you adjusted
 #                                /etc/nftables.d/host.nft; default: install it, don't enable it)
+#   SKYARD_GVISOR_KEY_FPR=...    override the pinned gVisor apt key fingerprint
 set -Eeuo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,6 +36,49 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # "The gVisor Authors <gvisor-bot@google.com>", created 2021-07-13 (gVisor replaced its expired
 # key that day). Checked against gvisor.dev on 2026-11-28.
 GVISOR_KEY_FPR="6F1DF85E3A71C24918E727D56FC6D554E32BD943"
+
+say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+warn() { printf '\033[33mwarn\033[0m %s\n' "$*"; }
+die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
+trap 'die "install.sh stopped at line $LINENO. Fix the problem and run it again; finished steps are skipped."' ERR
+
+[ "$(id -u)" -eq 0 ] || die "run as root: sudo ./install.sh"
+
+# --- Install settings --------------------------------------------------------
+CONF="${SKYARD_INSTALL_CONF:-/etc/skyard/install.conf}"
+[ -f "$CONF" ] || die "no install config at $CONF. Copy $REPO/install.conf.example there
+       (sudo install -d /etc/skyard && sudo cp $REPO/install.conf.example $CONF),
+       edit it, then run this again."
+if [ "$(stat -c %u "$CONF")" != 0 ] || [ -n "$(find "$CONF" -maxdepth 0 -perm /022)" ]; then
+  die "$CONF must be owned by root and not writable by others (edit it with sudoedit)."
+fi
+CONFIG_KEYS=(
+  SKYARD_ADMIN SKYARD_APP_DOMAIN SKYARD_ROUTER SKYARD_TLS_EMAIL SKYARD_EDGE_IP
+  SKYARD_VPN_IF SKYARD_HERMES SKYARD_HERMES_PUBKEY SKYARD_HERMES_NET
+  SKYARD_AGENT_SUBNET SKYARD_ROUTER_DIR SKYARD_GVISOR SKYARD_HOST_FIREWALL
+  SKYARD_GVISOR_KEY_FPR
+)
+missing=()
+for k in "${CONFIG_KEYS[@]}"; do
+  grep -qE "^[[:space:]]*(export[[:space:]]+)?${k}=" "$CONF" || missing+=("$k")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+  die "$CONF is incomplete; missing: ${missing[*]}
+       Compare it with $REPO/install.conf.example."
+fi
+bash -n "$CONF" || die "$CONF has a shell syntax error"
+declare -A ENV_OVERRIDE=()
+for k in "${CONFIG_KEYS[@]}"; do
+  [ -n "${!k+x}" ] && ENV_OVERRIDE[$k]="${!k}"
+done
+# shellcheck disable=SC1090
+. "$CONF"
+for k in "${!ENV_OVERRIDE[@]}"; do
+  printf -v "$k" '%s' "${ENV_OVERRIDE[$k]}"
+done
+unset ENV_OVERRIDE
+
 ADMINS="${SKYARD_ADMIN:-${SUDO_USER:-}}"
 if id hermes >/dev/null 2>&1; then HERMES="${SKYARD_HERMES:-1}"; else HERMES="${SKYARD_HERMES:-0}"; fi
 APP_DOMAIN="${SKYARD_APP_DOMAIN:-}"
@@ -43,14 +90,6 @@ HERMES_NET="${SKYARD_HERMES_NET:-172.31.0.0/24}"
 AGENT_SUBNET="${SKYARD_AGENT_SUBNET:-172.30.0.0/24}"
 ROUTER_DIR="${SKYARD_ROUTER_DIR:-}"
 GVISOR="${SKYARD_GVISOR:-1}"
-
-say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
-note() { printf '    %s\n' "$*"; }
-warn() { printf '\033[33mwarn\033[0m %s\n' "$*"; }
-die()  { printf '\033[31merror\033[0m %s\n' "$*" >&2; exit 1; }
-trap 'die "install.sh stopped at line $LINENO. Fix the problem and run it again; finished steps are skipped."' ERR
-
-[ "$(id -u)" -eq 0 ] || die "run as root: sudo ./install.sh"
 # shellcheck disable=SC1091
 . /etc/os-release
 case " ${ID:-} ${ID_LIKE:-} " in
