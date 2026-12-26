@@ -6,7 +6,7 @@
 #
 # What it does:
 #   1. copies the wrapper to ~/.local/bin/skyard (if that is in your PATH) or ~/bin/skyard
-#   2. checks that it reaches the server over SSH (host: $SKYARD_SSH, default myserver)
+#   2. checks that it reaches the server over SSH (host: $SKYARD_SSH, required)
 #   3. writes the shell completion: ~/.zfunc/_skyard for zsh, and for bash if bash-completion
 #      is installed; the server generates it, so it matches the installed CLI
 #   4. checks in a fresh zsh that the completion really works; if not, it offers to add
@@ -22,6 +22,10 @@ warn() { printf '\033[33m    %s\033[0m\n' "$*"; }
 in_path() { case ":$PATH:" in *":$1:"*) return 0 ;; *) return 1 ;; esac; }
 
 [ "$(id -u)" -ne 0 ] || { echo "run it as yourself, not as root" >&2; exit 1; }
+if [ -z "${SKYARD_SSH:-}" ]; then
+  echo "set SKYARD_SSH to your server's ssh host (e.g. export SKYARD_SSH=myserver), then run this again" >&2
+  exit 1
+fi
 
 # --- 1. Wrapper ----------------------------------------------------------------------
 if [ -n "${SKYARD_BIN:-}" ]; then
@@ -38,13 +42,13 @@ note "$bin/skyard"
 in_path "$bin" || warn "$bin is not in your PATH: add  export PATH=\"$bin:\$PATH\"  to your shell config"
 
 # --- 2. Connection -----------------------------------------------------------------------
-say "Connection to ${SKYARD_SSH:-myserver}"
+say "Connection to $SKYARD_SSH"
 if version=$("$bin/skyard" --version 2>&1 </dev/null); then
   note "$version"
 else
   warn "could not run skyard on the server:"
   printf '%s\n' "$version" | sed 's/^/      /'
-  warn "check that 'ssh ${SKYARD_SSH:-myserver}' works (or set SKYARD_SSH), then run this again"
+  warn "check that 'ssh $SKYARD_SSH' works, then run this again"
   exit 1
 fi
 

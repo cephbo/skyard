@@ -96,6 +96,7 @@ Environment variables for `install.sh` (also listed at the top of the script):
 | `SKYARD_ROUTER` | – | `caddy`: set up the router ([Router and TLS](#router-and-tls)) |
 | `SKYARD_TLS_EMAIL` | – | the router gets its own Let's Encrypt certificates (needs `SKYARD_ROUTER=caddy`) |
 | `SKYARD_EDGE_IP` | `127.0.0.1` | the edge proxy in front, which the router trusts (and `host.nft` lets in on 8080) |
+| `SKYARD_VPN_IF` | `tailscale0` | the VPN interface the host firewall trusts (`host.nft` `VPN`) |
 | `SKYARD_ROUTER_DIR` | – | an existing router's directory: creates its `caddy/skyard/` |
 | `SKYARD_HERMES` | `1` if the user `hermes` exists, else `0` | set up the `hermes` user for the Hermes link |
 | `SKYARD_HERMES_PUBKEY` | – | Hermes' SSH public key, tied to `skyard-gate` |
@@ -113,7 +114,7 @@ Environment variables for `install.sh` (also listed at the top of the script):
 6. writes `/etc/sudoers.d/skyard` for the admins (and `hermes`), and shell completions
 7. with `SKYARD_HERMES=1`: the `hermes` user, its SSH key tied to `skyard-gate`
 8. with `SKYARD_ROUTER=caddy`: the router; with `SKYARD_ROUTER_DIR`: `caddy/skyard/` in yours
-9. installs `/etc/nftables.d/host.nft` with your network interface filled in (not enabled)
+9. installs `/etc/nftables.d/host.nft` with your LAN, VPN and edge addresses filled in (not enabled)
 
 ## After the install
 
@@ -233,13 +234,13 @@ until it's redeployed).
 
 `/etc/nftables.d/host.nft` drops everything inbound except:
 
-- your VPN interface (`tailscale0`)
+- your VPN interface (`SKYARD_VPN_IF`, default `tailscale0`)
 - the edge proxy on port 8080, or 80 and 443 for a router that does TLS
 - Hermes' SSH to the gate
 - SSH from your network, if there's no VPN (`install.sh` uncomments that line when it finds no
-  `tailscale0`, so you don't lock yourself out)
+  VPN interface, so you don't lock yourself out)
 
-Check the defines at the top (`LAN`, `VPN`, `EDGE`; `install.sh` fills in `LAN` and `EDGE`) and
+Check the defines at the top (`LAN`, `VPN`, `EDGE`; `install.sh` fills in `LAN`, `VPN` and `EDGE`) and
 the commented lines, then enable it with a console at hand:
 
 ```zsh
@@ -261,6 +262,8 @@ matters:
 - the read-only mounts `/opt/skyard/hermes/bin:/opt/skyard/bin` and
   `/opt/skyard/hermes/skills/skyard:/opt/data/skills/skyard`
 - its own network with the bridge name `br-hermes`
+- the dashboard listens on `127.0.0.1:9119` by default; set `SKYARD_HERMES_DASHBOARD_BIND` to a
+  VPN address or forward the port over SSH
 
 Create the SSH key inside Hermes, then hand the public key to `install.sh`:
 

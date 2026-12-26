@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # skyard on your workstation: runs the CLI on the server over SSH, as if it were local.
 # Install it, together with the shell completion, with ./workstation/install.sh from the repo.
-# SKYARD_SSH is the ssh host (default: myserver). A terminal is only requested when you are at
+# SKYARD_SSH is the ssh host (required, e.g. myserver or an SSH config alias). A terminal is only requested when you are at
 # one, so piping works too:
 #   cat prompt.txt | skyard run myproject -p -
 #
@@ -19,7 +19,11 @@
 # with rsync to ~/.cache/skyard/nvim/<workstation> on the server; only changes travel, and
 # --no-sync or --clean skip it. The workstation name (SKYARD_WORKSTATION, default the short
 # hostname) keeps the configs and plugins of several workstations apart.
-host="${SKYARD_SSH:-myserver}"
+if [[ -z ${SKYARD_SSH:-} ]]; then
+  echo "skyard: set SKYARD_SSH to your server's ssh host (e.g. export SKYARD_SSH=myserver)" >&2
+  exit 1
+fi
+host=$SKYARD_SSH
 [[ $# -eq 0 && -t 0 && -t 1 ]] && set -- ui   # skyard alone: the terminal UI
 args=()
 for a in "$@"; do args+=("$(printf '%q' "$a")"); done

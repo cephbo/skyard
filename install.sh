@@ -7,7 +7,7 @@
 #   sudo SKYARD_APP_DOMAIN=apps.example.com SKYARD_ROUTER=caddy SKYARD_TLS_EMAIL=me@example.com ./install.sh
 #
 # Options (environment variables):
-#   SKYARD_ADMIN=alice              users who may run skyard without a password (space-separated;
+#   SKYARD_ADMIN=alice           users who may run skyard without a password (space-separated;
 #                                default: the user who called sudo)
 #   SKYARD_APP_DOMAIN=apps.example.com   where apps live (<project>.<domain>, staging.<project>...);
 #                                needs a wildcard DNS record *.<domain> pointing at this host or your edge
@@ -15,6 +15,7 @@
 #   SKYARD_TLS_EMAIL=me@example.com  the router gets its own certificates (Let's Encrypt, ports 80
 #                                and 443); without it, an edge proxy in front does TLS and forwards to :8080
 #   SKYARD_EDGE_IP=10.0.0.3      that edge proxy's address (the router trusts its X-Forwarded-* headers)
+#   SKYARD_VPN_IF=tailscale0     the VPN interface the host firewall trusts (host.nft `VPN`)
 #   SKYARD_HERMES=1              also set up the "hermes" user for the Hermes link (default: 1 if
 #                                that user exists already, else 0)
 #   SKYARD_HERMES_PUBKEY=...     Hermes' public key (the key itself, or a path to the .pub file)
@@ -29,7 +30,7 @@ set -Eeuo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Fingerprint of gVisor's apt signing key (https://gvisor.dev/archive.key), checked before use:
 # "The gVisor Authors <gvisor-bot@google.com>", created 2021-07-13 (gVisor replaced its expired
-# key that day). Fetched on the owner's host on 2026-11-28.
+# key that day). Checked against gvisor.dev on 2026-11-28.
 GVISOR_KEY_FPR="6F1DF85E3A71C24918E727D56FC6D554E32BD943"
 ADMINS="${SKYARD_ADMIN:-${SUDO_USER:-}}"
 if id hermes >/dev/null 2>&1; then HERMES="${SKYARD_HERMES:-1}"; else HERMES="${SKYARD_HERMES:-0}"; fi
@@ -37,6 +38,7 @@ APP_DOMAIN="${SKYARD_APP_DOMAIN:-}"
 ROUTER="${SKYARD_ROUTER:-}"
 TLS_EMAIL="${SKYARD_TLS_EMAIL:-}"
 EDGE_IP="${SKYARD_EDGE_IP:-127.0.0.1}"
+VPN_IF="${SKYARD_VPN_IF:-tailscale0}"
 HERMES_NET="${SKYARD_HERMES_NET:-172.31.0.0/24}"
 AGENT_SUBNET="${SKYARD_AGENT_SUBNET:-172.30.0.0/24}"
 ROUTER_DIR="${SKYARD_ROUTER_DIR:-}"
@@ -64,6 +66,7 @@ IPV4='(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9]))
 is_ip()   { [[ "$1" =~ ^${IPV4}$ ]] || [[ "$1" =~ ^[0-9A-Fa-f:]{2,39}$ && "$1" == *:* ]]; }
 is_cidr() { [[ "$1" =~ ^${IPV4}/([0-9]|[12][0-9]|3[0-2])$ ]]; }
 is_ip "$EDGE_IP"        || die "SKYARD_EDGE_IP: not an IP address ($EDGE_IP)"
+[[ "$VPN_IF" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || die "SKYARD_VPN_IF: not an interface name ($VPN_IF)"
 is_cidr "$HERMES_NET"   || die "SKYARD_HERMES_NET: not an IPv4 network like 172.31.0.0/24 ($HERMES_NET)"
 is_cidr "$AGENT_SUBNET" || die "SKYARD_AGENT_SUBNET: not an IPv4 network like 172.30.0.0/24 ($AGENT_SUBNET)"
 [ -z "$TLS_EMAIL" ] || [[ "$TLS_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "SKYARD_TLS_EMAIL: not an email address"
@@ -243,13 +246,14 @@ else
   [[ "$lan" =~ ^[A-Za-z0-9._-]{1,15}$ ]] || lan=""
   [ -n "$lan" ] && sed -i -E "s|^define LAN  = \"[^\"]*\"|define LAN  = \"$lan\"|" /etc/nftables.d/host.nft
   [ "$EDGE_IP" != 127.0.0.1 ] && sed -i -E "s|^define EDGE = [^ ]+|define EDGE = $EDGE_IP|" /etc/nftables.d/host.nft
+  sed -i -E "s|^define VPN  = \"[^\"]*\"|define VPN  = \"$VPN_IF\"|" /etc/nftables.d/host.nft
   # shellcheck disable=SC2016  # $LAN is nft's, not the shell's
   [ -n "$TLS_EMAIL" ] && sed -i -E 's|^#[[:space:]]*(iifname \$LAN tcp dport \{ 80, 443 \} accept.*)$|\t\t\1|' /etc/nftables.d/host.nft
-  if ! ip link show tailscale0 >/dev/null 2>&1; then   # no VPN: keep SSH open, or you lock yourself out
+  if ! ip link show "$VPN_IF" >/dev/null 2>&1; then   # no VPN: keep SSH open, or you lock yourself out
     # shellcheck disable=SC2016
     sed -i -E 's|^#[[:space:]]*(iifname \$LAN tcp dport 22 accept.*)$|\t\t\1|' /etc/nftables.d/host.nft
   fi
-  note "installed /etc/nftables.d/host.nft (LAN = ${lan:-?}; check LAN, VPN, EDGE before enabling it)"
+  note "installed /etc/nftables.d/host.nft (LAN = ${lan:-?}, VPN = $VPN_IF; check LAN, VPN, EDGE before enabling it)"
 fi
 if [ "${SKYARD_HOST_FIREWALL:-0}" = 1 ]; then
   nft -c -f /etc/nftables.d/host.nft
