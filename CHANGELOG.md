@@ -10,6 +10,11 @@
 - `skyard request --json <command…>` prints the request ID and queue state.
 - `skyard requests [<id>]` shows one request in any state (without its body); `--json` has
   `id`, `title`, `status`, `display`, `deploy`, `exit_code`, `result`, `expires`.
+- `skyard request --json` and `skyard approve --json` also include the request's `title` and
+  exact `display` command.
+- The MCP tools cover the gate's commands and all approvable requests, with strict schemas,
+  bounded results and no request bodies. `skyard-gate` now has a root mode using argv (for MCP)
+  and keeps its SSH mode.
 
 ## 0.45.0
 

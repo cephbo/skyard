@@ -319,7 +319,8 @@ def submit_request(cfg, req, a):
           command=req.get("display"), queued_behind=ahead)
     if getattr(a, "json", False):
         print(json.dumps({"request": req["id"], "status": mine["status"], "waiting_ahead": ahead,
-                          "expires": mine.get("expires")}))
+                          "expires": mine.get("expires"), "title": req.get("title"),
+                          "display": req.get("display")}, ensure_ascii=False))
     elif mine["status"] == "pending":
         print(f"Approval requested ({req['id']}): {req['title']}.")
         print("A push went to your phone. Reply there with the code from your authenticator, or:")
@@ -600,11 +601,18 @@ def cmd_approve(a):
     except ApprovalError as e:
         die(str(e))
     if "deploy_rec" in req:
+        if a.json and not a.wait:
+            rec = req["deploy_rec"]
+            print(json.dumps({"request": req["id"], "status": req["status"], "title": req.get("title"),
+                              "display": req.get("display"), "run": rec["run"],
+                              "project": rec["project"], "instance": rec["instance"]}, ensure_ascii=False))
+            sys.exit(0)
         report_job(req["deploy_rec"], a)
         return
     if a.json:
         print(json.dumps({"request": req["id"], "status": req["status"], "exit_code": req["exit_code"],
-                          "output": req["result"]}, ensure_ascii=False))
+                          "output": req["result"], "title": req.get("title"),
+                          "display": req.get("display")}, ensure_ascii=False))
     else:
         print(f"Approved: skyard {req['display']}")
         if req["result"]:
