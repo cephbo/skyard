@@ -31,12 +31,14 @@ node "Your workstation" {
 
 node "skyard host (Arch Linux + Docker)" as host {
 
-  rectangle "Hermes container\n(Telegram agent)\nnet br-hermes" as hermes #FFF4E0 {
-    component "hermes/skyard\nwrapper + SKILL.md" as hwrap
+  rectangle "Hermes container\n(Telegram agent)\nnet br-hermes + br-skyard-mcp" as hermes #FFF4E0 {
+    component "mcp/SKILL.md\n(legacy SSH wrapper too)" as hwrap
   }
+  rectangle "Open WebUI container\n(web chat, admin only)\nnet own + br-skyard-mcp" as openwebui #FFF4E0
 
-  component "skyard-gate\n(forced SSH command,\nallowlist)" as gate #FFE8E8
-  component "skyard CLI\n(Python, root via sudo,\nall state)" as cli #DDEEFF
+  component "skyard-mcp\n(unprivileged MCP server,\nStreamable HTTP :8765,\ninternal 172.31.1.0/24)" as mcp #FFE8E8
+  component "skyard-gate\n(allowlist; root mode for MCP,\nlegacy SSH forced command)" as gate #FFE8E8
+  component "skyard CLI\n(Python, root via sudo,\nall state; actor mcp)" as cli #DDEEFF
   component "ntfy\n(topic skyard-approvals)" as ntfy
 
   database "/srv/skyard\ngit (bare repos) · workspaces\nreleases · cache · backups" as srv
@@ -50,6 +52,7 @@ node "skyard host (Arch Linux + Docker)" as host {
     component "skyard-autodeploy.timer\n(staging on new main)" as sAuto
     component "skyard-firewall.service\n(sbin/firewall, iptables)" as sFw
     component "host-firewall.service\n(nftables host.nft)" as sHostFw
+    component "skyard-mcp.service\n(skyard-mcp)" as sMcp
   }
 
   rectangle "skyard-net (br-skyard): internet, no host/LAN, gVisor runsc" as agentnet #F3EEFF {
@@ -77,8 +80,11 @@ node "skyard host (Arch Linux + Docker)" as host {
 you --> wrapper : runs locally
 wrapper --> cli : SSH via VPN
 phone <--> hermes : Telegram
-hwrap --> gate : SSH (forced command)
-gate --> cli : sudo, allowed\ncommands only
+hwrap --> mcp : MCP, bearer token\n(http://skyard-mcp:8765/mcp)
+openwebui --> mcp : MCP, bearer token\n(http://skyard-mcp:8765/mcp)
+hwrap ..> gate : legacy SSH, forced command
+mcp --> gate : sudo -n, only skyard-gate
+gate --> cli : allowed commands only
 
 cli ..> hermes : signed webhooks\n(runs, deploys, approvals)
 cli ..> ntfy : approval request
@@ -89,6 +95,7 @@ sAuto --> cli : autodeploy
 sFw ..> agentnet : isolation rules
 sFw ..> restricted : only the proxies
 sFw ..> appnet : isolation rules
+sFw ..> mcp : only 172.31.1.1:8765\nfrom br-skyard-mcp
 
 cli -- srv
 cli -- etc
@@ -132,6 +139,12 @@ package "Entry" {
   [cli\nargparse, completion, dispatch] as entry
 }
 
+package "MCP server (separate process, user skyard-mcp)" {
+  [bin/skyard-mcp\nHTTP, JSON-RPC, subprocesses] as mcpServer
+  [mcp_tools.py\ntool table, argv builders,\nresult shaping] as mcpTools
+  [skyard-gate\nallowlist, root mode] as gate #FFE8E8
+}
+
 package "Commands" {
   [cmd_projects\nsetup · init · projects\n(converts old configs)] as cProj
   [cmd_sessions\nrun · runs · sessions · status\nstop · wait · logs] as cRuns
@@ -158,6 +171,8 @@ package "Deploy engine (deploy)" {
   [manifest · env files · builds\ninstances · containers · router\njobs, backups] as deploy
 }
 
+mcpServer --> mcpTools
+mcpServer ..> gate : sudo -n skyard-gate
 loader --> entry
 entry --> cProj
 entry --> cRuns

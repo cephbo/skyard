@@ -1,0 +1,19 @@
+[Unit]
+Description=skyard: MCP server for Hermes and Open WebUI
+Documentation=file:///opt/skyard/bin/skyard-mcp
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=skyard-mcp
+Group=skyard-mcp
+ExecStart=/opt/skyard/bin/skyard-mcp
+EnvironmentFile=/etc/skyard/secrets/mcp.env
+RuntimeDirectory=skyard-mcp
+Restart=always
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

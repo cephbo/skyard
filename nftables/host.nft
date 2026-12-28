@@ -29,6 +29,8 @@ table inet host {
 #		iifname $LAN tcp dport { 80, 443 } accept            # the router does TLS itself: the internet -> router
 #		iifname $LAN tcp dport 22 accept                     # SSH, if you have no VPN
 		iifname "br-hermes" ip protocol tcp tcp dport 22 accept   # Hermes -> skyard-gate (IPv4)
+		iifname "br-skyard-mcp" ip daddr 172.31.1.1 tcp dport 8765 accept   # skyard-mcp -> MCP API (IPv4)
+		iifname "br-skyard-mcp" drop                                        # nothing else from skyard-mcp
 		iifname { "br-hermes", "br-skyard", "br-skyard-r" } drop  # nothing else from skyard's networks
 		ip saddr $APPS drop                                  # deployed apps -> host: nothing
 		iifname { "docker0", "br-*" } meta nfproto ipv6 drop # containers -> host over IPv6: nothing

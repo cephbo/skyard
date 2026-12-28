@@ -32,15 +32,21 @@ SKYARD_EDGE_IP="127.0.0.1"
 # VPN interface the host firewall trusts (host.nft `VPN`).
 SKYARD_VPN_IF="tailscale0"
 
-# Hermes link: "1" sets up the hermes user and its SSH key, "0" skips it.
+# MCP clients (Hermes, Open WebUI) use the skyard-mcp service and the fixed
+# Docker network skyard-mcp (172.31.1.0/24, bridge br-skyard-mcp), set up
+# automatically. See docs/mcp.md for the token (/etc/skyard/secrets/mcp.env)
+# and client setup.
+
+# Legacy SSH link (still present in this release): "1" sets up the hermes user
+# and its SSH key, "0" skips it.
 # Empty: 1 if a hermes user already exists, else 0.
 SKYARD_HERMES=""
 
 # Hermes' SSH public key (the key itself, or a path to the .pub file).
 SKYARD_HERMES_PUBKEY=""
 
-# Docker network subnet for Hermes' compose network (allowed to SSH into
-# skyard-gate).
+# Docker network subnet for Hermes' legacy SSH compose network (allowed to
+# SSH into skyard-gate). MCP uses its own fixed skyard-mcp network.
 SKYARD_HERMES_NET="172.31.0.0/24"
 
 # Docker network subnet for the coding agents' network (skyard-net).

@@ -40,7 +40,9 @@ assert p.parse_args(["projects", "--json"]).json is True
 
 txt = out(A.cmd_request, ns(command=["config", "app", "set", "agent.model", "openai/gpt-y"], json=True))
 data = json.loads(txt)
-assert set(data) == {"request", "status", "waiting_ahead", "expires"}
+assert set(data) == {"request", "status", "waiting_ahead", "expires", "title", "display"}
+assert data["display"] == "config app set agent.model openai/gpt-y"
+assert data["title"] == "Run: skyard config app set agent.model openai/gpt-y"
 rid = data["request"]
 print("request:", data)
 

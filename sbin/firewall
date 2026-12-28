@@ -10,6 +10,7 @@
 #   SKYARD-PG  the way to each Postgres server, on its own bridge (no other traffic there: an
 #              app can't reach another deployment's containers through the database network)
 #   br-hermes  Hermes: internet, plus SSH on the host (for skyard-gate)
+#   br-skyard-mcp  skyard-mcp's internal network: only the MCP server on 172.31.1.1:8765
 #   APPS       deployed apps (one network per instance, inside this range): internet
 #              only, plus their own network; Docker keeps different app networks apart
 #
@@ -20,6 +21,9 @@ APPS="${SKYARD_APPS_POOL:-10.234.0.0/16}"   # must match deploy_subnet_pool in /
 AGENTS_IF="br-skyard"
 RESTRICTED_IF="br-skyard-r"
 HERMES_IF="br-hermes"
+MCP_IF="br-skyard-mcp"
+MCP_ADDR="172.31.1.1"
+MCP_PORT="8765"
 SHARE_IF="tailscale0"   # VPN interface for shared dev servers; must match share_interface in skyard.toml
 
 # Remove the chains of the setup before the rename (agents -> skyard), if still present.
@@ -54,6 +58,11 @@ iptables -A SKYARD-FWD -j SKYARD-PG
 iptables -A SKYARD-IN  -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 iptables -A SKYARD-FWD -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 
+# MCP containers: no forwarding from or to br-skyard-mcp at all (they reach only the host's
+# 172.31.1.1:8765 through SKYARD-IN).
+iptables -A SKYARD-FWD -i "$MCP_IF" -j DROP
+iptables -A SKYARD-FWD -o "$MCP_IF" -j DROP
+
 # Agents to the LLM proxy and the egress proxy (the only containers they may reach).
 iptables -A SKYARD-FWD -j SKYARD-ALLOW
 
@@ -72,6 +81,11 @@ iptables -A SKYARD-IN -i "$AGENTS_IF" -j DROP
 iptables -A SKYARD-IN -i "$RESTRICTED_IF" -j DROP
 iptables -A SKYARD-IN -i "$HERMES_IF" -p tcp --dport 22 -j RETURN
 iptables -A SKYARD-IN -i "$HERMES_IF" -j DROP
+# The MCP server: only 172.31.1.1:8765 from br-skyard-mcp, and that address/port from no
+# other interface except lo.
+iptables -A SKYARD-IN -i "$MCP_IF" -d "$MCP_ADDR" -p tcp --dport "$MCP_PORT" -j RETURN
+iptables -A SKYARD-IN -i "$MCP_IF" -j DROP
+iptables -A SKYARD-IN ! -i lo -d "$MCP_ADDR" -p tcp --dport "$MCP_PORT" -j DROP
 iptables -A SKYARD-IN -s "$APPS" -j DROP
 
 # Traffic to other containers, the LAN, the VPN and cloud metadata
@@ -95,7 +109,7 @@ if command -v ip6tables >/dev/null 2>&1; then
   done
   ip6tables -C INPUT -j SKYARD-IN6 2>/dev/null || ip6tables -I INPUT -j SKYARD-IN6
   ip6tables -C FORWARD -j SKYARD-FWD6 2>/dev/null || ip6tables -I FORWARD -j SKYARD-FWD6
-  for IF in "$AGENTS_IF" "$RESTRICTED_IF" "$HERMES_IF"; do
+  for IF in "$AGENTS_IF" "$RESTRICTED_IF" "$HERMES_IF" "$MCP_IF"; do
     ip6tables -A SKYARD-IN6 -i "$IF" -j DROP
     ip6tables -A SKYARD-FWD6 -i "$IF" -j DROP
     ip6tables -A SKYARD-FWD6 -o "$IF" -j DROP

@@ -220,13 +220,14 @@ fi
 
 # --- 2. Files ------------------------------------------------------------------
 say "Files in /opt/skyard"
-install -d -m 755 /opt/skyard/bin /opt/skyard/sbin /opt/skyard/hermes/bin /opt/skyard/hermes/skills/skyard
-install -m 755 -o root -g root "$REPO/bin/skyard" "$REPO/bin/skyard-gate" /opt/skyard/bin/
+install -d -m 755 /opt/skyard/bin /opt/skyard/sbin /opt/skyard/mcp /opt/skyard/hermes/bin /opt/skyard/hermes/skills/skyard
+install -m 755 -o root -g root "$REPO/bin/skyard" "$REPO/bin/skyard-gate" "$REPO/bin/skyard-mcp" /opt/skyard/bin/
 install -d -m 755 -o root -g root /opt/skyard/lib /opt/skyard/lib/skyard
 install -m 644 -o root -g root "$REPO"/lib/skyard/*.py /opt/skyard/lib/skyard/
 install -m 755 -o root -g root "$REPO/sbin/firewall" /opt/skyard/sbin/firewall
 install -m 755 -o root -g root "$REPO/hermes/skyard" /opt/skyard/hermes/bin/skyard
 install -m 644 -o root -g root "$REPO/hermes/SKILL.md" /opt/skyard/hermes/skills/skyard/SKILL.md
+install -m 644 -o root -g root "$REPO/mcp/SKILL.md" /opt/skyard/mcp/SKILL.md
 ln -sfn /opt/skyard/bin/skyard /usr/local/bin/skyard
 install -d -m 755 /usr/local/share/zsh/site-functions /etc/bash_completion.d
 /opt/skyard/bin/skyard completion zsh >/usr/local/share/zsh/site-functions/_skyard
@@ -262,17 +263,59 @@ else
   note "created ($AGENT_SUBNET, bridge br-skyard, no traffic between containers)"
 fi
 
+# --- 4b. Network for the MCP server --------------------------------------------------
+say "Docker network skyard-mcp"
+if docker network inspect skyard-mcp >/dev/null 2>&1; then
+  GOT=$(docker network inspect --format '{{.Driver}}|{{.Internal}}|{{range .IPAM.Config}}{{.Subnet}}|{{.Gateway}}{{end}}|{{index .Options "com.docker.network.bridge.name"}}|{{index .Options "com.docker.network.bridge.enable_icc"}}' skyard-mcp)
+  WANT="bridge|true|172.31.1.0/24|172.31.1.1|br-skyard-mcp|false"
+  [ "$GOT" = "$WANT" ] || die "network skyard-mcp already exists but differs (got: $GOT; want: $WANT)"
+  note "exists"
+else
+  if ! python3 - docker 172.31.1.0/24 <<'PY'
+import ipaddress, subprocess, sys
+docker, want = sys.argv[1], ipaddress.ip_network(sys.argv[2])
+r = subprocess.run([docker, "network", "ls", "--format", "{{.Name}}"], capture_output=True, text=True)
+for name in r.stdout.split():
+    q = subprocess.run([docker, "network", "inspect", "--format",
+                        "{{range .IPAM.Config}}{{.Subnet}} {{end}}", name],
+                       capture_output=True, text=True)
+    for sub in q.stdout.split():
+        try:
+            net = ipaddress.ip_network(sub, strict=False)
+        except ValueError:
+            continue
+        if net.overlaps(want):
+            print(f"{name} uses {sub}", file=sys.stderr)
+            sys.exit(1)
+PY
+  then
+    die "172.31.1.0/24 is already used by another Docker network; free it before installing skyard-mcp"
+  fi
+  route=""
+  if command -v ip >/dev/null 2>&1; then
+    route=$(ip -4 route show 172.31.1.0/24 2>/dev/null || true)
+  fi
+  if [ -n "$route" ]; then
+    die "172.31.1.0/24 is already routed on this host; free it before installing skyard-mcp"
+  fi
+  docker network create --driver bridge --internal \
+    --subnet 172.31.1.0/24 --gateway 172.31.1.1 \
+    -o com.docker.network.bridge.name=br-skyard-mcp \
+    -o com.docker.network.bridge.enable_icc=false skyard-mcp >/dev/null
+  note "created (172.31.1.0/24, bridge br-skyard-mcp, internal, no traffic between containers)"
+fi
+
 # --- 5. systemd units -----------------------------------------------------------
 say "systemd units"
 install -m 644 "$REPO/systemd/skyard-firewall.service" "$REPO/systemd/skyard-autodeploy.service" \
   "$REPO/systemd/skyard-autodeploy.timer" "$REPO/systemd/host-firewall.service" \
-  "$REPO/systemd/skyard-approvals.service" /etc/systemd/system/
+  "$REPO/systemd/skyard-approvals.service" "$REPO/systemd/skyard-mcp.service" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now skyard-firewall.service >/dev/null 2>&1
 systemctl restart skyard-firewall.service
 systemctl enable --now skyard-autodeploy.timer >/dev/null 2>&1
 systemctl enable --now skyard-approvals.service >/dev/null 2>&1
-note "skyard-firewall: active, skyard-autodeploy.timer and skyard-approvals: enabled"
+note "skyard-firewall: active, skyard-autodeploy.timer and skyard-approvals: enabled; skyard-mcp unit installed"
 
 # --- 6. Host firewall (nftables) ------------------------------------------------------
 say "Host firewall"
@@ -310,21 +353,36 @@ fi
 
 # --- 7. sudo ---------------------------------------------------------------------
 say "sudo rules"
+if ! id skyard-mcp >/dev/null 2>&1; then
+  nologin=$(command -v nologin || echo /bin/false)
+  useradd --system --home-dir /var/lib/skyard-mcp --no-create-home --shell "$nologin" skyard-mcp
+  note "created user skyard-mcp (home /var/lib/skyard-mcp, no login shell)"
+fi
+install -d -m 700 -o skyard-mcp -g skyard-mcp /var/lib/skyard-mcp
 users=()
 for u in $ADMINS; do id "$u" >/dev/null 2>&1 && users+=("$u") || warn "user $u does not exist, skipped"; done
 [ "$HERMES" = 1 ] && users+=(hermes)
+tmp=$(mktemp)
+{
+  echo "# skyard: these users run the CLI as root without a password (it re-runs itself via sudo)."
+  for u in "${users[@]}"; do printf '%-8s ALL=(root) NOPASSWD: /opt/skyard/bin/skyard\n' "$u"; done
+  echo "# skyard-mcp runs only the gate (the MCP server's allowlist)."
+  printf '%-8s ALL=(root) NOPASSWD: /opt/skyard/bin/skyard-gate\n' skyard-mcp
+} >"$tmp"
+visudo -cqf "$tmp" || die "generated sudoers file is invalid"
+install -m 440 -o root -g root "$tmp" /etc/sudoers.d/skyard
+rm -f "$tmp"
 if [ ${#users[@]} -gt 0 ]; then
-  tmp=$(mktemp)
-  {
-    echo "# skyard: these users run the CLI as root without a password (it re-runs itself via sudo)."
-    for u in "${users[@]}"; do printf '%-8s ALL=(root) NOPASSWD: /opt/skyard/bin/skyard\n' "$u"; done
-  } >"$tmp"
-  visudo -cqf "$tmp" || die "generated sudoers file is invalid"
-  install -m 440 -o root -g root "$tmp" /etc/sudoers.d/skyard
-  rm -f "$tmp"
-  note "/etc/sudoers.d/skyard: ${users[*]}"
+  note "/etc/sudoers.d/skyard: ${users[*]} (skyard), skyard-mcp (skyard-gate only)"
 else
-  warn "no admin user given (SKYARD_ADMIN); only root can run skyard"
+  warn "no admin user given (SKYARD_ADMIN); only root can run the CLI"
+  note "/etc/sudoers.d/skyard: skyard-mcp (skyard-gate only)"
+fi
+if [ -f /etc/skyard/secrets/mcp.env ]; then
+  systemctl enable --now skyard-mcp.service >/dev/null 2>&1
+  note "skyard-mcp.service: enabled (token file present)"
+else
+  note "skyard-mcp.service: installed but not enabled; create /etc/skyard/secrets/mcp.env with SKYARD_MCP_TOKEN from 'openssl rand -hex 32' (mode 600, root), then: systemctl enable --now skyard-mcp.service (docs/mcp.md)"
 fi
 
 # --- 8. Hermes link ----------------------------------------------------------------
@@ -425,5 +483,6 @@ Next steps (README.md, "Getting started"):
   2. Edit /etc/skyard/skyard.toml: [agent] model and [review] model (two different models)
   3. Add a project:  skyard init <name> --from <path or git URL>   (or --empty)
   4. Deploys: DNS *.<app_domain> to this host (or your edge), skyard staging-login, skyard otp-setup
-  Optional: ntfy for approvals on your phone, Hermes (Telegram), Tailscale for sharing dev servers
+  Optional: ntfy for approvals on your phone, Hermes (Telegram), Open WebUI, Tailscale for sharing dev servers
+  MCP clients (Hermes, Open WebUI): docs/mcp.md; enable with /etc/skyard/secrets/mcp.env
 EOF

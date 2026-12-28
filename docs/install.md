@@ -14,7 +14,7 @@ that already exists.
 - [Deploys](#deploys)
 - [gVisor](#gvisor)
 - [Host firewall](#host-firewall)
-- [Hermes](#hermes)
+- [Hermes and Open WebUI (MCP)](#hermes-and-open-webui-mcp)
 - [Trying it on a fresh VM](#trying-it-on-a-fresh-vm)
 
 ## Before you start
@@ -36,7 +36,8 @@ Optional, each on its own; without them you work at the host over SSH:
 | | for | set up |
 |---|---|---|
 | ntfy | approval requests on your phone, answered with a code | [Deploys](#deploys), step 5 |
-| Hermes | an agent in Telegram that drives skyard for you | [Hermes](#hermes) |
+| Hermes | an agent in Telegram that drives skyard for you | [Hermes and Open WebUI](#hermes-and-open-webui-mcp) |
+| Open WebUI | a web chat that drives skyard with the same MCP tools | [docs/mcp.md](mcp.md) |
 | Tailscale | `skyard share` (a dev server for someone else), SSH without an open port | tailscale.com |
 | GitHub | mirror projects, pull requests instead of local merges | a token in `/etc/skyard/secrets/github.env`, `[github]` in a project's `project.toml` |
 
@@ -103,9 +104,9 @@ command overrides the file for that run (e.g. `sudo SKYARD_ROUTER=caddy ./instal
 | `SKYARD_EDGE_IP` | `127.0.0.1` | the edge proxy in front, which the router trusts (and `host.nft` lets in on 8080) |
 | `SKYARD_VPN_IF` | `tailscale0` | the VPN interface the host firewall trusts (`host.nft` `VPN`) |
 | `SKYARD_ROUTER_DIR` | – | an existing router's directory: creates its `caddy/skyard/` |
-| `SKYARD_HERMES` | `1` if the user `hermes` exists, else `0` | set up the `hermes` user for the Hermes link |
-| `SKYARD_HERMES_PUBKEY` | – | Hermes' SSH public key, tied to `skyard-gate` |
-| `SKYARD_HERMES_NET` | `172.31.0.0/24` | Hermes' compose network (allowed to SSH into `skyard-gate`) |
+| `SKYARD_HERMES` | `1` if the user `hermes` exists, else `0` | set up the legacy `hermes` SSH link |
+| `SKYARD_HERMES_PUBKEY` | – | Hermes' legacy SSH public key, tied to `skyard-gate` |
+| `SKYARD_HERMES_NET` | `172.31.0.0/24` | legacy Hermes SSH compose network (allowed to SSH into `skyard-gate`) |
 | `SKYARD_AGENT_SUBNET` | `172.30.0.0/24` | subnet of the coding agents' network (`skyard-net`) |
 | `SKYARD_GVISOR` | `1` | `0`: no gVisor, containers run with Docker's default `runc` (weaker isolation) |
 | `SKYARD_HOST_FIREWALL` | `0` | `1`: also enable the nftables host firewall (check `host.nft` first) |
@@ -115,13 +116,17 @@ command overrides the file for that run (e.g. `sudo SKYARD_ROUTER=caddy ./instal
 
 1. installs missing packages (above) and checks Python 3.11+ and Docker 25+
 2. installs gVisor and registers it with Docker as the runtime `runsc` (the default stays `runc`)
-3. copies the CLI to `/opt/skyard` and runs `skyard setup`: directories, the `skyard` git
-   group, a commented `/etc/skyard/skyard.toml` with every key, the secrets directory
-4. creates `skyard-net`, the agents' bridge `br-skyard` with no traffic between containers
+3. copies the CLI, gate and MCP server to `/opt/skyard` and runs `skyard setup`: directories,
+   the `skyard` git group, a commented `/etc/skyard/skyard.toml` with every key, the secrets
+   directory
+4. creates `skyard-net` (the agents' bridge `br-skyard`, no traffic between containers) and
+   the internal `skyard-mcp` network (`br-skyard-mcp`, `172.31.1.0/24`)
 5. installs and enables `skyard-firewall.service`, `skyard-autodeploy.timer` and
-   `skyard-approvals.service`; installs `host-firewall.service` but doesn't enable it
-6. writes `/etc/sudoers.d/skyard` for the admins (and `hermes`), and shell completions
-7. with `SKYARD_HERMES=1`: the `hermes` user, its SSH key tied to `skyard-gate`
+   `skyard-approvals.service`; installs `host-firewall.service` but doesn't enable it;
+   installs `skyard-mcp.service` and enables it only if `/etc/skyard/secrets/mcp.env` exists
+6. creates the `skyard-mcp` user, writes `/etc/sudoers.d/skyard` for the admins (and `hermes`)
+   and the gate-only `skyard-mcp` line, and shell completions
+7. with `SKYARD_HERMES=1`: the legacy `hermes` user and its SSH key tied to `skyard-gate`
 8. with `SKYARD_ROUTER=caddy`: the router; with `SKYARD_ROUTER_DIR`: `caddy/skyard/` in yours
 9. installs `/etc/nftables.d/host.nft` with your LAN, VPN and edge addresses filled in (not enabled)
 
@@ -245,7 +250,8 @@ until it's redeployed).
 
 - your VPN interface (`SKYARD_VPN_IF`, default `tailscale0`)
 - the edge proxy on port 8080, or 80 and 443 for a router that does TLS
-- Hermes' SSH to the gate
+- Hermes' legacy SSH to the gate
+- `skyard-mcp` on `172.31.1.1:8765` from `br-skyard-mcp` only (nothing else from that bridge)
 - SSH from your network, if there's no VPN (`install.sh` uncomments that line when it finds no
   VPN interface, so you don't lock yourself out)
 
@@ -261,27 +267,37 @@ host-firewall`. skyard's own networks never reach the host, and no container rea
 IPv6; `sbin/firewall` (iptables) enforces the same independently, so either layer alone keeps
 containers off the host. `skyard doctor` checks both.
 
-## Hermes
+## Hermes and Open WebUI (MCP)
 
-Hermes is an agent in Telegram that drives skyard through a fixed allowlist (`skyard-gate`); it
-can't set secrets or approve anything itself. Use `hermes/compose.yml` as a reference. What
-matters:
+Hermes and Open WebUI both drive skyard through the MCP server `skyard-mcp` (Streamable HTTP on
+`172.31.1.1:8765`, usable as `http://skyard-mcp:8765/mcp` from the internal `skyard-mcp`
+network). It runs unprivileged; its only sudo permission is `skyard-gate`, which validates
+every command against the allowlist. Full setup, token creation/rotation and Open WebUI
+instructions are in [docs/mcp.md](mcp.md).
 
-- `extra_hosts: skyard-host:host-gateway`
+`install.sh` (and migration `0012` on existing hosts) sets up:
+
+- the `skyard-mcp` user and its home `/var/lib/skyard-mcp`, with sudo only for
+  `/opt/skyard/bin/skyard-gate`
+- the internal Docker network `skyard-mcp` (`172.31.1.0/24`, gateway `172.31.1.1`, bridge
+  `br-skyard-mcp`, no traffic between containers)
+- `systemd/skyard-mcp.service` (enabled only when `/etc/skyard/secrets/mcp.env` exists)
+- `/opt/skyard/mcp/SKILL.md`, the shared skill for both clients
+- the firewall rules allowing only `172.31.1.1:8765` from `br-skyard-mcp`
+
+For Hermes, use `hermes/compose.yml` as a reference. What matters:
+
+- `extra_hosts: skyard-host:host-gateway` and `skyard-mcp:172.31.1.1`
 - the read-only mounts `/opt/skyard/hermes/bin:/opt/skyard/bin` and
-  `/opt/skyard/hermes/skills/skyard:/opt/data/skills/skyard`
-- its own network with the bridge name `br-hermes`
+  `/opt/skyard/mcp/SKILL.md:/opt/data/skills/skyard/SKILL.md`
+- its own network with the bridge name `br-hermes`, plus the external `skyard-mcp` network
 - the dashboard listens on `127.0.0.1:9119` by default; set `SKYARD_HERMES_DASHBOARD_BIND` to a
   VPN address or forward the port over SSH
 
-Create the SSH key inside Hermes, then hand the public key to `install.sh`:
-
-```zsh
-docker exec -u 10000 hermes sh -c 'mkdir -p /opt/data/.ssh && ssh-keygen -t ed25519 -N "" -f /opt/data/.ssh/skyard_ed25519'
-sudo SKYARD_HERMES=1 SKYARD_HERMES_PUBKEY="$(docker exec hermes cat /opt/data/.ssh/skyard_ed25519.pub)" ./install.sh
-```
-
-If sshd has an `AllowUsers` line, add `hermes` to it.
+Then add the MCP connection `http://skyard-mcp:8765/mcp` with the bearer token from
+`/etc/skyard/secrets/mcp.env` (see [docs/mcp.md](mcp.md)). The old SSH forced-command link is
+still present in this release; `SKYARD_HERMES`, `SKYARD_HERMES_PUBKEY` and `SKYARD_HERMES_NET`
+are only for that legacy link and will be removed in the next breaking release.
 
 For results in Telegram, create a webhook route `skyard-runs` in Hermes, and optionally
 `skyard-deploys` for deploy events. Each route has its own secret. In `skyard.toml`:

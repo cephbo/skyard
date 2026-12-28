@@ -20,6 +20,8 @@ names = [p.strip().strip('"') for p in parts.split(",") if p.strip()]
 open(sys.argv[1], "w").write("".join(open(f"lib/skyard/{n}.py").read() for n in names))
 EOF
 cp bin/skyard-gate "$tmp/skyard_gate.py"
+cp bin/skyard-mcp "$tmp/skyard_mcp.py"
+cp lib/skyard/mcp_tools.py "$tmp/mcp_tools.py"
 
 step "executable scripts"
 # every tracked file starting with #! must be executable (a copy can lose the bit)
@@ -28,7 +30,7 @@ bad=$(git ls-files 2>/dev/null | while read -r f; do
 if [ -n "$bad" ]; then printf 'not executable: %s\n' $bad; fail=1; else echo ok; fi
 
 step "syntax"
-python3 -m py_compile "$tmp/skyard.py" "$tmp/skyard_gate.py" bin/skyard && echo ok || fail=1
+python3 -m py_compile "$tmp/skyard.py" "$tmp/skyard_gate.py" "$tmp/skyard_mcp.py" "$tmp/mcp_tools.py" bin/skyard && echo ok || fail=1
 
 step "ruff"
 if have ruff; then
@@ -37,7 +39,7 @@ if have ruff; then
     # the same iteration here). The tests/*.py scenarios run inside the CLI's namespace, so
     # they are left out.
     ruff check --quiet --output-format concise --select E9,F,B --ignore B007,B023,B904,B905 \
-        "$tmp/skyard.py" "$tmp/skyard_gate.py" tests/fakebin/docker && echo ok || fail=1
+        "$tmp/skyard.py" "$tmp/skyard_gate.py" "$tmp/skyard_mcp.py" "$tmp/mcp_tools.py" tests/fakebin/docker && echo ok || fail=1
 fi
 
 step "pyright (basic)"
@@ -48,7 +50,7 @@ if have pyright; then
  "reportOptionalSubscript": false, "reportOptionalMemberAccess": false,
  "reportOptionalIterable": false}
 EOF
-    (cd "$tmp" && pyright -p pyrightconfig.json skyard.py skyard_gate.py) | tail -n 20 \
+    (cd "$tmp" && pyright -p pyrightconfig.json skyard.py skyard_gate.py skyard_mcp.py mcp_tools.py) | tail -n 20 \
         | grep -v '^No configuration\|^Assuming\|^Searching\|^Found [0-9]* source' ; \
         [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
 fi

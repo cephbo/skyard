@@ -1,5 +1,9 @@
 # Changelog
 
+What changed in each version of skyard. Update a host with `git pull && sudo ./update.sh`: it
+installs the files and runs the one-time migrations each version needs. **Breaking** marks
+what you may have to change yourself (scripts, habits); there are no aliases for old names.
+
 ## 0.46.0
 
 - An MCP interface (Streamable HTTP) at `skyard-mcp`, added alongside the SSH link: Hermes and
@@ -15,6 +19,12 @@
 - The MCP tools cover the gate's commands and all approvable requests, with strict schemas,
   bounded results and no request bodies. `skyard-gate` now has a root mode using argv (for MCP)
   and keeps its SSH mode.
+- `install.sh`/`update.sh` set up the `skyard-mcp` user (sudo only for `skyard-gate`), the
+  internal `skyard-mcp` network (`172.31.1.0/24`), the firewall rules and the shared skill
+  `mcp/SKILL.md`; `skyard doctor` checks the MCP service, network, firewall and token file mode
+  once `mcp.env` exists (and notes when MCP isn't set up).
+- `docs/mcp.md` covers token/service, network, firewall, Hermes and Open WebUI setup, timeouts,
+  token rotation and troubleshooting.
 
 ## 0.45.0
 
@@ -25,10 +35,6 @@
   are approved or rejected in ntfy or on the host.
 - An MCP agent's `approve` is refused without checking the code after 3 consecutive wrong codes
   (the global lock stays at 5), so a looping model can't lock the owner out.
-
-What changed in each version of skyard. Update a host with `git pull && sudo ./update.sh`: it
-installs the files and runs the one-time migrations each version needs. **Breaking** marks
-what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
 ## 0.44.0 (2026-12-26): install.conf
 

@@ -1355,6 +1355,54 @@ def cmd_doctor(a):
                 else:
                     check(False, label, fix)
 
+    # The MCP server: optional. Not set up is a note, not a failure; once its token file
+    # exists, check the unit, network, firewall and token file (never print the token).
+    mcp_env = f"{ETC}/secrets/mcp.env"
+    if not os.path.isfile(mcp_env):
+        warn(f"MCP not set up (no {mcp_env}): Hermes/Open WebUI cannot use skyard (docs/mcp.md)")
+    else:
+        st = os.stat(mcp_env)
+        with open(mcp_env, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"^SKYARD_MCP_TOKEN=([^\n]*)", text, re.M)
+        token = m[1].strip().strip("\"'") if m else ""
+        check(st.st_uid == 0 and not st.st_mode & 0o077 and len(token) >= 32,
+              f"{mcp_env} is root-only with a 32+ character SKYARD_MCP_TOKEN",
+              f"sudo chown root: {mcp_env} && sudo chmod 600 {mcp_env}; "
+              "SKYARD_MCP_TOKEN=$(openssl rand -hex 32) (never print it)")
+        rc_unit, _ = out(["systemctl", "is-active", "--quiet", "skyard-mcp.service"])
+        check(rc_unit == 0, "skyard-mcp.service is running",
+              "sudo systemctl enable --now skyard-mcp.service (needs mcp.env)")
+        fmt = ('{{.Driver}}|{{.Internal}}|{{range .IPAM.Config}}{{.Subnet}}|{{.Gateway}}{{end}}|'
+               '{{index .Options "com.docker.network.bridge.name"}}|'
+               '{{index .Options "com.docker.network.bridge.enable_icc"}}')
+        rc_net, net = out(["docker", "network", "inspect", "--format", fmt, "skyard-mcp"])
+        check(rc_net == 0 and net == "bridge|true|172.31.1.0/24|172.31.1.1|br-skyard-mcp|false",
+              "network skyard-mcp exists (bridge br-skyard-mcp, 172.31.1.0/24, internal)",
+              "run sudo ./update.sh (migration 0012), or ./install.sh on a new host")
+        ipt = lambda *r: subprocess.run(["iptables", "-C", *r], capture_output=True).returncode == 0
+        fw_ok = (ipt("SKYARD-IN", "-i", "br-skyard-mcp", "-d", "172.31.1.1", "-p", "tcp",
+                     "--dport", "8765", "-j", "RETURN")
+                 and ipt("SKYARD-IN", "-i", "br-skyard-mcp", "-j", "DROP")
+                 and ipt("SKYARD-IN", "!", "-i", "lo", "-d", "172.31.1.1", "-p", "tcp",
+                         "--dport", "8765", "-j", "DROP")
+                 and ipt("SKYARD-FWD", "-i", "br-skyard-mcp", "-j", "DROP")
+                 and ipt("SKYARD-FWD", "-o", "br-skyard-mcp", "-j", "DROP"))
+        if shutil.which("ip6tables"):
+            ip6 = lambda *r: subprocess.run(["ip6tables", "-C", *r], capture_output=True).returncode == 0
+            fw_ok = fw_ok and ip6("SKYARD-IN6", "-i", "br-skyard-mcp", "-j", "DROP") \
+                and ip6("SKYARD-FWD6", "-i", "br-skyard-mcp", "-j", "DROP") \
+                and ip6("SKYARD-FWD6", "-o", "br-skyard-mcp", "-j", "DROP")
+        check(fw_ok, "firewall rules for br-skyard-mcp active",
+              "install the current /opt/skyard/sbin/firewall, then: sudo systemctl restart skyard-firewall")
+        if subprocess.run(["systemctl", "is-active", "--quiet", "host-firewall.service"],
+                          capture_output=True).returncode == 0:
+            nft_out = subprocess.run(["nft", "list", "table", "inet", "host"],
+                                     capture_output=True, text=True).stdout
+            check("br-skyard-mcp" in nft_out and "8765" in nft_out,
+                  "host firewall (host.nft) allows MCP only from br-skyard-mcp",
+                  "run sudo ./update.sh (migration 0012), or merge the lines from nftables/host.nft")
+
     env_ok = os.path.isfile(cfg["env_file"])
     if env_ok:
         st = os.stat(cfg["env_file"])

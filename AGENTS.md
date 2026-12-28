@@ -85,21 +85,35 @@ Read README.md first: it explains the components, data flows and network limits.
   no non-fast-forward pushes and no deletions.
 - **The gate allows only listed flags per command** (`FLAGS` in `bin/skyard-gate`), and
   everything else is refused. argparse abbreviations stay off (`allow_abbrev`), or `--pur`
-  would slip past the gate as `--purge`.
+  would slip past the gate as `--purge`. Its mode is chosen only by `os.geteuid()`: SSH
+  (non-root) reads `SSH_ORIGINAL_COMMAND` and runs the CLI through sudo; MCP (root, only via
+  `skyard-mcp`'s sudo rule) takes argv, rejects NUL, values starting with `-` and requires
+  `run` to use exactly `-p -`, sets `SKYARD_ACTOR=mcp` and execs the CLI directly.
+- **The MCP server is unprivileged and only runs the gate.** `bin/skyard-mcp` runs as
+  `skyard-mcp`, never root, listens only on `172.31.1.1:8765` on the internal `skyard-mcp`
+  network, checks one bearer token from `mcp.env`, and never logs tokens, codes or prompts.
+  The sudoers rule names only `/opt/skyard/bin/skyard-gate`. Tools are in
+  `lib/skyard/mcp_tools.py` (not in `PARTS`); they validate strict schemas, build argv lists
+  (never a shell), pass prompts on stdin, never kill commands and shape results without
+  request bodies.
 - **Three tiers of commands:**
-  - free for Hermes: the commands in the gate's `FLAGS`
+  - free for agents (MCP): the commands in the gate's `FLAGS`, exposed through the tool table
+    in `lib/skyard/mcp_tools.py`
   - with approval: `skyard request …`, checked by `validate_command`, which rebuilds the argv
     from parsed values. The gate passes `request` through unchanged, so validation there must
     stay strict.
   - host only: `rm`, `env set/unset`, `auth add/remove`, `staging-login`, `otp-*`, `setup`.
     These are too final, or would put a secret through the chat.
-- **`init` via Hermes only from `https://github.com/…` or `--empty`.** A local path would let
-  Hermes clone any repo on the host.
-- **One active approval request at a time.** Codes aren't tied to a request, so a queue makes
-  a code always belong to the push the owner saw last. A new prod request replaces older ones
-  of the same project.
-- **Secrets stay on the host.** The TOTP secret and the ntfy token are read only by the CLI.
-  Hermes never sees them, and no value or password ever goes through Telegram.
+- **`init` via an agent only from `https://github.com/…` or `--empty`.** A local path would let
+  it clone any repo on the host.
+- **One active approval request at a time.** A code always belongs to the push the owner saw
+  last; a new prod request replaces older ones of the same project. When an active request is
+  rejected, expires or is superseded without a code, `not_before_step` in the OTP state makes
+  codes from that 30-second step count as already used. MCP agents may only approve or reject
+  their own requests and are refused before checking the code after 3 failures.
+- **Secrets stay on the host.** The TOTP secret, ntfy token and MCP bearer token are read only
+  by the CLI/service that needs them. Agents never see the TOTP/ntfy secrets, and no value or
+  password ever goes through chat.
 - **Previews run unreviewed code**: they live in the app pool (`10.234.0.0/16`, internet only)
   and get the staging values. `deploy.env_inherit` gives them prod values, which is why it warns.
 - **Login exemptions** (web app manifests) apply only to files that exist in the static site,
@@ -118,6 +132,8 @@ Read README.md first: it explains the components, data flows and network limits.
   - `deploy`: the deployment engine. Starting, checking, routing and stopping deployments goes
     through it, so another backend (a second server, Podman, Kubernetes) replaces this part;
   - `cmd_*`: the commands; `ui`; `approvals`; `logins`; `cli` (completion, parser, `main`).
+  - `mcp_tools.py` is loaded only by `bin/skyard-mcp`, not in `PARTS` (no server imports);
+    `update.sh` lists it separately so it restarts `skyard-mcp` instead of the CLI.
   - A new part goes into `PARTS` (order matters only for code that runs at load time, such as
     default arguments and constants), and into `install.sh`'s copy (update.sh picks up
     `lib/skyard/*.py` by itself).
@@ -125,11 +141,14 @@ Read README.md first: it explains the components, data flows and network limits.
   - `skyard` is the system, the CLI and the directories (`/etc`, `/srv`, `/var/lib`,
     `/var/log`, `/opt`).
   - Command names follow `<area>-<verb>` (`otp-setup`, `deploy-setup`).
-  - The `hermes` user keeps its name: the audit log has to tell the owner's actions from
-    Hermes'.
+  - The `hermes` user keeps its name (until the SSH link is removed): the audit log has to
+    tell the owner's actions from Hermes'; the MCP identity is actor `mcp` and its service user
+    is `skyard-mcp`.
 - **Firewalls:**
   - Two layers: `sbin/firewall` (iptables, containers, `skyard-firewall.service`) and
-    `nftables/host.nft` (the host's inbound policy, `host-firewall.service`).
+    `nftables/host.nft` (the host's inbound policy, `host-firewall.service`). Both allow
+    `172.31.1.1:8765` only from `br-skyard-mcp` and drop the rest of that bridge and all its
+    forwarding.
   - The host unit is not `skyard-*` because it protects the machine, not skyard. It doesn't use
     `nftables.service`, because Arch's default config runs `flush ruleset`, which wipes Docker's
     rules.
@@ -177,10 +196,12 @@ Read README.md first: it explains the components, data flows and network limits.
   and its check in `config_value`. Renaming or moving a key is breaking: convert existing files
   (as `migrate_config_file` does) and say so in CHANGELOG.md.
 
-- **New CLI flag:** add it to the gate's `FLAGS` if Hermes may use it, and to the README's
-  short-option table if it has a short form. Completion picks it up by itself.
-- **New approvable command:** extend `APPROVABLE` and `validate_command`, the skill
-  (`hermes/SKILL.md`), the README and the tests.
+- **New CLI flag:** add it to the gate's `FLAGS` if agents may use it, to the matching tool's
+  schema/handler/argv builder in `lib/skyard/mcp_tools.py`, and to the README's short-option
+  table if it has a short form. Completion picks it up by itself.
+- **New approvable command:** extend `APPROVABLE` and `validate_command`, the gate if it is
+  direct too, the `request_change`/`request_admin` tool in `lib/skyard/mcp_tools.py`, the
+  skill (`mcp/SKILL.md`), the README and the tests.
 - **New file installed on the host:** add an entry to `FILES` in `update.sh` and to
   `install.sh`.
 - **Existing hosts need a one-time step** (enable a unit, rename a key, redeploy): add
@@ -189,5 +210,6 @@ Read README.md first: it explains the components, data flows and network limits.
   the project's published checksums. Hosts install it at the next session container start.
 - **New gVisor release:** new `pkgver` and checksum in `packaging/gvisor/PKGBUILD` (its header
   says how). Hosts rebuild it themselves; `update.sh` points them to it.
-- **Changed Hermes behaviour:** update `hermes/SKILL.md` (`update.sh` restarts Hermes).
-  Hermes picks skills by their description.
+- **Changed agent behaviour:** update `mcp/SKILL.md` (`update.sh` restarts Hermes and says
+  Open WebUI needs a manual refresh); keep `hermes/SKILL.md` in sync while the legacy SSH link
+  exists. Hermes picks skills by their description.

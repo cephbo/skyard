@@ -4,18 +4,19 @@ Sandboxed coding agents in the cloud, and deploys of what they build.
 
 skyard runs on one Linux host with Docker. Each project has a bare git repo as its source of
 truth. Each session of a coding agent runs in its own locked-down container, on its own branch.
-You work with it over SSH from your workstation, or through Hermes (Telegram) when you are on the
-road. Whatever the agents build can be deployed behind a Caddy router: a preview per session,
-staging for `main`, and prod after an approval code from your authenticator app.
+You work with it over SSH from your workstation, or through Hermes (Telegram) and Open WebUI
+over the MCP server when you are on the road. Whatever the agents build can be deployed behind
+a Caddy router: a preview per session, staging for `main`, and prod after an approval code from
+your authenticator app.
 
 - **Agents never get root on the host.** Containers run as uid 1000 with `--cap-drop=ALL` and
   `no-new-privileges`, under gVisor, so even a Linux kernel bug doesn't lead out of them. They
   can reach the internet, but not the host or your private networks.
   Branches leave a workspace only as git bundles, which are checked before they are imported.
-- **Hermes is limited to an allowlist.** Its SSH key is tied to `skyard-gate`, which allows a
-  fixed set of commands. It cannot set secrets or approve anything itself: prod deploys and a
-  few host commands (like setting up a new project) only run after a code from your
-  authenticator.
+- **Agents are limited to an allowlist.** MCP clients (Hermes and Open WebUI) use a bearer token
+  to reach `skyard-mcp`, which runs unprivileged and may only run `skyard-gate` as root. The
+  gate allows a fixed set of commands. Agents cannot set secrets: prod deploys and a few host
+  commands (like setting up a new project) only run after a code from your authenticator.
 - **Everything is logged.** Every action goes to `/var/log/skyard/audit.jsonl` (append-only).
 
 What a change goes through: an agent writes it on a session branch → the app's tests and an AI
@@ -34,8 +35,9 @@ authenticator code, with a backup of its data first.
   (or at an edge proxy in front of it).
 
 Optional, each on its own: **ntfy** (approval requests on your phone, answered with a code),
-**Hermes** (an agent in Telegram that drives skyard for you), **Tailscale** (share a dev server
-with someone), **GitHub** (mirror projects, pull requests). Without them you work at the host.
+**Hermes** (an agent in Telegram that drives skyard for you), **Open WebUI** (a web chat with
+the same MCP tools), **Tailscale** (share a dev server with someone), **GitHub** (mirror
+projects, pull requests). Without them you work at the host.
 
 **Install** (details, and Debian/Ubuntu notes, in [docs/install.md](docs/install.md)):
 
@@ -77,9 +79,11 @@ skyard merge myapp <session>                    # staging follows; prod: skyard 
   `sudo`), keeps all state, and is the only thing that talks to Docker, the git repos, GitHub,
   the router, ntfy and Hermes' webhook. Everything else is either a client of the CLI or a
   container the CLI starts.
-- **Two clients.** You, over SSH through the VPN; the workstation wrapper just runs `skyard` on the
-  host. And Hermes, a Telegram agent in its own container: its SSH key can only run
-  `skyard-gate`, which passes an allowlisted subset of commands to the CLI.
+- **Clients.** You, over SSH through the VPN; the workstation wrapper just runs `skyard` on the
+  host. Hermes (Telegram) and Open WebUI (web chat) share one bearer token and reach the
+  standard Model Context Protocol server `skyard-mcp` over the internal `skyard-mcp` Docker
+  network. It runs unprivileged as `skyard-mcp` and can only run `skyard-gate`, which passes an
+  allowlisted subset of commands to the CLI (see [docs/mcp.md](docs/mcp.md)).
 - **Projects.** Each project has a bare repo in `/srv/skyard/git`, the source of truth. In
   GitHub mode, it mirrors a GitHub repo, and the CLI pushes branches and opens and merges pull
   requests with a token only the CLI can read.
@@ -169,8 +173,10 @@ flowchart TB
 
     workstation -->|"SSH via VPN"| cli
     phone <-->|"Telegram"| hermes
-    hermes -->|"SSH, forced command"| gate
-    gate -->|"sudo, allowed commands"| cli
+    hermes -->|"MCP, bearer token,<br/>internal network"| mcp
+    openwebui -->|"MCP, bearer token,<br/>internal network"| mcp
+    mcp -->|"sudo, only skyard-gate"| gate
+    gate -->|"allowed commands"| cli
     cli -.->|"webhooks: results"| hermes
     cli -.->|"approval request"| ntfy
     phone <-.->|"push, your reply"| ntfy
@@ -200,7 +206,7 @@ flowchart TB
 
 ### Data flows
 
-**1. A task becomes a branch.** You (or Hermes) run `skyard run myapp -p "…"`:
+**1. A task becomes a branch.** You, or an MCP agent (Hermes/Open WebUI), run `skyard run myapp -p "…"`:
 1. The CLI picks or creates a session and its workspace, and starts an agent container with the
    workspace mounted. The project's house rules (`AGENTS.md`, plus the deploy rules) are copied in.
 2. The agent works, talking to the model API, and commits on `skyard/<session>`. If it needs a
@@ -223,16 +229,16 @@ flowchart TB
 GitHub mode, through a pull request) and removes the preview. The autodeploy timer notices the
 new `main` and deploys `staging.myapp.<app_domain>` the same way.
 
-**4. Prod needs your approval.** `skyard deploy myapp prod` (from you or Hermes):
+**4. Prod needs your approval.** `skyard deploy myapp prod` (from you or an MCP agent):
 1. The CLI queues an approval request. When it is the active one, a push through ntfy shows you
    what will change.
 2. You reply with the code from your authenticator app in the ntfy topic, where
-   `skyard-approvals.service` picks it up. Or you send it to Hermes, which runs
+   `skyard-approvals.service` picks it up. Or you send it to the agent, which runs
    `skyard approve <request> <code>`, or run that on the host yourself.
 3. The CLI checks the code against the secret only it holds. It backs up the app's data volumes,
    then deploys the release that staging runs, without rebuilding it.
 
-The same goes for the host commands Hermes may ask for with `skyard request`:
+The same goes for the host commands an MCP agent may ask for with `skyard request`:
 - `init` from a GitHub URL, or empty
 - `drop`
 - `undeploy` of staging or prod
@@ -257,7 +263,8 @@ container on its `127.0.0.1` port.
 | Agent containers | the internet (with `egress.mode = "allowlist"`: only package registries, GitHub and listed domains), the LLM proxy | the host, LAN, VPN, other containers, the model API key, GitHub credentials |
 | Build containers | the internet | the host, LAN, VPN, other containers, credentials |
 | App containers | the internet, other services of the same environment | the host, LAN, VPN, other apps |
-| Hermes | the internet, SSH on the host (only `skyard-gate`) | anything else on the host or LAN |
+| Hermes and Open WebUI | the internet; the MCP server on `172.31.1.1:8765` over the `skyard-mcp` network | anything else on the host or LAN |
+| `skyard-mcp` | `skyard-gate` through sudo | anything else on the host or LAN |
 | VPN devices | a session's dev server, while it is shared (`skyard share`) | agent containers otherwise |
 | Edge proxy | the router on port 8080 | anything else on the host |
 | You | everything, through the VPN | |
@@ -325,9 +332,10 @@ can be misled, and limits what that can cost:
   images, without pulling anything; the timer does that every `[images] check_days` (7) and
   tells Hermes once per new set of updates, and `skyard doctor` shows the last result. Nothing
   is ever updated by itself.
-- **Merges and reverts over Hermes need an approval code.** Both write the base branch, so the
-  gate runs neither; Hermes asks with `skyard request merge <p> <session>` or
-  `skyard request revert <p> <commit>`, which you approve like a prod deploy.
+- **Merges and reverts over MCP need an approval code.** Both write the base branch, so the
+  gate runs neither; an agent asks with `request_change` (`merge`/`revert`), which you approve
+  like a prod deploy. MCP agents can only approve or reject their own requests and are refused
+  after 3 consecutive wrong codes.
 
 ## Configuration
 
@@ -367,24 +375,29 @@ can be misled, and limits what that can cost:
 | Path | What |
 |---|---|
 | `/opt/skyard/bin/skyard` | the CLI (Python, standard library only); `/usr/local/bin/skyard` links to it |
-| `/opt/skyard/bin/skyard-gate` | forced SSH command for Hermes |
+| `/opt/skyard/bin/skyard-gate` | allowlist for agents (MCP root mode and legacy Hermes SSH) |
+| `/opt/skyard/bin/skyard-mcp` | MCP server (`skyard-mcp.service`, user `skyard-mcp`) |
+| `/opt/skyard/lib/skyard/mcp_tools.py` | MCP tool table, argument validation and result shaping |
+| `/opt/skyard/mcp/SKILL.md` | shared skill for Hermes and Open WebUI |
 | `/opt/skyard/sbin/firewall` | iptables rules for the containers (`skyard-firewall.service`) |
-| `/opt/skyard/hermes/` | wrapper and skill, mounted read-only into the Hermes container |
+| `/opt/skyard/hermes/` | legacy wrapper, skill and example compose file for Hermes |
 | `/etc/skyard/skyard.toml` | global settings; `projects/<name>/` per project; `secrets/` |
 | `/srv/skyard/{git,workspaces,releases,cache,backups}` | repos, agent workspaces, built releases |
 | `/var/lib/skyard/` | runs, sessions, deployed instances, approvals |
 | `/var/log/skyard/audit.jsonl` | audit log |
-| Docker | network `skyard-net` (bridge `br-skyard`); containers, networks and volumes named `skyard-…`, labels `skyard.*` |
+| Docker | networks `skyard-net` (bridge `br-skyard`) and `skyard-mcp` (internal, bridge `br-skyard-mcp`, `172.31.1.0/24`); containers, networks and volumes named `skyard-…`, labels `skyard.*` |
 
 ## This repo
 
 ```
-bin/skyard, bin/skyard-gate      CLI (a small loader) and SSH gate
-lib/skyard/                      the CLI's code, split by topic (deploy.py: the deployment engine)
+bin/skyard, bin/skyard-gate      CLI (a small loader), allowlist gate (MCP root mode + legacy SSH)
+bin/skyard-mcp                   MCP server (Streamable HTTP, unprivileged)
+lib/skyard/                      the CLI's code (deploy.py: the deployment engine) and mcp_tools.py
 sbin/firewall                    container firewall (iptables)
-systemd/                         skyard-firewall, skyard-autodeploy (timer), host-firewall
+systemd/                         skyard-firewall, skyard-autodeploy (timer), host-firewall, skyard-mcp
 nftables/host.nft                host inbound policy (template, adjust before enabling)
-hermes/skyard, hermes/SKILL.md   wrapper and skill for Hermes; hermes/compose.yml as an example
+mcp/SKILL.md                     shared skill for MCP clients (Hermes, Open WebUI)
+hermes/skyard, hermes/SKILL.md   legacy Hermes wrapper/skill; hermes/compose.yml as an example
 caddy/Caddyfile, caddy/compose.yml   router example (snippets: proxy, files, spa)
 workstation/                     wrapper and its installer for your workstation (laptop, desktop)
 packaging/gvisor/PKGBUILD        gVisor package (the AUR ones lack its sidecar binaries)
@@ -394,7 +407,7 @@ update.sh                        apply repo changes to an installed host
 migrations/                      one-time steps that update.sh runs on existing hosts
 tests/                           scenario scripts with a fake docker (run.sh), static checks
                                  (check.sh), end-to-end test on a real host (e2e.sh)
-docs/install.md, docs/architecture.puml   installing a host; the architecture diagram's source
+docs/install.md, docs/mcp.md, docs/architecture.puml   installing, MCP setup, architecture source
 .github/workflows/tests.yml      the tests on GitHub, for release tags (and by hand)
 CHANGELOG.md                     what changed in each version, and what to do when updating
 ```
@@ -403,7 +416,7 @@ CHANGELOG.md                     what changed in each version, and what to do wh
 
 [docs/install.md](docs/install.md): Arch Linux, Debian 13 and Ubuntu 24.04, the options of
 `install.sh`, the router and TLS, what deploys need (logins, approvals, ntfy), gVisor, the host
-firewall and Hermes. In short:
+firewall, MCP setup and Hermes. In short:
 
 ```zsh
 git clone <this repo> ~/skyard && cd ~/skyard
@@ -490,8 +503,8 @@ skyard restore myapp 20261128-093000        # put one back into prod (needs an a
 
 A restore backs up prod as it is first (so it can be undone the same way), stops prod's
 containers, replaces the volumes and the database, and starts them again. It only ever goes
-into prod: prod's data never goes to staging or previews. Hermes can ask for one with `skyard
-request restore <p> <backup>`.
+into prod: prod's data never goes to staging or previews. An MCP agent can ask for one with
+`skyard request restore <p> <backup>`.
 
 **Off the host:** `[backups] copy_command` in `/etc/skyard/skyard.toml` runs after each backup,
 with `{dir}` (the project's backup directory) and `{project}`, e.g.
@@ -566,9 +579,10 @@ sudo ./update.sh
 | Changed in the repo | What update.sh does |
 |---|---|
 | `bin/skyard`, `lib/skyard/*.py` | installs them, runs `skyard setup` and `skyard router-sync`, refreshes the shell completion |
-| `bin/skyard-gate`, `hermes/skyard` | installs them (they apply right away) |
+| `bin/skyard-gate`, `bin/skyard-mcp`, `lib/skyard/mcp_tools.py` | installs them, restarts `skyard-mcp` if active |
 | `sbin/firewall` | installs it, restarts `skyard-firewall` |
 | `hermes/SKILL.md` | installs it, restarts the Hermes container |
+| `mcp/SKILL.md` | installs it to `/opt/skyard/mcp/SKILL.md`, restarts Hermes, notes Open WebUI needs a refresh |
 | `systemd/*` | installs them, `daemon-reload`, restarts the affected unit |
 | `migrations/NNNN-*.sh` | runs each new one once (see `migrations/README.md`) |
 | templates: `nftables/host.nft`, `caddy/*`, `hermes/compose.yml`, `workstation/*`, `packaging/gvisor/PKGBUILD` | never touched: you keep your own copies (or build the package). It tells you which changed, with the `git diff` to see how |
@@ -604,8 +618,8 @@ skyard db <p> [seed | psql [<instance>]]   the app's Postgres databases ([postgr
 skyard deploy-setup <p>                    let an agent write deploy.toml (or check it: --refresh)
 skyard deploy <p> staging|prod|<session>   deploy; prod asks for an approval code
 skyard approve <request> <code>            approve the active request (or reply with the code in ntfy)
-skyard requests / reject <request>         the approval queue
-skyard request <command>                   queue a host command for approval (what Hermes uses)
+skyard requests [<id>] [--json] / reject <request>   the approval queue, or one request in any state
+skyard request [--json] <command>          queue a host command for approval (what MCP agents use)
 skyard deployments [<p>]                   staging, prod and previews: state, URL, commit
 skyard logs <p> staging|prod|preview-<id>  what a deployment prints (--deploy: its last deploy job)
 skyard status <p> staging|prod|preview-<id> a deployment (--deploy: its last deploy job)

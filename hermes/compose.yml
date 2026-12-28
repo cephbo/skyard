@@ -3,7 +3,7 @@ services:
     image: nousresearch/hermes-agent:latest
     container_name: hermes
     restart: unless-stopped
-    networks: [hermes]
+    networks: [hermes, skyard-mcp]
     ports:
       # Webhook receiver, used by the skyard CLI on the host. Localhost only.
       - "127.0.0.1:8644:8644"
@@ -14,10 +14,13 @@ services:
     extra_hosts:
       # The host, for the skyard CLI over SSH (/opt/skyard/bin/skyard)
       - "skyard-host:host-gateway"
+      # The MCP server on its internal network (URL: http://skyard-mcp:8765/mcp)
+      - "skyard-mcp:172.31.1.1"
     volumes:
       - data:/opt/data
       - /opt/skyard/hermes/bin:/opt/skyard/bin:ro
-      - /opt/skyard/hermes/skills/skyard:/opt/data/skills/skyard:ro
+      # The shared MCP skill; docs/mcp.md has the MCP connection (http://skyard-mcp:8765/mcp)
+      - /opt/skyard/mcp/SKILL.md:/opt/data/skills/skyard/SKILL.md:ro
     environment:
       - HERMES_UID=${HERMES_UID:-10000}
       - HERMES_GID=${HERMES_GID:-10000}
@@ -63,6 +66,8 @@ networks:
     ipam:
       config:
         - subnet: 172.31.0.0/24
+  skyard-mcp:
+    external: true
 
 volumes:
   data:
