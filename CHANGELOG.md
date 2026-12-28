@@ -4,6 +4,13 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.46.2
+
+- `skyard-autodeploy.service` and `skyard-approvals.service` use `KillMode=process`, so the
+  workers they start survive the oneshot exiting or the service restarting. Before, the
+  autodeploy timer killed its staging deploy worker every 5 minutes, left the run as stale and
+  started another one.
+
 ## 0.46.1
 
 - `skyard doctor` no longer hangs on `docker system df` (or other docker checks): the disk

@@ -5,5 +5,6 @@ Requires=docker.service
 
 [Service]
 Type=oneshot
+KillMode=process
 ExecStart=-/opt/skyard/bin/skyard prune
 ExecStart=/opt/skyard/bin/skyard autodeploy

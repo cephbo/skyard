@@ -198,6 +198,9 @@ for need in ("User=skyard-mcp", "Group=skyard-mcp", "ExecStart=/opt/skyard/bin/s
              "KillMode=process", "Restart=always", "RestartSec=5", "StartLimitIntervalSec=0",
              "After=docker.service", "Wants=docker.service"):
     assert need in unit, need
+for svc in ("skyard-autodeploy.service", "skyard-approvals.service"):
+    text = open(os.path.join(REPO, "systemd", svc)).read()
+    assert "KillMode=process" in text, svc
 assert "NoNewPrivileges" not in unit and "ProtectSystem" not in unit
 fw = open(os.path.join(REPO, "sbin", "firewall")).read()
 for need in ('MCP_IF="br-skyard-mcp"', 'MCP_ADDR="172.31.1.1"', 'MCP_PORT="8765"',

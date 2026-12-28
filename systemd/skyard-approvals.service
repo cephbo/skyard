@@ -8,6 +8,7 @@ Wants=network-online.target
 ExecStart=/opt/skyard/bin/skyard approvals-listen
 Restart=always
 RestartSec=10
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target
