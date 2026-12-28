@@ -625,6 +625,24 @@ def cmd_requests(a):
     require_root()
     cfg = load_config()
     queue_advance(cfg)
+    rid = getattr(a, "request", None)
+    if rid:
+        try:
+            r = read_request(rid)
+        except ApprovalError as e:
+            die(str(e))
+        row = {k: r.get(k) for k in ("id", "title", "status", "display", "deploy",
+                                      "exit_code", "result", "expires")}
+        if a.json:
+            print(json.dumps(row, indent=2, ensure_ascii=False))
+            return
+        print(f"{r['id']}  {r['status']:10} {r['title']}")
+        for k in ("display", "deploy", "exit_code", "expires"):
+            if r.get(k) is not None:
+                print(f"  {k}: {r[k]}")
+        if r.get("result"):
+            print(f"  result:\n{r['result']}")
+        return
     reqs = [r for r in all_requests() if r["status"] in ("pending", "queued")]
     if a.json:
         print(json.dumps(reqs, indent=2, ensure_ascii=False))

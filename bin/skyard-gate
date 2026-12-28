@@ -1,9 +1,13 @@
 #!/usr/bin/python3 -I
-"""skyard-gate - the only command Hermes can run over SSH.
+"""skyard-gate - the allowlist between agents and the skyard CLI.
 
-Installed as the forced command for the `hermes` user in authorized_keys.
-It accepts a subset of `skyard` subcommands and runs them via sudo,
-without a shell. A prompt can be passed as `-p -` and read from stdin.
+Two entry modes, chosen only by os.geteuid():
+- not root (SSH, the hermes user's forced command): read SSH_ORIGINAL_COMMAND, validate it,
+  and run the CLI through sudo.
+- root (skyard-mcp's sudo rule): take the arguments from argv, validate them the same way,
+  set SKYARD_ACTOR=mcp and exec the CLI directly.
+A prompt can be passed as `-p -` and read from stdin. In root mode it stays `-p -`, so the
+CLI reads stdin itself (no prompt is copied into argv).
 """
 import os
 import re
@@ -11,26 +15,27 @@ import shlex
 import sys
 
 SKYARD = "/opt/skyard/bin/skyard"
+SUDO = "/usr/bin/sudo"
 
-# Commands Hermes may use, with the only flags it may pass to each: (flags taking a value,
+# Commands agents may use, with the only flags they may pass to each: (flags taking a value,
 # flags without one). Anything else starting with "-" is refused, so new or abbreviated
 # flags never slip through. Left out on purpose: undeploy --purge/--yes, env --yes.
-# Not here at all: setup, init, rm, rename, drop, merge (request it: an approval code), prune, notify-test, staging-login,
-# router-sync, autodeploy, redeploy, otp-setup, otp-unlock, approvals-listen,
-# sessions prune, runs prune,
+# Not here at all: setup, init, rm, rename, drop, merge (request it: an approval code), prune,
+# notify-test, staging-login, router-sync, autodeploy, redeploy, otp-setup, otp-unlock,
+# approvals-listen, sessions prune, runs prune,
 # share, edit, shell, close (interactive sessions are the owner's, from a terminal).
 # Prod deploys, rollbacks and `request <command>` only queue an approval request: they
-# need a code from the owner's authenticator, which Hermes cannot produce. `request`
+# need a code from the owner's authenticator, which the agent cannot produce. `request`
 # passes its command through unchanged: the CLI checks it against its own short list
 # (init from GitHub only, drop, undeploy, redeploy, config, env inherit/copy, rename).
 JSON = {"--json"}
 WAIT = {"-w", "--wait"}
 FLAGS = {
-    "projects":  (set(), set()),
+    "projects":  (set(), JSON),
     "run":       ({"-p", "--prompt", "-s", "--session", "-m", "--model", "-t", "--title"},
                   {"-c", "--continue", "--allow-stale"} | JSON),
     "runs":      ({"-k", "--kind"}, {"-a", "--all"} | JSON),
-    "test":      (set(), {"-w", "--wait"} | JSON),
+    "test":      (set(), WAIT | JSON),
     "db":        (set(), JSON),
     "backups":   (set(), JSON),
     "fix":       (set(), JSON),
@@ -71,12 +76,11 @@ def refuse(msg):
     sys.exit(2)
 
 
-def main():
-    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
-    try:
-        args = shlex.split(raw)
-    except ValueError as e:
-        refuse(f"cannot parse command: {e}")
+def validate(argv, root=False):
+    """Check and return the arguments (without program name) that may run."""
+    args = list(argv)
+    if root and any("\0" in a for a in args):
+        refuse("NUL byte in arguments")
     if args and args[0] in ("skyard", "agents"):   # "agents": name before 0.7
         args = args[1:]
     if not args or args[0] in ("-h", "--help", "help"):
@@ -85,20 +89,31 @@ def main():
     if args[0] not in ALLOWED:
         refuse(f"'{args[0]}' is not allowed over this connection. Allowed: {', '.join(sorted(ALLOWED))}")
     if args[0] == "request":
-        os.execv("/usr/bin/sudo", ["sudo", "-n", SKYARD, *args])
+        return args
 
     # Split the arguments into flags and positionals; only listed flags pass.
     with_value, plain = FLAGS[args[0]]
     pos, i = [], 1
+    prompt_flags = 0
     while i < len(args):
         a = args[i]
         if a == "--" or (a.startswith("-") and a != "-"):
-            flag, eq, _ = a.partition("=")
+            flag, eq, eqval = a.partition("=")
             if flag in with_value:
-                if not eq:
+                if eq:
+                    value = eqval
+                else:
                     i += 1
                     if i >= len(args):
                         refuse(f"{flag} needs a value")
+                    value = args[i]
+                if root and value.startswith("-") and not (
+                        args[0] == "run" and flag == "-p" and value == "-"):
+                    refuse(f"option {flag} cannot have a value starting with '-'")
+                if args[0] == "run" and flag in ("-p", "--prompt") and root:
+                    if eq or flag != "-p" or value != "-":
+                        refuse("run over this connection needs the prompt as -p - (on stdin)")
+                    prompt_flags += 1
             elif flag in plain and not eq:
                 pass
             else:
@@ -121,22 +136,47 @@ def main():
                                  or len(pos) in (2, 3) and pos[1] in ("staging", "prod") and pos[2:] in ([], ["list"])):
         refuse("over this connection, env only lists names or checks completeness; values are set on the host")
 
-    # Prompts can be long and full of quotes: allow `-p -` to read them from stdin.
-    has_prompt = False
-    for i, a in enumerate(args):
-        if a in ("-p", "--prompt") and i + 1 < len(args):
-            has_prompt = True
-            if args[i + 1] == "-":
+    if args[0] == "run":
+        if root:
+            if prompt_flags != 1:
+                refuse("run over this connection needs the prompt as -p - (on stdin)")
+        else:
+            has_prompt = any(a.startswith("--prompt=") or (a in ("-p", "--prompt") and i + 1 < len(args))
+                             for i, a in enumerate(args))
+            if not has_prompt:
+                refuse("interactive sessions need a terminal on the host; use run -p")
+    return args
+
+
+def main_ssh():
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    try:
+        args = shlex.split(raw)
+    except ValueError as e:
+        refuse(f"cannot parse command: {e}")
+    args = validate(args, root=False)
+    if args[0] != "request":
+        # Prompts can be long and full of quotes: allow `-p -` to read them from stdin.
+        for i, a in enumerate(args):
+            if a in ("-p", "--prompt") and i + 1 < len(args) and args[i + 1] == "-":
                 prompt = sys.stdin.read(MAX_PROMPT + 1)
                 if len(prompt) > MAX_PROMPT:
                     refuse("prompt is too long")
                 args[i + 1] = prompt
-        elif a.startswith("--prompt="):
-            has_prompt = True
-    if args[0] == "run" and not has_prompt:
-        refuse("interactive sessions need a terminal on the host; use run -p")
+    os.execv(SUDO, ["sudo", "-n", SKYARD, *args])
 
-    os.execv("/usr/bin/sudo", ["sudo", "-n", SKYARD, *args])
+
+def main_root():
+    args = validate(sys.argv[1:], root=True)
+    os.environ["SKYARD_ACTOR"] = "mcp"
+    os.execv(SKYARD, [SKYARD, *args])
+
+
+def main():
+    if os.geteuid() == 0:
+        main_root()
+    else:
+        main_ssh()
 
 
 if __name__ == "__main__":

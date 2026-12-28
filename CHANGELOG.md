@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.46.0
+
+- An MCP interface (Streamable HTTP) at `skyard-mcp`, added alongside the SSH link: Hermes and
+  Open WebUI reach skyard with a bearer token through `skyard-gate` (see `docs/mcp.md`).
+  Migration 0012 sets up the user, sudo rule, network and host firewall lines; the new skill is
+  installed at `/opt/skyard/mcp/SKILL.md`.
+- `skyard projects --json` prints `{name, branch, model}` objects.
+- `skyard request --json <command…>` prints the request ID and queue state.
+- `skyard requests [<id>]` shows one request in any state (without its body); `--json` has
+  `id`, `title`, `status`, `display`, `deploy`, `exit_code`, `result`, `expires`.
+
 ## 0.45.0
 
 - Approval codes can no longer be moved to another request: when an active request is rejected,

@@ -192,8 +192,13 @@ def cmd_init(a):
 
 def cmd_projects(a):
     require_root()
-    if not os.path.isdir(PROJECTS_ETC):
+    rows = []
+    if os.path.isdir(PROJECTS_ETC):
+        for name in sorted(os.listdir(PROJECTS_ETC)):
+            cfg = load_config(name)
+            rows.append({"name": name, "branch": cfg["branch"], "model": cfg["model"]})
+    if getattr(a, "json", False):
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
         return
-    for name in sorted(os.listdir(PROJECTS_ETC)):
-        cfg = load_config(name)
-        print(f"{name:20} branch={cfg['branch']:10} model={cfg['model']}")
+    for r in rows:
+        print(f"{r['name']:20} branch={r['branch']:10} model={r['model']}")

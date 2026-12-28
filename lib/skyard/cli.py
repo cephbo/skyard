@@ -341,6 +341,7 @@ def build_parser():
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("projects", help="list projects")
+    s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_projects)
 
     s = sub.add_parser("run", help="start a session (interactive, or headless with -p)")
@@ -683,10 +684,12 @@ def build_parser():
                                    "`skyard request init myapp --from https://github.com/me/myapp`. A push "
                                    "shows the exact command; it runs once the code arrives (skyard approve, "
                                    "or as a reply in the ntfy topic).")
+    s.add_argument("--json", action="store_true", help="machine-readable result")
     s.add_argument("command", nargs=argparse.REMAINDER, help="the command and its arguments")
     s.set_defaults(fn=cmd_request)
 
-    s = sub.add_parser("requests", help="show the approval queue: the active request and the waiting ones")
+    s = sub.add_parser("requests", help="show the approval queue, or one request by ID")
+    s.add_argument("request", nargs="?", help="show this request in any state")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_requests)
 
