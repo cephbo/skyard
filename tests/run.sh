@@ -21,7 +21,7 @@ owner="${SUDO_USER:-}"
 unset SUDO_USER                     # so skyard doesn't add you to the skyard group again
 mkdir -p out "$here/out"
 names=("$@")
-[ ${#names[@]} -eq 0 ] && names=(test_sessions test_sessions_more test_sessions_github test_deploy test_hooks test_prod test_inherit test_v07 test_v08 test_v09 test_v13 test_v14 test_v15 test_v16 test_dns test_titles test_devserver test_ui test_v20 test_v22 test_v25 test_v26 test_v28 test_v30 test_v31 test_v33 test_v34 test_v35 test_v36 test_v37 test_v38 test_v39)
+[ ${#names[@]} -eq 0 ] && names=(test_sessions test_sessions_more test_sessions_github test_deploy test_hooks test_prod test_inherit test_v07 test_v08 test_v09 test_v13 test_v14 test_v15 test_v16 test_dns test_titles test_devserver test_ui test_v20 test_v22 test_v25 test_v26 test_v28 test_v30 test_v31 test_v33 test_v34 test_v35 test_v36 test_v37 test_v38 test_v39 test_v45)
 fail=0
 for n in "${names[@]}"; do
   export FAKE_DOCKER_STATE="$tmp/$n-docker.json"

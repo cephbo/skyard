@@ -33,6 +33,26 @@ def otp_lock():
     return fd
 
 
+def otp_close_step():
+    """An active request left without a code: codes from this step count as used from now on."""
+    fd = otp_lock()
+    try:
+        st = read_json(otp_state_path(), {"last_step": 0, "failures": 0, "locked": False})
+        st["not_before_step"] = max(st.get("not_before_step", 0), int(time.time() // 30))
+        write_json(otp_state_path(), st)
+    finally:
+        os.close(fd)
+
+
+def otp_failure_count():
+    fd = otp_lock()
+    try:
+        st = read_json(otp_state_path(), {"last_step": 0, "failures": 0, "locked": False})
+        return int(st.get("failures", 0))
+    finally:
+        os.close(fd)
+
+
 def otp_verify(cfg, code, purpose):
     """Verify a code: single use, +-30s, locked after repeated failures. Raises ApprovalError."""
     secret = otp_secret(cfg)
@@ -46,11 +66,21 @@ def otp_verify(cfg, code, purpose):
         code = (code or "").strip().replace(" ", "")
         step = int(time.time() // 30)
         ok_step = None
+        closed = False
+        used = False
         if re.fullmatch(r"\d{6}", code):
             for s in (step - 1, step, step + 1):
-                if s > st.get("last_step", 0) and hmac.compare_digest(totp(secret, s), code):
-                    ok_step = s
-                    break
+                if hmac.compare_digest(totp(secret, s), code):
+                    if s <= st.get("last_step", 0):
+                        used = True
+                    elif s <= st.get("not_before_step", 0):
+                        closed = True
+                    else:
+                        ok_step = s
+                        break
+        if ok_step is None and closed:
+            audit("otp_refused", purpose=purpose, reason="request_closed")
+            raise ApprovalError("this code counts as already used: a request was closed after it was made; wait for the next one")
         if ok_step is None:
             st["failures"] = st.get("failures", 0) + 1
             if st["failures"] >= OTP_MAX_FAILURES:
@@ -59,7 +89,6 @@ def otp_verify(cfg, code, purpose):
             audit("otp_failed", purpose=purpose, failures=st["failures"], locked=st["locked"])
             if st["locked"]:
                 raise ApprovalError("wrong code; approvals are now locked. On the host run: skyard otp-unlock")
-            used = any(hmac.compare_digest(totp(secret, s), code) for s in (step - 1, step, step + 1))
             raise ApprovalError("this code was already used; wait for the next one" if used else
                 f"wrong code ({st['failures']} of {OTP_MAX_FAILURES} attempts)")
         st.update({"last_step": ok_step, "failures": 0})
@@ -229,9 +258,11 @@ def queue_advance(cfg):
     try:
         t = utcnow()
         active = None
+        closed_active = False
         for r in all_requests():
             if r["status"] == "pending" and t > dt.datetime.fromisoformat(r["expires"]):
                 r["status"] = "expired"
+                closed_active = True
             elif r["status"] == "queued" and \
                     t > dt.datetime.fromisoformat(r["created"]) + dt.timedelta(minutes=QUEUE_MAX_WAIT_MINUTES):
                 r["status"] = "expired"
@@ -243,6 +274,8 @@ def queue_advance(cfg):
             write_json(approval_path(r["id"]), r)
             audit("request_expired", request=r["id"], kind=r.get("kind"), project=r.get("project"))
             ended.append(r)
+        if closed_active:
+            otp_close_step()
         err = None
         waiting = [r for r in all_requests() if r["status"] == "queued"]
         if not active and waiting:
@@ -332,12 +365,17 @@ def request_prod(a, name, release, commit, services, kind):
     # Only the newest prod request of a project matters: it replaces older ones, active or waiting.
     fd = queue_lock()
     try:
+        closed_active = False
         for old in all_requests():
             if old.get("project") == name and old.get("kind") in ("deploy", "rollback") \
                     and old["status"] in ("queued", "pending"):
+                if old["status"] == "pending":
+                    closed_active = True
                 old["status"] = "superseded"
                 write_json(approval_path(old["id"]), old)
                 audit("request_superseded", request=old["id"], project=name)
+        if closed_active:
+            otp_close_step()
     finally:
         os.close(fd)
     req = {"id": secrets.token_hex(3), "project": name, "kind": kind, "commit": commit, "release": release,
@@ -484,11 +522,16 @@ def approve_request(aid, code, via):
             raise ApprovalError("no request is waiting for approval")
         aid = active["id"]
     req = read_request(aid)
+    if actor() == "mcp" and req.get("requested_by") != "mcp":
+        raise ApprovalError("approve or reject this one in ntfy or on the host")
     if req["status"] == "queued":
         raise ApprovalError(f"request {aid} is still waiting in the queue; codes go to the active request"
                             + (f", {active['id']} ({active['title']})" if active else ""))
     if req["status"] != "pending":
         raise ApprovalError(f"request {aid} is {req['status']}")
+    if actor() == "mcp" and otp_failure_count() >= 3:
+        raise ApprovalError("too many wrong codes were tried by the agent; approve this one in ntfy or on the "
+                            "host (if approvals are locked: skyard otp-unlock on the host)")
     otp_verify(cfg, code, f"{req['title']} ({aid})")
     fd = queue_lock()
     try:
@@ -532,8 +575,12 @@ def reject_request(aid, via):
     fd = queue_lock()
     try:
         req = read_request(aid)
+        if actor() == "mcp" and req.get("requested_by") != "mcp":
+            raise ApprovalError("approve or reject this one in ntfy or on the host")
         if req["status"] not in ("queued", "pending"):
             raise ApprovalError(f"request {aid} is {req['status']}")
+        if req["status"] == "pending":
+            otp_close_step()
         req.update({"status": "rejected", "rejected_by": actor() + (f" via {via}" if via else ""),
                     "finished": now()})
         write_json(approval_path(aid), req)

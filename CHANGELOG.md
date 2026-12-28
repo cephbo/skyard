@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.45.0
+
+- Approval codes can no longer be moved to another request: when an active request is rejected,
+  expires or is superseded without a code, codes from that 30-second step count as already used
+  (they don't count as failed attempts). Wait for the next code.
+- An MCP agent can only approve or reject requests it made itself; requests from the workstation
+  are approved or rejected in ntfy or on the host.
+- An MCP agent's `approve` is refused without checking the code after 3 consecutive wrong codes
+  (the global lock stays at 5), so a looping model can't lock the owner out.
+
 What changed in each version of skyard. Update a host with `git pull && sudo ./update.sh`: it
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
