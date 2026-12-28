@@ -4,6 +4,11 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.46.1
+
+- `skyard doctor` no longer hangs on `docker system df` (or other docker checks): the disk
+  report and doctor's command checks now time out and report a warning instead.
+
 ## 0.46.0
 
 - An MCP interface (Streamable HTTP) at `skyard-mcp`, added alongside the SSH link: Hermes and

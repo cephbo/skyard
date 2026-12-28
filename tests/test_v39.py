@@ -154,6 +154,14 @@ print("the old agent image is gone:", f"{first.split('@')[0]}#0" in dk()["images
 print("--- doctor shows where the disk goes")
 for line, bad in A.disk_report():
     print("warn" if bad else "ok  ", line.split(":")[0], "|", "unused" in line or "free" in line)
+_real_run = A.subprocess.run
+def _slow_df(cmd, **kw):
+    if cmd[:2] == ["docker", "system"]:
+        raise A.subprocess.TimeoutExpired(cmd, kw.get("timeout", 0))
+    return _real_run(cmd, **kw)
+A.subprocess.run = _slow_df
+print("system df timeout is a warning:", any("timed out" in l for l, _ in A.disk_report()))
+A.subprocess.run = _real_run
 
 print("--- a preview's builds go with it, and when a newer build replaces them")
 s2, meta2 = A.create_session("ops", A.load_config("ops"), "prev")

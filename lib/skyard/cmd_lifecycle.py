@@ -517,8 +517,16 @@ def parse_size(text):
     return int(float(m[1]) * {"": 1, "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12}[m[2]])
 
 
+def run_limited(cmd, timeout):
+    """subprocess.run without blocking forever: exit code 124 when it times out."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout}s")
+
+
 def dir_size(path):
-    r = subprocess.run(["du", "-sb", path], capture_output=True, text=True)
+    r = run_limited(["du", "-sb", path], 60)
     return int(r.stdout.split()[0]) if r.returncode == 0 and r.stdout.strip() else 0
 
 
@@ -527,7 +535,7 @@ def disk_report():
     data, what Docker's images, containers and volumes take (and could give back), and skyard's
     own folders."""
     lines = []
-    r = subprocess.run(["docker", "info", "-f", "{{.DockerRootDir}}"], capture_output=True, text=True)
+    r = run_limited(["docker", "info", "-f", "{{.DockerRootDir}}"], 15)
     roots = [p for p in (r.stdout.strip() if r.returncode == 0 else "", "/srv/skyard", STATE) if p and os.path.exists(p)]
     seen = set()
     for p in roots:
@@ -540,7 +548,9 @@ def disk_report():
         lines.append((f"disk at {p}: {human_size(du.free)} free of {human_size(du.total)} ({free:.0%})"
                       + ("; make room: skyard prune --images, docker system df" if free < DISK_FREE_MIN else ""),
                       free < DISK_FREE_MIN))
-    r = subprocess.run(["docker", "system", "df", "--format", "{{json .}}"], capture_output=True, text=True)
+    r = run_limited(["docker", "system", "df", "--format", "{{json .}}"], 60)
+    if r.returncode == 124:
+        lines.append(("docker disk usage unavailable: docker system df timed out", True))
     parts, reclaim_images = [], 0
     for row in r.stdout.splitlines() if r.returncode == 0 else []:
         try:
@@ -1279,7 +1289,7 @@ def cmd_doctor(a):
         print(f"warn  {label}")
 
     def out(cmd):
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = run_limited(cmd, 30)
         return r.returncode, r.stdout.strip()
 
     rc, ver = out(["git", "--version"])
