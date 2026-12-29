@@ -530,10 +530,11 @@ def dir_size(path):
     return int(r.stdout.split()[0]) if r.returncode == 0 and r.stdout.strip() else 0
 
 
-def disk_report():
+def disk_report(cfg=None):
     """[(line, is_warning)] for skyard doctor: free space where Docker and skyard keep their
-    data, what Docker's images, containers and volumes take (and could give back), and skyard's
-    own folders."""
+    data, what Docker's images, containers and volumes take (and could give back, when
+    doctor.disk_usage is on), and skyard's own folders."""
+    cfg = cfg or load_config()
     lines = []
     r = run_limited(["docker", "info", "-f", "{{.DockerRootDir}}"], 15)
     roots = [p for p in (r.stdout.strip() if r.returncode == 0 else "", "/srv/skyard", STATE) if p and os.path.exists(p)]
@@ -548,20 +549,21 @@ def disk_report():
         lines.append((f"disk at {p}: {human_size(du.free)} free of {human_size(du.total)} ({free:.0%})"
                       + ("; make room: skyard prune --images, docker system df" if free < DISK_FREE_MIN else ""),
                       free < DISK_FREE_MIN))
-    r = run_limited(["docker", "system", "df", "--format", "{{json .}}"], 60)
-    if r.returncode == 124:
-        lines.append(("docker disk usage unavailable: docker system df timed out", True))
     parts, reclaim_images = [], 0
-    for row in r.stdout.splitlines() if r.returncode == 0 else []:
-        try:
-            d = json.loads(row)
-        except ValueError:
-            continue
-        reclaim = parse_size(d.get("Reclaimable"))
-        if d.get("Type") == "Images":
-            reclaim_images = reclaim
-        parts.append(f"{d.get('Type', '?').lower()} {human_size(parse_size(d.get('Size')))}"
-                     + (f" ({human_size(reclaim)} unused)" if reclaim else ""))
+    if cfg["doctor_disk_usage"]:
+        r = run_limited(["docker", "system", "df", "--format", "{{json .}}"], 60)
+        if r.returncode == 124:
+            lines.append(("docker disk usage unavailable: docker system df timed out", True))
+        for row in r.stdout.splitlines() if r.returncode == 0 else []:
+            try:
+                d = json.loads(row)
+            except ValueError:
+                continue
+            reclaim = parse_size(d.get("Reclaimable"))
+            if d.get("Type") == "Images":
+                reclaim_images = reclaim
+            parts.append(f"{d.get('Type', '?').lower()} {human_size(parse_size(d.get('Size')))}"
+                         + (f" ({human_size(reclaim)} unused)" if reclaim else ""))
     if parts:
         lines.append(("docker: " + ", ".join(parts), False))
     if reclaim_images > RECLAIM_WARN:
@@ -1612,7 +1614,7 @@ def cmd_doctor(a):
     else:
         warn("notifications off (no [notify.runs] in skyard.toml)")
 
-    for line, bad in disk_report():
+    for line, bad in disk_report(cfg):
         (warn if bad else lambda s: print(f"ok    {s}"))(line)
 
     print(f"\n{'All good.' if not problems else f'{problems} problem(s).'}")

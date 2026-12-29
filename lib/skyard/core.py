@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.46.2"
+VERSION = "0.47.0"
 
 # --- Locations (standard Linux layout, everything named "skyard") -----------
 ETC = "/etc/skyard"
@@ -129,6 +129,7 @@ DEFAULTS = {
     "maintenance_days": 0,         # [maintenance] every_days: a maintenance run every N days (0: off)
     "maintenance_prompt": "",      # [maintenance] prompt: its task (default: update dependencies)
     "images_check_days": 7,            # look for newer images every N days, and tell Hermes (0: never)
+    "doctor_disk_usage": False,        # doctor runs `docker system df` (slow on HDDs)
     "test_prod": True,                 # tests/e2e.sh: the prod steps
     "test_block_test": True,           # tests/e2e.sh: the reviewer must block a planted bad change
     "env_inherit": False,             # staging/previews use prod.env, with staging.env overrides
@@ -245,6 +246,10 @@ dns = ["1.1.1.1", "9.9.9.9"]                # resolvers for agent containers
 # prod = true                # the prod steps, approved with your authenticator code (--no-prod)
 # block_test = true          # plant an obviously bad change; the reviewer must block it (--no-block-test)
 
+[doctor]                     # skyard doctor checks (global only)
+# disk_usage = false         # docker system df: Docker's images, containers and volumes
+                             # (slow on HDDs)
+
 # Runtimes deploy.toml may choose (defaults built in):
 # [runtimes."python3.12"]
 # build = "python:3.12-slim"
@@ -319,10 +324,11 @@ CONFIG_SCHEMA = {
                 "llm_proxy_image": "proxy_image", "egress_proxy_image": "egress_proxy_image"},
     "test": {"prod": "test_prod", "block_test": "test_block_test"},
     "images": {"check_days": "images_check_days"},
+    "doctor": {"disk_usage": "doctor_disk_usage"},
 }
 CONFIG_TABLES = ("notify", "runtimes", "github")   # free-form tables, read as they are
 CONFIG_KEY = {internal: f"{sec}.{key}" for sec, keys in CONFIG_SCHEMA.items() for key, internal in keys.items()}
-GLOBAL_ONLY = ({f"{s}.{k}" for s in ("share", "approvals", "secrets", "test", "images", "backups")
+GLOBAL_ONLY = ({f"{s}.{k}" for s in ("share", "approvals", "secrets", "test", "images", "backups", "doctor")
                 for k in CONFIG_SCHEMA[s]}
                | {f"network.{k}" for k in CONFIG_SCHEMA["network"] if k != "llm_proxy"}
                | {"deploy.app_domain", "deploy.router_dir", "deploy.router_service", "deploy.port_range"})

@@ -154,6 +154,10 @@ print("the old agent image is gone:", f"{first.split('@')[0]}#0" in dk()["images
 print("--- doctor shows where the disk goes")
 for line, bad in A.disk_report():
     print("warn" if bad else "ok  ", line.split(":")[0], "|", "unused" in line or "free" in line)
+print("docker usage off by default:", not any(l.startswith("docker:") for l, _ in A.disk_report()))
+text = open(A.GLOBAL_CONFIG).read()
+open(A.GLOBAL_CONFIG, "w").write(A.toml_set(text, "doctor", "disk_usage", True))
+print("doctor.disk_usage shows docker:", any(l.startswith("docker:") for l, _ in A.disk_report()))
 _real_run = A.subprocess.run
 def _slow_df(cmd, **kw):
     if cmd[:2] == ["docker", "system"]:
@@ -162,6 +166,7 @@ def _slow_df(cmd, **kw):
 A.subprocess.run = _slow_df
 print("system df timeout is a warning:", any("timed out" in l for l, _ in A.disk_report()))
 A.subprocess.run = _real_run
+open(A.GLOBAL_CONFIG, "w").write(text)
 
 print("--- a preview's builds go with it, and when a newer build replaces them")
 s2, meta2 = A.create_session("ops", A.load_config("ops"), "prev")

@@ -357,6 +357,7 @@ can be misled, and limits what that can cost:
 | `[secrets]` | every secret file skyard reads: `llm`, `github`, `ntfy`, `totp`, `staging_auth` (global only) |
 | `[network]` | Docker networks, DNS for agents, the proxies (global only, except `llm_proxy`) |
 | `[test]` | what `tests/e2e.sh` runs: `prod`, `block_test` (global only) |
+| `[doctor]` | `disk_usage` (`docker system df` in `skyard doctor`, off by default; global only) |
 | `[runtimes."<name>"]`, `[notify.runs]`, `[notify.deploys]`, `[notify.approvals]`, `[github]` | as before |
 
 - **Strict:** an unknown section or key, a value of the wrong type, or a global-only key in a
@@ -757,9 +758,10 @@ Neither touches GitHub: the repo there, its branches and pull requests keep thei
   them (previews never roll back).
 
 `skyard doctor` shows where the disk goes: free space where Docker and skyard keep their data
-(a warning under 15%), what Docker's images, containers and volumes take and could give back
-(a warning above 2 GB of unused images), and the size of skyard's repos, workspaces, releases,
-download caches, backups and state.
+(a warning under 15%) and the size of skyard's repos, workspaces, releases, download caches,
+backups and state. With `[doctor] disk_usage = true` in `skyard.toml` (off by default: `docker
+system df` is slow on HDDs), it also shows what Docker's images, containers and volumes take and
+could give back (a warning above 2 GB of unused images).
 
 `-a` also removes sessions without a single commit that nobody used for `--days` (default 30).
 Sessions with unmerged commits are never pruned: merge or drop them.

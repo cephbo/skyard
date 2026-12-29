@@ -4,6 +4,12 @@ What changed in each version of skyard. Update a host with `git pull && sudo ./u
 installs the files and runs the one-time migrations each version needs. **Breaking** marks
 what you may have to change yourself (scripts, habits); there are no aliases for old names.
 
+## 0.47.0
+
+- `skyard doctor` only runs `docker system df` (Docker's images, containers and volumes, and the
+  unused-images warning) when `[doctor] disk_usage = true` is set in `skyard.toml`. It is off by
+  default, since it is slow on HDDs; free space and skyard's directory sizes are always shown.
+
 ## 0.46.2
 
 - `skyard-autodeploy.service` and `skyard-approvals.service` use `KillMode=process`, so the
