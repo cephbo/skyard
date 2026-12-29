@@ -341,7 +341,9 @@ can be misled, and limits what that can cost:
 
 `/etc/skyard/skyard.toml` holds the global settings, in sections; each project's
 `/etc/skyard/projects/<name>/project.toml` uses the same sections and sets only what differs.
-`skyard setup` writes a commented file with every key the first time.
+`skyard setup` writes a commented file with every key the first time. The full commented
+reference is `skyard.toml.example` in the repo (installed as `/opt/skyard/skyard.toml.example`);
+the installer copies it to `/etc/skyard/skyard.toml` on a new host.
 
 | Section | What |
 |---|---|

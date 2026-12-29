@@ -12,6 +12,9 @@ def attempt(fn, *args):
     except SystemExit as e:
         return f"exit {e.code}"
 
+print("config template:", A.global_template().startswith("# Global settings"),
+      "| parses:", bool(tomllib.loads(A.global_template())))
+
 print("--- the 0.29 template plus what an owner typically adds, converted by setup")
 old = open(f"{here}/fixtures-0.29-skyard.toml").read().replace(
     'env_file = "/etc/skyard/secrets/openrouter.env"', f'env_file = "{A.ETC}/secrets/openrouter.env"')

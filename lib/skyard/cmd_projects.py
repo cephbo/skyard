@@ -93,7 +93,7 @@ def cmd_setup(a):
     os.chmod(GIT_ROOT, 0o750)
     if not os.path.exists(GLOBAL_CONFIG):
         with open(GLOBAL_CONFIG, "w") as f:
-            f.write(GLOBAL_TEMPLATE)
+            f.write(global_template())
         os.chmod(GLOBAL_CONFIG, 0o600)
         print(f"Created {GLOBAL_CONFIG}")
     for line in migrate_configs():
@@ -123,7 +123,7 @@ def cmd_init(a):
         os.makedirs(d, mode=mode, exist_ok=True)
     if not os.path.exists(GLOBAL_CONFIG):
         with open(GLOBAL_CONFIG, "w") as f:
-            f.write(GLOBAL_TEMPLATE)
+            f.write(global_template())
         os.chmod(GLOBAL_CONFIG, 0o600)
         print(f"Created {GLOBAL_CONFIG}")
 

@@ -1,0 +1,125 @@
+# Global settings for the skyard CLI, in sections. A project's project.toml
+# (/etc/skyard/projects/<name>/project.toml) uses the same sections and overrides
+# single keys; sections marked "global only" can't be set there. Unknown keys are
+# errors. `skyard config <project>` shows what a project ends up with.
+
+[agent]                      # the coding agent (pi) and its container
+model = "deepseek/deepseek-v4.1-flash-1017"
+provider = "openrouter"
+image = "ghcr.io/hambn/pi-agent:ubuntu-browser"
+runtime = "runsc"            # gVisor (packaging/gvisor); "runc" = Docker's default runtime
+timeout_minutes = 60         # headless runs only
+memory = "4g"
+cpus = "2"
+pids_limit = 512
+shm_size = "1g"
+# auto_fix = 0               # after failed tests or a blocking review: up to N fix runs in a row
+
+[review]                     # an AI review must pass before merge and prod (--skip-review: code)
+model = "z-ai/glm-5.3-flash" # required; ideally another model family than [agent] model
+# enabled = false            # usually per project: skyard config <p> set review.enabled true
+
+[egress]                     # usually per project
+# mode = "open"              # "allowlist": agents reach only package registries, GitHub and allow
+# allow = []                 # extra domains, e.g. ["api.stripe.com", ".example.org"]
+
+[sessions]                   # interactive session containers, their dev server and editor
+# dev_port = 3000            # the dev server listens on $PORT in the container
+# dev_port_range = [30000, 30999]   # host ports for it (127.0.0.1), forwarded by the workstation
+# dev_command = ""           # per project: started by --dev-server, listens on 0.0.0.0:$PORT
+# detached_timeout_minutes = 1440   # left in tmux (ctrl+s d) and nobody back: stop it (0: never)
+# tmux = true                # edit/shell/pi in tmux; false: never (or --no-tmux once)
+# git_name = ""              # author of commits you make there; empty: from your ~/.gitconfig
+# git_email = ""
+
+[share]                      # skyard share: open a dev server to the VPN (global only)
+# interface = "tailscale0"   # must match sbin/firewall
+# address = ""               # empty: from `tailscale status`
+# host = ""                  # host name in shared URLs; empty: the MagicDNS name
+
+[git]                        # commits the CLI makes (merges, reverts)
+name = "skyard"
+email = "skyard@localhost"
+# branch = "main"            # usually set per project by skyard init
+
+[deploy]                     # apps live at <project>.<app_domain>, staging.<project>..., <session>.<project>...
+# app_domain = "app.example.com"            # global only
+# router_dir = "/var/lib/docker/compose/router"   # global only
+# router_service = "router"                 # global only
+# port_range = [20000, 29999]               # global only
+# domain = ""                # project.toml only: prod at its own domain (skyard config <p> set deploy.domain)
+# max_previews = 3
+# auto_preview = true        # deploy a preview when a session gets new commits
+# auto_staging = true        # deploy staging when main changes
+# build_timeout_minutes = 20
+# health_timeout_seconds = 90
+# env_inherit = false        # staging/previews use prod.env, with staging.env overrides
+# backup_keep = 5            # prod data backups kept per project
+# watch = true               # notify when prod's health check fails (and when it's back)
+# public_build_prefixes = ["VITE_", "NEXT_PUBLIC_", "PUBLIC_", "REACT_APP_"]
+
+[backups]                    # global only
+# copy_command = ""          # after each prod backup, e.g. "rsync -a {dir}/ nas:/backups/{project}/"
+
+[maintenance]                # usually per project: skyard config <p> set maintenance.every_days 7
+# every_days = 0             # a headless maintenance run in a new session every N days (0: off)
+# prompt = ""                # its task; default: update the dependencies, fix what breaks, commit
+
+[apps]                       # limits of deployed app containers
+# memory = "1g"
+# cpus = "1"
+# pids_limit = 256
+# postgres_image = "postgres:17-alpine"     # apps with [postgres] in deploy.toml (skyard images pin)
+
+[approvals]                  # prod deploys and host commands wait for a code (global only)
+# ntfy_url = "http://127.0.0.1:7884"
+# ntfy_topic = "skyard-approvals"
+# minutes = 15               # a request expires after this
+
+[secrets]                    # every secret file skyard reads (global only)
+llm = "/etc/skyard/secrets/openrouter.env"     # the model API key (OPENROUTER_API_KEY)
+github = "/etc/skyard/secrets/github.env"      # for projects with a [github] section
+# ntfy = "/etc/skyard/secrets/ntfy.env"
+# totp = "/etc/skyard/secrets/totp.json"
+# staging_auth = "/etc/skyard/secrets/staging-auth"
+
+[network]                    # Docker networks and the proxies (global only, except llm_proxy)
+# agents = "skyard-net"
+# restricted = "skyard-restricted"          # agents of egress allowlist projects
+# restricted_subnet = "172.30.1.0/24"
+# apps_subnet_pool = "10.234.0.0/16"
+dns = ["1.1.1.1", "9.9.9.9"]                # resolvers for agent containers
+# llm_proxy = true           # agents reach the model through a proxy that holds the key
+# llm_proxy_image = "caddy:2-alpine"
+# egress_proxy_image = "python:3.13-alpine"
+
+[images]                     # skyard images (global only)
+# check_days = 7             # look for newer images every N days and tell Hermes; 0: never.
+                             # Updating stays your step: skyard images pin --pull, then tests/e2e.sh
+
+[test]                       # tests/e2e.sh (global only)
+# prod = true                # the prod steps, approved with your authenticator code (--no-prod)
+# block_test = true          # plant an obviously bad change; the reviewer must block it (--no-block-test)
+
+[doctor]                     # skyard doctor checks (global only)
+# disk_usage = false         # docker system df: Docker's images, containers and volumes
+                             # (slow on HDDs)
+
+# Runtimes deploy.toml may choose (defaults built in):
+# [runtimes."python3.12"]
+# build = "python:3.12-slim"
+# run = "python:3.12-slim"
+
+# Tell Hermes when a run or deploy ends: signed webhooks, one route per kind of event.
+# Each route in Hermes has its own secret. Test with `skyard notify-test`.
+# [notify.runs]
+# url = "http://127.0.0.1:8644/webhooks/skyard-runs"
+# secret_file = "/etc/skyard/secrets/hermes-runs.secret"
+#
+# [notify.deploys]           # optional: without it, deploy events go to the runs route
+# url = "http://127.0.0.1:8644/webhooks/skyard-deploys"
+# secret_file = "/etc/skyard/secrets/hermes-deploys.secret"
+#
+# [notify.approvals]         # optional: approval results (fields: title, status, request, message)
+# url = "http://127.0.0.1:8644/webhooks/skyard-approvals"
+# secret_file = "/etc/skyard/secrets/hermes-approvals.secret"

@@ -60,6 +60,7 @@ FILES=(
   "hermes/skyard|/opt/skyard/hermes/bin/skyard|755|"
   "hermes/SKILL.md|/opt/skyard/hermes/skills/skyard/SKILL.md|644|hermes"
   "mcp/SKILL.md|/opt/skyard/mcp/SKILL.md|644|hermes,mcp-skill"
+  "skyard.toml.example|/opt/skyard/skyard.toml.example|644|"
   "systemd/skyard-firewall.service|/etc/systemd/system/skyard-firewall.service|644|reload,restart:skyard-firewall.service"
   "systemd/skyard-autodeploy.service|/etc/systemd/system/skyard-autodeploy.service|644|reload"
   "systemd/skyard-autodeploy.timer|/etc/systemd/system/skyard-autodeploy.timer|644|reload,restart:skyard-autodeploy.timer"

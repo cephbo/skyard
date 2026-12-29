@@ -228,6 +228,7 @@ install -m 755 -o root -g root "$REPO/sbin/firewall" /opt/skyard/sbin/firewall
 install -m 755 -o root -g root "$REPO/hermes/skyard" /opt/skyard/hermes/bin/skyard
 install -m 644 -o root -g root "$REPO/hermes/SKILL.md" /opt/skyard/hermes/skills/skyard/SKILL.md
 install -m 644 -o root -g root "$REPO/mcp/SKILL.md" /opt/skyard/mcp/SKILL.md
+install -m 644 -o root -g root "$REPO/skyard.toml.example" /opt/skyard/skyard.toml.example
 ln -sfn /opt/skyard/bin/skyard /usr/local/bin/skyard
 install -d -m 755 /usr/local/share/zsh/site-functions /etc/bash_completion.d
 /opt/skyard/bin/skyard completion zsh >/usr/local/share/zsh/site-functions/_skyard
@@ -236,6 +237,11 @@ note "skyard $(/opt/skyard/bin/skyard --version 2>/dev/null | awk '{print $2}') 
 
 # --- 3. Layout, group, global config ---------------------------------------------
 say "Directories and config"
+install -d -m 700 -o root -g root /etc/skyard
+if [ ! -e /etc/skyard/skyard.toml ]; then
+  install -m 600 -o root -g root "$REPO/skyard.toml.example" /etc/skyard/skyard.toml
+  note "created /etc/skyard/skyard.toml from skyard.toml.example"
+fi
 /opt/skyard/bin/skyard setup | sed 's/^/    /'
 if [ "$GVISOR" != 1 ] && grep -qE '^runtime[[:space:]]*=[[:space:]]*"runsc"' /etc/skyard/skyard.toml; then
   sed -i -E 's|^runtime[[:space:]]*=[[:space:]]*"runsc".*$|runtime = "runc"            # Docker'"'"'s default runtime; "runsc" = gVisor (packaging/gvisor)|' /etc/skyard/skyard.toml
